@@ -6,14 +6,31 @@ const CACHE_TTL_MS = 3 * 60 * 1000;
 let cachedReleasePayload = null;
 let cachedAtMs = 0;
 
-function parseReleaseTag(rawTag = "") {
-  const cleaned = String(rawTag).trim().replace(/^v/i, "");
-  const [versionPart, buildPart] = cleaned.split("+");
-  const versionName = (versionPart || "0.0.0").trim();
-  const tagBuildCode = buildPart && /^\d+$/.test(buildPart.trim())
-    ? Number.parseInt(buildPart.trim(), 10)
-    : null;
-  return { versionName, tagBuildCode };
+function extractVersionInfo(tag = "", name = "", apkName = "", body = "") {
+  const semverRegex = /(?:^|[^\d])v?(\d+\.\d+(?:\.\d+)?)/i;
+
+  let m = String(tag || "").match(semverRegex);
+  if (!m) m = String(name || "").match(semverRegex);
+  if (!m) m = String(apkName || "").match(semverRegex);
+  if (!m) m = String(body || "").match(semverRegex);
+
+  let versionName = m ? m[1] : null;
+  if (!versionName) {
+    const rawTag = String(tag || "").trim().replace(/^v/i, "");
+    if (/\d/.test(rawTag)) {
+      versionName = rawTag;
+    }
+  }
+
+  let tagBuildCode = null;
+  const buildMatch = `${tag} ${name} ${body}`.match(
+    /(?:\+|code\s*:\s*|versionCode\s*:\s*|build\s*:\s*)(\d+)/i
+  );
+  if (buildMatch) {
+    tagBuildCode = Number.parseInt(buildMatch[1], 10);
+  }
+
+  return { versionName: versionName || "1.0.0", tagBuildCode };
 }
 
 function parseReleaseMetadata(body = "") {
@@ -74,16 +91,49 @@ export const getLatestAppRelease = async (req, res) => {
       headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
     }
 
-    const ghRes = await axios.get(
-      `https://api.github.com/repos/${repo}/releases/latest`,
-      {
-        headers,
-        timeout: 6000,
-        validateStatus: (status) => status === 200 || status === 404,
+    let release = null;
+    try {
+      const ghRes = await axios.get(
+        `https://api.github.com/repos/${repo}/releases/latest`,
+        {
+          headers,
+          timeout: 6000,
+          validateStatus: (status) => status === 200 || status === 404,
+        }
+      );
+      if (ghRes.status === 200 && ghRes.data) {
+        release = ghRes.data;
       }
-    );
+    } catch {
+      // ignore and proceed to list fallback
+    }
 
-    if (ghRes.status === 404 || !ghRes.data) {
+    const hasApk = (rel) =>
+      Array.isArray(rel?.assets) &&
+      rel.assets.some((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(".apk"));
+
+    // If /releases/latest 404s (e.g. marked as pre-release) or has no APK, fetch recent releases
+    if (!release || !hasApk(release)) {
+      try {
+        const ghListRes = await axios.get(
+          `https://api.github.com/repos/${repo}/releases?per_page=10`,
+          {
+            headers,
+            timeout: 6000,
+            validateStatus: (status) => status === 200 || status === 404,
+          }
+        );
+        if (ghListRes.status === 200 && Array.isArray(ghListRes.data)) {
+          const nonDraftWithApk = ghListRes.data.find((r) => !r.draft && hasApk(r));
+          const nonDraftAny = ghListRes.data.find((r) => !r.draft);
+          release = nonDraftWithApk || release || nonDraftAny || null;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!release) {
       const emptyPayload = {
         hasRelease: false,
         versionName: null,
@@ -98,13 +148,17 @@ export const getLatestAppRelease = async (req, res) => {
       return res.status(200).json(emptyPayload);
     }
 
-    const release = ghRes.data;
-    const { versionName, tagBuildCode } = parseReleaseTag(release.tag_name || release.name || "");
     const meta = parseReleaseMetadata(release.body || "");
     const assets = Array.isArray(release.assets) ? release.assets : [];
     const apkAsset =
       assets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(".apk")) ||
       null;
+    const { versionName, tagBuildCode } = extractVersionInfo(
+      release.tag_name,
+      release.name,
+      apkAsset?.name,
+      release.body
+    );
 
     const payload = {
       hasRelease: Boolean(versionName),
