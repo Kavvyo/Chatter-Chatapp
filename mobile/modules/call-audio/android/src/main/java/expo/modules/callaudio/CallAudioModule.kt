@@ -444,7 +444,7 @@ class CallAudioModule : Module() {
               val isUserCancel =
                 errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
                   errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
-                  errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON
+                  errorCode == 13 /* BIOMETRIC_ERROR_NEGATIVE_BUTTON */
               if (!isUserCancel && deviceSecure) {
                 if (launchConfirmDeviceCredential(activity, title, subtitle, resolveOnce)) {
                   return
