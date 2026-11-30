@@ -9,6 +9,7 @@ import {
 } from "livekit-client";
 import toast from "react-hot-toast";
 import { useAuthStore } from "./useAuthStore";
+import { usePrivacyStore } from "./usePrivacyStore";
 import { axiosInstanace } from "../lib/axios";
 import {
   playIncomingRingtone,
@@ -124,6 +125,12 @@ export const useCallStore = create((set, get) => ({
         };
       }
 
+      if (typeof data.callerScreenshotPrivacy === "boolean" && data.from) {
+        usePrivacyStore
+          .getState()
+          .setPeerScreenshotPrivacy(String(data.from), data.callerScreenshotPrivacy);
+      }
+
       set({
         receivingCall: true,
         roomName: data.roomName,
@@ -136,6 +143,9 @@ export const useCallStore = create((set, get) => ({
           _id: data.from,
           fullName: data.name || "Unknown caller",
           profilePic: data.avatar || "/avatar.png",
+          ...(typeof data.callerScreenshotPrivacy === "boolean"
+            ? { screenshotPrivacy: data.callerScreenshotPrivacy }
+            : {}),
         },
         callStatus: "ringing",
       });
@@ -644,6 +654,18 @@ export const useCallStore = create((set, get) => ({
         },
         (ack) => {
           clearTimeout(fallbackTimer);
+          if (typeof ack?.peerScreenshotPrivacy === "boolean") {
+            usePrivacyStore
+              .getState()
+              .setPeerScreenshotPrivacy(String(userToCall._id), ack.peerScreenshotPrivacy);
+            if (get().callActive && get().roomName === roomName) {
+              set((s) => ({
+                targetUser: s.targetUser
+                  ? { ...s.targetUser, screenshotPrivacy: ack.peerScreenshotPrivacy }
+                  : s.targetUser,
+              }));
+            }
+          }
           if (ack && ack.ok && ack.token && ack.url) {
             resolve({ token: ack.token, url: ack.url });
           } else {

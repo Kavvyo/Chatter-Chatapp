@@ -17,6 +17,8 @@ interface NativeCallAudioModule {
   setFullScreenCallsEnabled(enabled: boolean): boolean;
   canUseFullScreenIntent(): boolean;
   openFullScreenIntentSettings(): boolean;
+  canDrawOverlays(): boolean;
+  openOverlaySettings(): boolean;
   getActiveAppPreset(): string;
   setAppLauncherPreset(presetId: string): boolean;
   enterPictureInPicture(widthRatio: number, heightRatio: number): boolean;
@@ -150,6 +152,22 @@ export function canUseFullScreenIntent(): boolean {
 export function openFullScreenIntentSettings(): boolean {
   try {
     return CallAudioNative?.openFullScreenIntentSettings?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function canDrawOverlays(): boolean {
+  try {
+    return CallAudioNative?.canDrawOverlays?.() ?? true;
+  } catch {
+    return true;
+  }
+}
+
+export function openOverlaySettings(): boolean {
+  try {
+    return CallAudioNative?.openOverlaySettings?.() ?? false;
   } catch {
     return false;
   }

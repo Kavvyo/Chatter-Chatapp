@@ -7,6 +7,7 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.uimanager.ViewManager
 
 @DoNotStrip
@@ -31,6 +32,51 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun shouldBypassInitialBiometricLock(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.shouldBypassInitialBiometricLock())
+    } catch (_: Throwable) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun showIncomingCallUi(data: ReadableMap) {
+    try {
+      val callerId = if (data.hasKey("callerId") && !data.isNull("callerId")) data.getString("callerId").orEmpty() else ""
+      if (callerId.isBlank()) return
+      val callerName = if (data.hasKey("callerName") && !data.isNull("callerName")) data.getString("callerName").orEmpty() else "Incoming Caller"
+      val callerAvatar = if (data.hasKey("callerAvatar") && !data.isNull("callerAvatar")) data.getString("callerAvatar").orEmpty() else ""
+      val callType = if (data.hasKey("callType") && !data.isNull("callType")) data.getString("callType").orEmpty() else "video"
+      val callId = if (data.hasKey("callId") && !data.isNull("callId")) data.getString("callId").orEmpty() else ""
+      val token = if (data.hasKey("token") && !data.isNull("token")) data.getString("token").orEmpty() else ""
+      val livekitUrl = if (data.hasKey("url") && !data.isNull("url")) data.getString("url").orEmpty() else ""
+      val sentAtMs = if (data.hasKey("sentAt") && !data.isNull("sentAt")) data.getDouble("sentAt").toLong() else System.currentTimeMillis()
+      val callerPrivacy = if (data.hasKey("callerScreenshotPrivacy") && !data.isNull("callerScreenshotPrivacy")) {
+        data.getBoolean("callerScreenshotPrivacy")
+      } else {
+        true
+      }
+
+      CallPushBridge.showIncomingCall(
+        context = reactContext,
+        callerId = callerId,
+        callerName = callerName,
+        callerAvatar = callerAvatar,
+        callType = callType,
+        callId = callId,
+        token = token,
+        livekitUrl = livekitUrl,
+        sentAtMs = sentAtMs,
+        callerScreenshotPrivacy = callerPrivacy,
+      )
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun dismissIncomingCallUi(callId: String?) {
     CallPushBridge.dismissIncomingCall(reactContext, callId)
   }
@@ -38,7 +84,7 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
   @ReactMethod
   @DoNotStrip
   fun addListener(eventName: String) {
-    if (eventName == "onNativeCallAction") {
+    if (eventName == "onNativeCallAction" || eventName == "onNativeIncomingCall") {
       CallPushBridge.setListenerReady(true)
     }
   }

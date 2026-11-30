@@ -121,7 +121,7 @@ const SettingsPage = () => {
               title="Screenshot Protection"
               badgeText={protectScreenshots ? "Protected" : "Off"}
               checked={protectScreenshots}
-              description="Blocks media saving, Picture-in-Picture, selection, and printing in Web chats & calls for both participants."
+              description="Prevent people you chat or call with from taking screenshots or saving media in your chats and calls."
               onChange={setProtectScreenshots}
             />
             <PrivacyToggleRow

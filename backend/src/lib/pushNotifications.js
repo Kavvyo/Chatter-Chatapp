@@ -18,19 +18,17 @@ export async function sendIncomingCallPush({
   callType,
   receiverToken,
   livekitUrl,
+  callerScreenshotPrivacy = true,
 }) {
   if (!isValidExpoToken(expoPushToken)) return false;
 
-  const isVoice = callType === "voice";
+  // Data-only high-priority payload ensures Android wakes ChatterFirebaseMessagingService
+  // directly even when killed/backgrounded instead of showing a passive OS banner.
   const payload = {
     to: expoPushToken,
-    sound: "default",
     priority: "high",
     ttl: 45,
-    channelId: "incoming_calls",
-    categoryId: "INCOMING_CALL",
-    title: callerName || "Incoming Call",
-    body: isVoice ? "Incoming Chatter voice call" : "Incoming Chatter video call",
+    _contentAvailable: true,
     data: {
       type: "incoming_call",
       roomName,
@@ -40,7 +38,8 @@ export async function sendIncomingCallPush({
       callType: callType || "video",
       token: receiverToken || "",
       url: livekitUrl || "",
-      sentAt: Date.now(),
+      callerScreenshotPrivacy: callerScreenshotPrivacy ? "true" : "false",
+      sentAt: String(Date.now()),
     },
   };
 
@@ -56,6 +55,41 @@ export async function sendIncomingCallPush({
     return true;
   } catch (error) {
     console.warn("Failed to dispatch incoming call push notification:", error.message);
+    return false;
+  }
+}
+
+export async function sendCallCancelledPush({
+  expoPushToken,
+  callerId,
+  roomName,
+}) {
+  if (!isValidExpoToken(expoPushToken)) return false;
+
+  const payload = {
+    to: expoPushToken,
+    priority: "high",
+    ttl: 30,
+    _contentAvailable: true,
+    data: {
+      type: "call_cancelled",
+      roomName,
+      from: callerId,
+      sentAt: String(Date.now()),
+    },
+  };
+
+  try {
+    await axios.post(EXPO_PUSH_URL, payload, {
+      headers: {
+        Accept: "application/json",
+        "Accept-Encoding": "gzip, deflate",
+        "Content-Type": "application/json",
+      },
+      timeout: 5000,
+    });
+    return true;
+  } catch {
     return false;
   }
 }

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Chatter",
     "slug": "chatter",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "chatter",
@@ -11,12 +11,14 @@
       "infoPlist": {
         "NSCameraUsageDescription": "Chatter uses your camera for real-time video calls.",
         "NSMicrophoneUsageDescription": "Chatter uses your microphone for voice and video calls.",
-        "UIBackgroundModes": ["audio"]
+        "UIBackgroundModes": [
+          "audio"
+        ]
       }
     },
     "android": {
       "package": "com.kavindu.chatter",
-      "versionCode": 1,
+      "versionCode": 2,
       "googleServicesFile": "./google-services.json",
       "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "resize",
@@ -32,6 +34,9 @@
         "BLUETOOTH_CONNECT",
         "POST_NOTIFICATIONS",
         "USE_FULL_SCREEN_INTENT",
+        "USE_BIOMETRIC",
+        "USE_FINGERPRINT",
+        "SYSTEM_ALERT_WINDOW",
         "REQUEST_INSTALL_PACKAGES"
       ],
       "adaptiveIcon": {
@@ -58,7 +63,10 @@
         "expo-build-properties",
         {
           "android": {
-            "buildArchs": ["arm64-v8a", "armeabi-v7a"],
+            "buildArchs": [
+              "arm64-v8a",
+              "armeabi-v7a"
+            ],
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
             "useLegacyPackaging": true,
@@ -66,7 +74,7 @@
             "gifEnabled": false,
             "webpEnabled": false,
             "networkInspector": false,
-            "extraProguardRules": "-dontwarn **\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }"
+            "extraProguardRules": "-dontwarn **\n-keep class expo.modules.callaudio.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }"
           }
         }
       ],

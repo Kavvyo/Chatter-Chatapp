@@ -16,6 +16,7 @@ import {
   presentIncomingCallLocalNotification,
   dismissIncomingCallNotifications,
 } from '../lib/notifications';
+import { showNativeIncomingCallUi } from '../lib/callPush';
 import type { BridgeOutgoingMessage } from '../lib/callBridgeHtml';
 import type { ConnectionQualityLevel } from '../components/call/SignalBars';
 
@@ -286,10 +287,41 @@ export const useCallStore = create<CallState>((set, get) => ({
         return;
       }
 
-      playRingtone();
+      if (typeof data.callerScreenshotPrivacy === 'boolean' && data.from) {
+        try {
+          const { usePrivacyStore } = require('./usePrivacyStore');
+          usePrivacyStore
+            .getState()
+            .setPeerScreenshotPrivacy(String(data.from), data.callerScreenshotPrivacy);
+        } catch {
+          // ignore
+        }
+      }
 
-      if (AppState.currentState !== 'active') {
-        presentIncomingCallLocalNotification(data);
+      const isBackgrounded = AppState.currentState !== 'active';
+      let showedNativeFullScreen = false;
+      if (isBackgrounded) {
+        showedNativeFullScreen = showNativeIncomingCallUi({
+          callerId: String(data.from || ''),
+          callerName: data.name || 'Incoming Caller',
+          callerAvatar: data.avatar || '',
+          callType: data.callType || 'video',
+          callId: data.roomName || '',
+          token: data.token || '',
+          url: data.url || '',
+          sentAt: Date.now(),
+          callerScreenshotPrivacy:
+            typeof data.callerScreenshotPrivacy === 'boolean'
+              ? data.callerScreenshotPrivacy
+              : true,
+        });
+        if (!showedNativeFullScreen) {
+          presentIncomingCallLocalNotification(data);
+        }
+      }
+
+      if (!isBackgrounded || !showedNativeFullScreen) {
+        playRingtone();
       }
 
       set({
@@ -305,6 +337,9 @@ export const useCallStore = create<CallState>((set, get) => ({
           _id: data.from,
           fullName: data.name || 'Incoming Caller',
           profilePic: data.avatar || '',
+          ...(typeof data.callerScreenshotPrivacy === 'boolean'
+            ? { screenshotPrivacy: data.callerScreenshotPrivacy }
+            : {}),
         },
         callStatus: 'ringing',
       });
@@ -489,6 +524,23 @@ export const useCallStore = create<CallState>((set, get) => ({
         },
         (ack: any) => {
           clearTimeout(fallbackTimer);
+          if (typeof ack?.peerScreenshotPrivacy === 'boolean') {
+            try {
+              const { usePrivacyStore } = require('./usePrivacyStore');
+              usePrivacyStore
+                .getState()
+                .setPeerScreenshotPrivacy(String(userToCall._id), ack.peerScreenshotPrivacy);
+            } catch {
+              // ignore
+            }
+            if (get().callActive && get().roomName === roomName) {
+              set((s) => ({
+                targetUser: s.targetUser
+                  ? { ...s.targetUser, screenshotPrivacy: ack.peerScreenshotPrivacy }
+                  : s.targetUser,
+              }));
+            }
+          }
           if (ack?.ok && ack?.token && ack?.url) {
             resolve({ token: ack.token, url: ack.url });
           } else {
@@ -529,6 +581,17 @@ export const useCallStore = create<CallState>((set, get) => ({
       return;
     }
 
+    if (typeof data.callerScreenshotPrivacy === 'boolean' && data.from) {
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore
+          .getState()
+          .setPeerScreenshotPrivacy(String(data.from), data.callerScreenshotPrivacy);
+      } catch {
+        // ignore
+      }
+    }
+
     set({
       receivingCall: !autoAccept,
       roomName: data.roomName,
@@ -542,6 +605,9 @@ export const useCallStore = create<CallState>((set, get) => ({
         _id: data.from,
         fullName: data.name || 'Incoming Caller',
         profilePic: data.avatar || '',
+        ...(typeof data.callerScreenshotPrivacy === 'boolean'
+          ? { screenshotPrivacy: data.callerScreenshotPrivacy }
+          : {}),
       },
       callStatus: 'ringing',
     });
@@ -648,11 +714,12 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     stopCallSounds();
     dismissIncomingCallNotifications();
-    stopCallAudio();
 
     if (shouldPlayEndTone) {
       playEndCallTone();
     }
+
+    stopCallAudio();
 
     const socket = useAuthStore.getState().socket;
 

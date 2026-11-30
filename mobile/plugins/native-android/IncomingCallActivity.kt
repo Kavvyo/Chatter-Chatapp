@@ -35,6 +35,10 @@ class IncomingCallActivity : Activity() {
   private var callerAvatar: String = ""
   private var callType: String = "video"
   private var callId: String = ""
+  private var callToken: String = ""
+  private var livekitUrl: String = ""
+  private var sentAtMs: Long = 0L
+  private var callerScreenshotPrivacy: Boolean = true
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val autoDismissRunnable = Runnable {
@@ -43,9 +47,9 @@ class IncomingCallActivity : Activity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    extractExtras(intent)
     applyLockScreenFlags()
     CallPushBridge.setActiveIncomingActivity(this)
-    extractExtras(intent)
     buildUi()
 
     // Failsafe timeout after 55s if caller disconnects silently
@@ -58,6 +62,7 @@ class IncomingCallActivity : Activity() {
     if (intent != null) {
       setIntent(intent)
       extractExtras(intent)
+      applyLockScreenFlags()
       buildUi()
     }
   }
@@ -90,6 +95,14 @@ class IncomingCallActivity : Activity() {
     )
     window.statusBarColor = Color.parseColor("#0B141A")
     window.navigationBarColor = Color.parseColor("#0B141A")
+    if (callerScreenshotPrivacy) {
+      window.setFlags(
+        WindowManager.LayoutParams.FLAG_SECURE,
+        WindowManager.LayoutParams.FLAG_SECURE
+      )
+    } else {
+      window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
   }
 
   private fun extractExtras(src: Intent?) {
@@ -99,6 +112,10 @@ class IncomingCallActivity : Activity() {
     callerAvatar = src.getStringExtra(CallPushBridge.EXTRA_CALLER_AVATAR)?.trim().orEmpty()
     callType = src.getStringExtra(CallPushBridge.EXTRA_CALL_TYPE)?.trim().orEmpty().ifEmpty { "video" }
     callId = src.getStringExtra(CallPushBridge.EXTRA_CALL_ID)?.trim().orEmpty()
+    callToken = src.getStringExtra(CallPushBridge.EXTRA_CALL_TOKEN)?.trim().orEmpty()
+    livekitUrl = src.getStringExtra(CallPushBridge.EXTRA_CALL_URL)?.trim().orEmpty()
+    sentAtMs = src.getLongExtra(CallPushBridge.EXTRA_CALL_SENT_AT, 0L)
+    callerScreenshotPrivacy = src.getBooleanExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, true)
   }
 
   private fun dp(value: Int): Int =
@@ -116,8 +133,9 @@ class IncomingCallActivity : Activity() {
       setPadding(dp(28), dp(72), dp(28), dp(56))
     }
 
+    val isVoiceCall = callType == "audio" || callType == "voice"
     val badge = TextView(this).apply {
-      text = if (callType == "audio") "CHATTER VOICE CALL" else "CHATTER VIDEO CALL"
+      text = if (isVoiceCall) "CHATTER VOICE CALL" else "CHATTER VIDEO CALL"
       setTextColor(Color.parseColor("#34D399"))
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -178,8 +196,9 @@ class IncomingCallActivity : Activity() {
       topMargin = dp(24)
     })
 
+    val isVoiceSubtitle = callType == "audio" || callType == "voice"
     val subtitleView = TextView(this).apply {
-      text = if (callType == "audio") "Incoming voice call…" else "Incoming video call…"
+      text = if (isVoiceSubtitle) "Incoming voice call…" else "Incoming video call…"
       setTextColor(Color.parseColor("#9CA3AF"))
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
       gravity = Gravity.CENTER
@@ -308,6 +327,10 @@ class IncomingCallActivity : Activity() {
         putExtra(CallPushBridge.EXTRA_CALLER_AVATAR, callerAvatar)
         putExtra(CallPushBridge.EXTRA_CALL_TYPE, callType)
         putExtra(CallPushBridge.EXTRA_CALL_ID, callId)
+        putExtra(CallPushBridge.EXTRA_CALL_TOKEN, callToken)
+        putExtra(CallPushBridge.EXTRA_CALL_URL, livekitUrl)
+        putExtra(CallPushBridge.EXTRA_CALL_SENT_AT, sentAtMs)
+        putExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
       }
       startActivity(launchIntent)
       finishAndRemoveTaskSafely()

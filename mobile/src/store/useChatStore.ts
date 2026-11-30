@@ -405,6 +405,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (cachedUsers && cachedUsers.length > 0 && get().users.length === 0) {
       updates.users = cachedUsers;
       prefetchImageUrls(cachedUsers.map((u) => u.profilePic));
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().setPeerPrivacyBatch(cachedUsers);
+      } catch {
+        // ignore
+      }
     }
 
     if (Object.keys(updates).length > 0) {
@@ -484,11 +490,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
               serverCount?: number;
               serverNow?: string;
               disappearAfterMs?: number;
+              peerScreenshotPrivacy?: boolean;
             };
         const delta = Array.isArray(payload) ? payload : payload.messages || [];
         const clearedAt = Array.isArray(payload) ? null : payload.clearedAt || null;
         const serverCount = Array.isArray(payload) ? undefined : payload.serverCount;
         const serverNow = Array.isArray(payload) ? null : payload.serverNow || null;
+        if (!Array.isArray(payload) && typeof payload.peerScreenshotPrivacy === 'boolean') {
+          try {
+            const { usePrivacyStore } = require('./usePrivacyStore');
+            usePrivacyStore.getState().setPeerScreenshotPrivacy(peerId, payload.peerScreenshotPrivacy);
+          } catch {
+            // ignore
+          }
+        }
         const disappearMs =
           !Array.isArray(payload) && typeof payload.disappearAfterMs === 'number'
             ? payload.disappearAfterMs
@@ -564,10 +579,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
               messages: Message[];
               clearedAt?: string | null;
               disappearAfterMs?: number;
+              peerScreenshotPrivacy?: boolean;
               serverNow?: string;
             };
         const fetchedRaw = Array.isArray(payload) ? payload : payload.messages || [];
         const fetched = filterExpiredMessages(fetchedRaw);
+        if (!Array.isArray(payload) && typeof payload.peerScreenshotPrivacy === 'boolean') {
+          try {
+            const { usePrivacyStore } = require('./usePrivacyStore');
+            usePrivacyStore.getState().setPeerScreenshotPrivacy(peerId, payload.peerScreenshotPrivacy);
+          } catch {
+            // ignore
+          }
+        }
         const disappearMs =
           !Array.isArray(payload) && typeof payload.disappearAfterMs === 'number'
             ? payload.disappearAfterMs

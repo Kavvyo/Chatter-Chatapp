@@ -38,8 +38,10 @@ import {
   AppLauncherPresetId,
   authenticateBiometricsAsync,
   canAuthenticateBiometrics,
+  canDrawOverlays,
   canUseFullScreenIntent,
   openFullScreenIntentSettings,
+  openOverlaySettings,
 } from '../../lib/callAudio';
 
 const APP_PRESETS: Array<{
@@ -133,13 +135,18 @@ export default function SettingsTab() {
   const [hasFullScreenPermission, setHasFullScreenPermission] = useState(() =>
     canUseFullScreenIntent()
   );
+  const [hasOverlayPermission, setHasOverlayPermission] = useState(() =>
+    canDrawOverlays()
+  );
 
   useEffect(() => {
     loadInstalledInfo();
     setHasFullScreenPermission(canUseFullScreenIntent());
+    setHasOverlayPermission(canDrawOverlays());
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
         setHasFullScreenPermission(canUseFullScreenIntent());
+        setHasOverlayPermission(canDrawOverlays());
       }
     });
     return () => sub.remove();
@@ -152,12 +159,12 @@ export default function SettingsTab() {
     showToast(`Theme changed to ${key.charAt(0).toUpperCase() + key.slice(1)}`, 'info');
   };
 
-  const handleToggleScreenshots = (nextValue: boolean) => {
-    setProtectScreenshots(nextValue);
+  const handleToggleScreenshots = async (nextValue: boolean) => {
+    await setProtectScreenshots(nextValue);
     showToast(
       nextValue
-        ? 'Screenshot protection enabled for chats & calls'
-        : 'Screenshot protection turned off',
+        ? 'Others are now blocked from screenshotting your chats & calls'
+        : 'Others can now take screenshots in chats & calls with you',
       'info'
     );
   };
@@ -187,6 +194,7 @@ export default function SettingsTab() {
   const handleToggleFullScreenCalls = (nextValue: boolean) => {
     setFullScreenCalls(nextValue);
     setHasFullScreenPermission(canUseFullScreenIntent());
+    setHasOverlayPermission(canDrawOverlays());
     showToast(
       nextValue
         ? 'Full-screen incoming call display enabled'
@@ -263,7 +271,7 @@ export default function SettingsTab() {
           <SettingToggleRow
             icon={<ShieldCheck size={20} color={theme.primary} />}
             title="Screenshot Protection"
-            description="Block screenshots in chats & calls whenever you or your chat peer enable this."
+            description="Prevent others from taking screenshots of your chats & calls."
             value={protectScreenshots}
             onValueChange={handleToggleScreenshots}
             theme={theme}
@@ -302,7 +310,21 @@ export default function SettingsTab() {
                   ]}
                 >
                   <Text style={[styles.permissionBannerText, { color: '#f59e0b' }]}>
-                    Android requires Full-Screen Intent access. Tap here to allow in Settings.
+                    Allow Full-Screen Intent for lock-screen calls. Tap here to enable in Settings.
+                  </Text>
+                </TouchableOpacity>
+              )}
+              {fullScreenCallsEnabled && !hasOverlayPermission && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => openOverlaySettings()}
+                  style={[
+                    styles.permissionBanner,
+                    { backgroundColor: '#f59e0b22', borderColor: '#f59e0b66' },
+                  ]}
+                >
+                  <Text style={[styles.permissionBannerText, { color: '#f59e0b' }]}>
+                    Allow Display Over Other Apps to show calls full screen in any app. Tap to enable.
                   </Text>
                 </TouchableOpacity>
               )}

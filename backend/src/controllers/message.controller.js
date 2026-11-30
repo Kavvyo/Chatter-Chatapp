@@ -19,7 +19,7 @@ import ConversationClear, { getConversationPairKey } from "../models/conversatio
 import ConversationSetting, { ALLOWED_DISAPPEAR_DURATIONS_MS } from "../models/conversationSetting.model.js";
 import { cleanupPendingStickersForPair, relayOrQueueSticker } from "../lib/stickerRelay.js";
 import { sendNewMessagePush } from "../lib/pushNotifications.js";
-import { sanitizeUserForPeer } from "../lib/privacy.js";
+import { getUserPrivacy, sanitizeUserForPeer } from "../lib/privacy.js";
 
 export const getUserForSidebar = async (req, res) => {
     try {
@@ -68,7 +68,7 @@ export const getMessages = async (req, res) => {
             if (!Number.isNaN(afterDate.getTime())) {
                 if (req.query.syncMeta === "1") {
                     const pairKey = getConversationPairKey(myId, userToChatId);
-                    const [deltaMessages, clearDoc, serverCount, disappearAfterMs] = await Promise.all([
+                    const [deltaMessages, clearDoc, serverCount, disappearAfterMs, peerPrivacy] = await Promise.all([
                         Message.find({
                             ...baseFilter,
                             createdAt: { $gt: afterDate },
@@ -78,6 +78,7 @@ export const getMessages = async (req, res) => {
                             .lean(),
                         Message.countDocuments(baseFilter),
                         getDisappearDurationMs(myId, userToChatId),
+                        getUserPrivacy(userToChatId),
                     ]);
 
                     return res.status(200).json({
@@ -85,6 +86,7 @@ export const getMessages = async (req, res) => {
                         clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                         serverCount,
                         disappearAfterMs,
+                        peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
                         serverNow: new Date().toISOString(),
                     });
                 }
@@ -112,18 +114,20 @@ export const getMessages = async (req, res) => {
 
             if (req.query.syncMeta === "1" && !before) {
                 const pairKey = getConversationPairKey(myId, userToChatId);
-                const [recentDesc, clearDoc, disappearAfterMs] = await Promise.all([
+                const [recentDesc, clearDoc, disappearAfterMs, peerPrivacy] = await Promise.all([
                     Message.find(queryFilter).sort({ createdAt: -1 }).limit(safeLimit),
                     ConversationClear.findOne({ participantsKey: pairKey })
                         .select("clearedAt")
                         .lean(),
                     getDisappearDurationMs(myId, userToChatId),
+                    getUserPrivacy(userToChatId),
                 ]);
 
                 return res.status(200).json({
                     messages: recentDesc.reverse(),
                     clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                     disappearAfterMs,
+                    peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
                     serverNow: new Date().toISOString(),
                 });
             }
@@ -137,17 +141,19 @@ export const getMessages = async (req, res) => {
 
         if (req.query.syncMeta === "1") {
             const pairKey = getConversationPairKey(myId, userToChatId);
-            const [messages, clearDoc, disappearAfterMs] = await Promise.all([
+            const [messages, clearDoc, disappearAfterMs, peerPrivacy] = await Promise.all([
                 Message.find(baseFilter).sort({ createdAt: 1 }),
                 ConversationClear.findOne({ participantsKey: pairKey })
                     .select("clearedAt")
                     .lean(),
                 getDisappearDurationMs(myId, userToChatId),
+                getUserPrivacy(userToChatId),
             ]);
             return res.status(200).json({
                 messages,
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                 disappearAfterMs,
+                peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
                 serverNow: new Date().toISOString(),
             });
         }

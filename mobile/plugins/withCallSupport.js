@@ -34,6 +34,8 @@ const REQUIRED_PERMISSIONS = [
   'android.permission.VIBRATE',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.USE_BIOMETRIC',
+  'android.permission.USE_FINGERPRINT',
   'android.permission.SYSTEM_ALERT_WINDOW',
   'android.permission.REQUEST_INSTALL_PACKAGES',
 ];

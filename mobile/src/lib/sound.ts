@@ -35,8 +35,8 @@ export async function playOutgoingRingback() {
 /**
  * Play crisp hangup tone when an active/ringing call disconnects.
  */
-export async function playEndCallTone() {
-  await stopCallSounds();
+export function playEndCallTone() {
+  stopCallSounds();
   playNativeEndCallTone();
 }
 

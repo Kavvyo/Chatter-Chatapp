@@ -3,7 +3,7 @@ import User from '../models/user.model.js';
 import cloudinary from '../lib/cloudinary.js'
 import { genrateToken } from '../lib/utils.js';
 import { sendEmail } from '../lib/sendEmail.js'
-import { cacheUserPrivacy } from '../lib/privacy.js';
+import { cacheUserPrivacy, sanitizeUserForPeer } from '../lib/privacy.js';
 import { io, broadcastOnlineUsers } from '../lib/socket.js';
 
 export const signup = async (req, res) => {
@@ -115,7 +115,7 @@ export const updateProfile = async(req, res) => {
 
 export const checkAuth = (req, res) => {
     try {
-        res.status(200).json(req.user);
+        res.status(200).json(sanitizeUserForPeer(req.user));
     } catch (error) {
         console.log('Error in checkAuth', error.message);
         res.status(500).json({message: 'Internal Server Error'})

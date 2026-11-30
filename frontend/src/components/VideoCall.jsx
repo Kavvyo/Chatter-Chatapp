@@ -47,13 +47,12 @@ function VideoCall() {
 
   const [isSwapped, setIsSwapped] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
-  const myProtectScreenshots = usePrivacyStore((s) => s.protectScreenshots);
   const peerScreenshotPrivacy = usePrivacyStore((s) => s.peerScreenshotPrivacy);
   const activePeerId = targetUser?._id || caller || null;
   const peerProtected = activePeerId
     ? peerScreenshotPrivacy[activePeerId] ?? targetUser?.screenshotPrivacy ?? false
     : false;
-  const protectScreenshots = myProtectScreenshots || Boolean(peerProtected);
+  const protectScreenshots = Boolean(peerProtected);
 
   useEffect(() => {
     if (!protectScreenshots) return undefined;

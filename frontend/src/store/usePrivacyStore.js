@@ -116,8 +116,9 @@ export const usePrivacyStore = create((set, get) => ({
     set({ isUpdatingPrivacy: true });
     try {
       const res = await axiosInstanace.put("/auth/privacy", patch);
-      if (res?.data) {
-        get().syncFromAuthUser(res.data);
+      const updatedUser = res?.data?.updatedUser || res?.data;
+      if (updatedUser && typeof updatedUser === "object") {
+        get().syncFromAuthUser(updatedUser);
       }
       return true;
     } catch (error) {

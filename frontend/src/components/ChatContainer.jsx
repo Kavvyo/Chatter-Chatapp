@@ -63,15 +63,11 @@ function ChatContainer() {
   } = useChatStore();
   const { authUser } = useAuthStore();
   const { packs, saveStickerToCollection } = useStickerStore();
-  const {
-    protectScreenshots: myProtectScreenshots,
-    peerScreenshotPrivacy,
-  } = usePrivacyStore();
+  const { peerScreenshotPrivacy } = usePrivacyStore();
   const protectScreenshots = Boolean(
-    myProtectScreenshots ||
-      (selectedUser?._id && peerScreenshotPrivacy[selectedUser._id] !== undefined
-        ? peerScreenshotPrivacy[selectedUser._id]
-        : selectedUser?.screenshotPrivacy)
+    selectedUser?._id && peerScreenshotPrivacy[selectedUser._id] !== undefined
+      ? peerScreenshotPrivacy[selectedUser._id]
+      : selectedUser?.screenshotPrivacy
   );
 
   const [previewSticker, setPreviewSticker] = useState(null);

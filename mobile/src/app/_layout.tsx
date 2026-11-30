@@ -19,7 +19,12 @@ import { usePrivacyStore } from '../store/usePrivacyStore';
 import { useToastStore } from '../store/useToastStore';
 import { setScreenshotProtection } from '../lib/callAudio';
 import { setupCallNotificationListeners } from '../lib/notifications';
-import { consumePendingCallActions, subscribeNativeCallActions } from '../lib/callPush';
+import {
+  consumePendingCallActions,
+  shouldBypassInitialBiometricLock,
+  subscribeNativeCallActions,
+  subscribeNativeIncomingCalls,
+} from '../lib/callPush';
 import { IncomingCallModal } from '../components/call/IncomingCallModal';
 import { ActiveCallView } from '../components/call/ActiveCallView';
 import { ThemedToast } from '../components/ui/ThemedToast';
@@ -33,7 +38,6 @@ export default function RootLayout() {
   const { authUser, isCheckingAuth, checkAuth, socket } = useAuthStore();
   const { theme, loadTheme } = useThemeStore();
   const {
-    protectScreenshots,
     biometricsEnabled,
     isLoaded: isPrivacyLoaded,
     peerScreenshotPrivacy,
@@ -74,7 +78,19 @@ export default function RootLayout() {
     if (!didInitBiometricRef.current) {
       didInitBiometricRef.current = true;
       if (Platform.OS === 'android' && biometricsEnabled) {
-        setIsAppLocked(true);
+        shouldBypassInitialBiometricLock()
+          .then((bypass) => {
+            const callState = useCallStore.getState();
+            if (!bypass && !callState.callActive && !callState.receivingCall) {
+              setIsAppLocked(true);
+            }
+          })
+          .catch(() => {
+            const callState = useCallStore.getState();
+            if (!callState.callActive && !callState.receivingCall) {
+              setIsAppLocked(true);
+            }
+          });
       }
       return;
     }
@@ -119,7 +135,7 @@ export default function RootLayout() {
     return () => sub.remove();
   }, [biometricsEnabled, authUser, isCallActiveOrRinging]);
 
-  // Enforce Android FLAG_SECURE on Chat and Voice/Video Call screens if either user enables Screenshot Privacy
+  // Enforce Android FLAG_SECURE on Chat and Voice/Video Call screens when the peer enables Screenshot Privacy
   useEffect(() => {
     const segs = segments as string[];
     const inChatScreen = segs[0] === 'chat';
@@ -129,15 +145,22 @@ export default function RootLayout() {
       ? peerScreenshotPrivacy[chatPeerId] ?? chatPeerUser?.screenshotPrivacy ?? false
       : false;
     const callPeerProtected = callPeerId
-      ? peerScreenshotPrivacy[String(callPeerId)] ?? callPeerUser?.screenshotPrivacy ?? true
+      ? peerScreenshotPrivacy[String(callPeerId)] ?? callPeerUser?.screenshotPrivacy ?? false
       : false;
 
     const shouldProtect =
-      (inChatScreen && (protectScreenshots || Boolean(chatPeerProtected))) ||
-      (isCallActiveOrRinging && (protectScreenshots || Boolean(callPeerProtected)));
+      (inChatScreen && Boolean(chatPeerProtected)) ||
+      (isCallActiveOrRinging && Boolean(callPeerProtected));
     setScreenshotProtection(shouldProtect);
+
+    if (Platform.OS !== 'android') return undefined;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        setScreenshotProtection(shouldProtect);
+      }
+    });
+    return () => sub.remove();
   }, [
-    protectScreenshots,
     peerScreenshotPrivacy,
     segments,
     isCallActiveOrRinging,
@@ -217,26 +240,40 @@ export default function RootLayout() {
       },
     });
 
+    useFriendsStore.getState().getFriends(true).catch(() => {});
+
+    const toPushCallData = (payload: any) => ({
+      from: payload.callerId,
+      name: payload.callerName,
+      avatar: payload.callerAvatar,
+      callType: payload.callType === 'audio' || payload.callType === 'voice' ? 'voice' : 'video',
+      roomName: payload.callId,
+      token: payload.token || undefined,
+      url: payload.url || undefined,
+      sentAt: payload.sentAt || payload.timestampMs,
+      callerScreenshotPrivacy:
+        typeof payload.callerScreenshotPrivacy === 'boolean'
+          ? payload.callerScreenshotPrivacy
+          : true,
+    });
+
     const handleNativeCallAction = (payload: any) => {
       if (!payload?.callerId) return;
       if (payload.action === 'accept') {
-        receivePushCall(
-          {
-            from: payload.callerId,
-            name: payload.callerName,
-            avatar: payload.callerAvatar,
-            callType: payload.callType === 'audio' ? 'voice' : 'video',
-            roomName: payload.callId,
-            sentAt: payload.timestampMs,
-          },
-          true
-        );
+        setIsAppLocked(false);
+        receivePushCall(toPushCallData(payload), true);
       } else if (payload.action === 'decline') {
         rejectCall(payload.callerId);
       }
     };
 
+    const handleNativeIncomingCall = (payload: any) => {
+      if (!payload?.callerId) return;
+      receivePushCall(toPushCallData(payload), false);
+    };
+
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
+    const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
     });
@@ -244,6 +281,7 @@ export default function RootLayout() {
     return () => {
       unsubNotif?.();
       unsubNative();
+      unsubIncoming();
     };
   }, [authUser?._id]);
 
@@ -323,7 +361,13 @@ export default function RootLayout() {
         <IncomingCallModal />
         <ActiveCallView />
         <BiometricLockOverlay
-          visible={Boolean(Platform.OS === 'android' && authUser && biometricsEnabled && isAppLocked)}
+          visible={Boolean(
+            Platform.OS === 'android' &&
+              authUser &&
+              biometricsEnabled &&
+              isAppLocked &&
+              !isCallActiveOrRinging
+          )}
           onUnlock={() => setIsAppLocked(false)}
           onPromptStateChange={(active) => {
             biometricPromptActiveRef.current = active;

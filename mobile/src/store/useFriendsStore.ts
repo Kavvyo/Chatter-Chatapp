@@ -51,6 +51,12 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
     if (cachedFriends && cachedFriends.length > 0 && get().friends.length === 0) {
       updates.friends = cachedFriends;
       prefetchImageUrls(cachedFriends.map((f) => f.profilePic));
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().setPeerPrivacyBatch(cachedFriends);
+      } catch {
+        // ignore
+      }
     }
     if (cachedPending && cachedPending.length > 0 && get().pendingRequests.length === 0) {
       updates.pendingRequests = cachedPending;

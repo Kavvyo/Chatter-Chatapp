@@ -140,9 +140,21 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     set({ isSyncingServer: true });
     try {
       const res = await axiosInstance.put('/auth/privacy', patch);
-      const data = res?.data;
-      if (data && typeof data === 'object') {
-        get().syncFromAuthUser(data);
+      const updatedUser = res?.data?.updatedUser || res?.data;
+      if (updatedUser && typeof updatedUser === 'object') {
+        get().syncFromAuthUser(updatedUser);
+        try {
+          const { useAuthStore } = require('./useAuthStore');
+          const { setCachedAuthUser } = require('../lib/cache');
+          const curAuth = useAuthStore.getState().authUser;
+          if (curAuth && updatedUser._id && String(curAuth._id) === String(updatedUser._id)) {
+            const merged = { ...curAuth, ...updatedUser };
+            useAuthStore.setState({ authUser: merged });
+            setCachedAuthUser(merged);
+          }
+        } catch {
+          // ignore
+        }
       }
       return true;
     } catch {
