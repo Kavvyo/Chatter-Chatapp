@@ -14,6 +14,7 @@ import {
   type PendingStickerOutboxItem,
 } from '../lib/cache';
 import {
+  downloadStickerAsBase64,
   readStickerBase64,
   resolveLocalStickerUri,
   saveReceivedSticker,
@@ -36,6 +37,8 @@ export interface Message {
   stickerStatus?: 'uploading' | 'queued' | 'downloading' | 'sent';
   localOnly?: boolean;
   read: boolean;
+  delivered?: boolean;
+  expiresAt?: string | null;
   createdAt: string;
 }
 
@@ -46,6 +49,10 @@ export interface ChatUser {
   profilePic?: string;
   isVerified: boolean;
   lastSeen?: string | null;
+  screenshotPrivacy?: boolean;
+  hideActiveStatus?: boolean;
+  hideLastSeen?: boolean;
+  isPublic?: boolean;
 }
 
 const INITIAL_PAGE_LIMIT = 50;
@@ -58,6 +65,12 @@ function toLocalCutoffIso(serverClearedAtIso?: string | null, serverNowIso?: str
     ? Date.now() - new Date(serverNowIso).getTime()
     : 0;
   return new Date(serverClearMs + (Number.isNaN(offsetMs) ? 0 : offsetMs)).toISOString();
+}
+
+function filterExpiredMessages<T extends { expiresAt?: string | null }>(list: T[]): T[] {
+  if (!Array.isArray(list) || list.length === 0) return list;
+  const now = Date.now();
+  return list.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now);
 }
 
 function pruneMessagesBefore(
@@ -337,6 +350,7 @@ interface ChatState {
   messages: Message[];
   messagesByUser: Record<string, Message[]>;
   hasMoreOlderByUser: Record<string, boolean>;
+  disappearAfterMsByUser: Record<string, number>;
   users: ChatUser[];
   selectedUser: ChatUser | null;
   isUsersLoading: boolean;
@@ -359,6 +373,8 @@ interface ChatState {
   fetchUnreadCounts: () => Promise<void>;
   markMessageAsRead: (userId: string, messageIds?: string[]) => Promise<void>;
   setIsTyping: (isTyping: boolean) => void;
+  setDisappearingTimer: (userId: string, durationMs: number) => Promise<void>;
+  purgeExpiredLocalMessages: () => Promise<void>;
   reset: () => void;
 }
 
@@ -366,6 +382,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   messagesByUser: {},
   hasMoreOlderByUser: {},
+  disappearAfterMsByUser: {},
   users: [],
   selectedUser: null,
   isUsersLoading: false,
@@ -405,6 +422,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const res = await axiosInstance.get('/messages/users');
       const verifiedUsers = (res.data as ChatUser[]).filter((u) => u.isVerified);
       set({ users: verifiedUsers });
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().setPeerPrivacyBatch(verifiedUsers);
+      } catch {
+        // ignore
+      }
       if (myId) {
         setCachedUsers(myId, verifiedUsers);
       }
@@ -455,13 +478,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
         const payload = res.data as
           | Message[]
-          | { messages: Message[]; clearedAt?: string | null; serverCount?: number; serverNow?: string };
+          | {
+              messages: Message[];
+              clearedAt?: string | null;
+              serverCount?: number;
+              serverNow?: string;
+              disappearAfterMs?: number;
+            };
         const delta = Array.isArray(payload) ? payload : payload.messages || [];
         const clearedAt = Array.isArray(payload) ? null : payload.clearedAt || null;
         const serverCount = Array.isArray(payload) ? undefined : payload.serverCount;
         const serverNow = Array.isArray(payload) ? null : payload.serverNow || null;
+        const disappearMs =
+          !Array.isArray(payload) && typeof payload.disappearAfterMs === 'number'
+            ? payload.disappearAfterMs
+            : undefined;
+        if (disappearMs !== undefined) {
+          set((state) => ({
+            disappearAfterMsByUser: { ...state.disappearAfterMsByUser, [peerId]: disappearMs },
+          }));
+        }
 
-        const latestList = get().messagesByUser[peerId] || cached;
+        const latestList = filterExpiredMessages(get().messagesByUser[peerId] || cached);
         let prunedBase = latestList;
         if (clearedAt) {
           const localCutoff = toLocalCutoffIso(clearedAt, serverNow) || clearedAt;
@@ -474,7 +512,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const wasPruned = prunedBase.length !== latestList.length;
 
         if (wasPruned || delta.length > 0) {
-          const merged = mergeMessagesById(prunedBase, delta);
+          const merged = filterExpiredMessages(mergeMessagesById(prunedBase, delta));
 
           set((state) => {
             const nextUnread =
@@ -522,8 +560,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
         const payload = res.data as
           | Message[]
-          | { messages: Message[]; clearedAt?: string | null };
-        const fetched = Array.isArray(payload) ? payload : payload.messages || [];
+          | {
+              messages: Message[];
+              clearedAt?: string | null;
+              disappearAfterMs?: number;
+              serverNow?: string;
+            };
+        const fetchedRaw = Array.isArray(payload) ? payload : payload.messages || [];
+        const fetched = filterExpiredMessages(fetchedRaw);
+        const disappearMs =
+          !Array.isArray(payload) && typeof payload.disappearAfterMs === 'number'
+            ? payload.disappearAfterMs
+            : undefined;
 
         set((state) => ({
           messagesByUser: { ...state.messagesByUser, [peerId]: fetched },
@@ -531,6 +579,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...state.hasMoreOlderByUser,
             [peerId]: fetched.length >= INITIAL_PAGE_LIMIT,
           },
+          ...(disappearMs !== undefined
+            ? {
+                disappearAfterMsByUser: {
+                  ...state.disappearAfterMsByUser,
+                  [peerId]: disappearMs,
+                },
+              }
+            : {}),
           messages: state.selectedUser?._id === peerId || !state.selectedUser ? fetched : state.messages,
         }));
 
@@ -922,6 +978,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     socket.off('newSticker');
     socket.off('stickerRequested');
     socket.off('stickerDelivered');
+    socket.off('messageDelivered');
+    socket.off('disappearingUpdated');
     socket.off('messageRead');
     socket.off('conversationCleared');
     socket.off('typing');
@@ -1062,6 +1120,59 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     });
 
+    socket.on('messageDelivered', async ({ messageIds = [] }: { messageIds?: string[] }) => {
+      const idSet = new Set(
+        (Array.isArray(messageIds) ? messageIds : []).map((id) => id?.toString()).filter(Boolean)
+      );
+      if (idSet.size === 0) return;
+
+      const myId = useAuthStore.getState().authUser?._id;
+      const { messagesByUser, selectedUser } = get();
+      const nextByUser: Record<string, Message[]> = {};
+      let anyChanged = false;
+
+      for (const [peerId, list] of Object.entries(messagesByUser)) {
+        if (!Array.isArray(list)) continue;
+        let peerChanged = false;
+        const updated = list.map((m) => {
+          if (idSet.has(m._id?.toString()) && !m.delivered) {
+            peerChanged = true;
+            return { ...m, delivered: true };
+          }
+          return m;
+        });
+        nextByUser[peerId] = updated;
+        if (peerChanged) {
+          anyChanged = true;
+          if (myId) setCachedMessages(myId, peerId, updated);
+        }
+      }
+
+      if (!anyChanged) return;
+      set((state) => ({
+        messagesByUser: nextByUser,
+        messages:
+          selectedUser && nextByUser[selectedUser._id]
+            ? nextByUser[selectedUser._id]
+            : state.messages.map((m) =>
+                idSet.has(m._id?.toString()) ? { ...m, delivered: true } : m
+              ),
+      }));
+    });
+
+    socket.on(
+      'disappearingUpdated',
+      ({ userId: peerId, disappearAfterMs }: { userId?: string; disappearAfterMs?: number }) => {
+        if (!peerId || typeof disappearAfterMs !== 'number') return;
+        set((state) => ({
+          disappearAfterMsByUser: {
+            ...state.disappearAfterMsByUser,
+            [peerId.toString()]: disappearAfterMs,
+          },
+        }));
+      }
+    );
+
     socket.on(
       'conversationCleared',
       async ({ peerId, clearedAt }: { peerId: string; clearedAt?: string }) => {
@@ -1087,7 +1198,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     socket.on(
       'newSticker',
       async (
-        incoming: Message & { dataBase64?: string; stickerHash: string }
+        incoming: Message & { dataBase64?: string; stickerUrl?: string; stickerHash: string }
       ) => {
         const myId = useAuthStore.getState().authUser?._id;
         const senderId = incoming.senderId?.toString();
@@ -1101,7 +1212,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const isRetryPayload = incoming._id?.startsWith('stk_retry_');
         const receivedAt = Date.now();
 
-        const { dataBase64, ...rest } = incoming;
+        const { dataBase64, stickerUrl, ...rest } = incoming;
 
         let existingList = get().messagesByUser[peerId];
         if ((!existingList || existingList.length === 0) && myId) {
@@ -1116,6 +1227,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ...(existingLocalUri ? { stickerUri: existingLocalUri } : {}),
           stickerStatus: alreadyOnDevice ? 'sent' : 'downloading',
           localOnly: true,
+          delivered: Boolean(incoming.delivered),
+          expiresAt: incoming.expiresAt || null,
           clientCreatedAt: receivedAt,
         };
 
@@ -1145,26 +1258,38 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         const { selectedUser, unreadCounts } = get();
         const isViewing = Boolean(selectedUser && selectedUser._id.toString() === peerId);
+        const needsCloudFetchFirst =
+          !isFromMe && !alreadyOnDevice && !dataBase64 && Boolean(stickerUrl);
+
+        const ackStickerReceipt = () => {
+          if (isFromMe) return;
+          socket.emit('stickerDelivered', {
+            to: senderId,
+            messageId: incoming._id,
+            stickerHash: incoming.stickerHash,
+          });
+          const activePeerId = get().selectedUser?._id?.toString();
+          if (activePeerId === peerId) {
+            get().markMessageAsRead(activePeerId, [incoming._id]);
+          }
+        };
 
         if (isViewing) {
           set((state) => ({
             messages: updatedList,
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
           }));
-          if (!isFromMe) {
+          if (!isFromMe && !needsCloudFetchFirst) {
+            ackStickerReceipt();
+          }
+        } else if (!isFromMe) {
+          if (!needsCloudFetchFirst) {
             socket.emit('stickerDelivered', {
               to: senderId,
               messageId: incoming._id,
               stickerHash: incoming.stickerHash,
             });
-            get().markMessageAsRead(selectedUser!._id, [incoming._id]);
           }
-        } else if (!isFromMe) {
-          socket.emit('stickerDelivered', {
-            to: senderId,
-            messageId: incoming._id,
-            stickerHash: incoming.stickerHash,
-          });
           const nextUnread = {
             ...unreadCounts,
             [peerId]: (unreadCounts[peerId] || 0) + 1,
@@ -1185,8 +1310,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return;
         }
 
-        if (dataBase64) {
-          const savedUri = await saveReceivedSticker(incoming.stickerHash, dataBase64);
+        let resolvedBase64 = dataBase64 || null;
+        if (!resolvedBase64 && stickerUrl) {
+          resolvedBase64 = await downloadStickerAsBase64(stickerUrl);
+        }
+
+        if (resolvedBase64) {
+          const savedUri = await saveReceivedSticker(incoming.stickerHash, resolvedBase64);
           const minAnimMs = Math.max(0, 360 - (Date.now() - receivedAt));
           if (minAnimMs > 0) {
             await new Promise<void>((r) => setTimeout(r, minAnimMs));
@@ -1204,6 +1334,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
             get,
             set
           );
+          if (needsCloudFetchFirst) {
+            ackStickerReceipt();
+          }
         } else if (!isFromMe) {
           if (myId) setCachedMessages(myId, peerId, updatedList);
           socket.emit('requestSticker', {
@@ -1254,6 +1387,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (peerId && stickerHash) {
           markStickerHashKnownByPeer(peerId.toString(), stickerHash);
         }
+        if (peerId && messageId) {
+          await patchPeerMessages(
+            peerId.toString(),
+            (m) => m._id === messageId && !m.delivered,
+            (m) => ({ ...m, delivered: true }),
+            get,
+            set
+          );
+        }
         const myId = useAuthStore.getState().authUser?._id;
         if (myId && messageId) {
           const outbox = await getPendingStickerOutbox(myId);
@@ -1277,6 +1419,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     socket.off('newSticker');
     socket.off('stickerRequested');
     socket.off('stickerDelivered');
+    socket.off('messageDelivered');
+    socket.off('disappearingUpdated');
     socket.off('messageRead');
     socket.off('conversationCleared');
     socket.off('typing');
@@ -1435,6 +1579,53 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setIsTyping: (isTyping: boolean) => set({ isTyping }),
 
+  setDisappearingTimer: async (userId: string, durationMs: number) => {
+    if (!userId) return;
+    set((state) => ({
+      disappearAfterMsByUser: { ...state.disappearAfterMsByUser, [userId]: durationMs },
+    }));
+    try {
+      await axiosInstance.put(`/messages/disappearing/${userId}`, { durationMs });
+    } catch {
+      // Revert only if needed on next sync
+    }
+  },
+
+  purgeExpiredLocalMessages: async () => {
+    const myId = useAuthStore.getState().authUser?._id;
+    const { messagesByUser, selectedUser } = get();
+    const now = Date.now();
+    const nextByUser: Record<string, Message[]> = {};
+    let changedAny = false;
+
+    for (const [peerId, list] of Object.entries(messagesByUser)) {
+      if (!Array.isArray(list)) continue;
+      const filtered = list.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now);
+      if (filtered.length !== list.length) {
+        changedAny = true;
+        nextByUser[peerId] = filtered;
+        if (myId) {
+          setCachedMessages(myId, peerId, filtered);
+        }
+      } else {
+        nextByUser[peerId] = list;
+      }
+    }
+
+    if (!changedAny) return;
+    set((state) => {
+      const activeId = selectedUser?._id?.toString();
+      const nextActive =
+        activeId && nextByUser[activeId]
+          ? nextByUser[activeId]
+          : state.messages.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now);
+      return {
+        messagesByUser: nextByUser,
+        messages: nextActive,
+      };
+    });
+  },
+
   reset: () => {
     sentStickerHashesByPeer.clear();
     recentReadIds.clear();
@@ -1442,6 +1633,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       messages: [],
       messagesByUser: {},
       hasMoreOlderByUser: {},
+      disappearAfterMsByUser: {},
       users: [],
       selectedUser: null,
       isUsersLoading: false,

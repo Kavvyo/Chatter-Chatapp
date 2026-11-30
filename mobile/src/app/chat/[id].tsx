@@ -8,9 +8,12 @@ import {
   KeyboardAvoidingView,
   Platform,
   TouchableOpacity,
+  Modal,
+  Pressable,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { Clock, Trash2, UserMinus, Check } from 'lucide-react-native';
 import { useChatStore, type Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -24,6 +27,7 @@ import Avatar from '../../components/ui/Avatar';
 
 export default function ChatConversationScreen() {
   const { id, unreadCount: paramUnreadCount } = useLocalSearchParams<{ id: string; unreadCount?: string }>();
+  const router = useRouter();
   const { theme } = useThemeStore();
   const { authUser, socket } = useAuthStore();
   const {
@@ -38,11 +42,14 @@ export default function ChatConversationScreen() {
     isTyping,
     deleteAllMessages,
     markMessageAsRead,
+    disappearAfterMsByUser,
+    setDisappearingTimer,
     users,
     getUsers,
   } = useChatStore();
-  const { friends } = useFriendsStore();
+  const { friends, unfriendUser } = useFriendsStore();
   const { showAlert, showToast } = useToastStore();
+  const [menuVisible, setMenuVisible] = useState(false);
 
   const flatListRef = useRef<FlatList<Message>>(null);
   const initialUnreadCountRef = useRef<number>(
@@ -139,10 +146,17 @@ export default function ChatConversationScreen() {
     await loadOlderMessages(id);
   };
 
+  const currentDisappearMs = id ? disappearAfterMsByUser[id] || 0 : 0;
+
   const handleMenuPress = () => {
+    setMenuVisible(true);
+  };
+
+  const handleConfirmClearChat = () => {
+    setMenuVisible(false);
     showAlert(
       'Clear Conversation',
-      'Are you sure you want to delete all messages in this conversation? This cannot be undone.',
+      'Are you sure you want to delete all messages and local stickers in this conversation? This cannot be undone.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -156,6 +170,40 @@ export default function ChatConversationScreen() {
           },
         },
       ]
+    );
+  };
+
+  const handleConfirmUnfriend = () => {
+    setMenuVisible(false);
+    showAlert(
+      'Unfriend User',
+      `Remove ${selectedUser?.fullName || 'this user'} from friends and delete your conversation?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Unfriend',
+          style: 'destructive',
+          onPress: async () => {
+            if (id) {
+              await unfriendUser(id);
+              showToast('Unfriended successfully', 'info');
+              router.back();
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleSelectDisappearing = async (durationMs: number, label: string) => {
+    if (!id) return;
+    await setDisappearingTimer(id, durationMs);
+    setMenuVisible(false);
+    showToast(
+      durationMs > 0
+        ? `Disappearing messages set to ${label}`
+        : 'Disappearing messages turned off',
+      'success'
     );
   };
 
@@ -269,6 +317,91 @@ export default function ChatConversationScreen() {
         {/* Bottom Input Field */}
         <MessageInput />
       </KeyboardAvoidingView>
+
+      <Modal
+        visible={menuVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMenuVisible(false)}
+      >
+        <Pressable style={styles.menuOverlay} onPress={() => setMenuVisible(false)}>
+          <Pressable
+            style={[
+              styles.menuSheet,
+              { backgroundColor: theme.base200, borderColor: theme.base300 },
+            ]}
+            onPress={() => {}}
+          >
+            <View style={styles.menuSectionHeader}>
+              <Clock size={16} color={theme.primary} />
+              <Text style={[styles.menuSectionTitle, { color: theme.baseContent }]}>
+                Disappearing Messages
+              </Text>
+            </View>
+            <Text style={[styles.menuSectionDesc, { color: theme.baseContentMuted }]}>
+              New messages disappear from both devices and servers after the timer expires.
+            </Text>
+
+            <View style={styles.timerGrid}>
+              {[
+                { label: 'Off', ms: 0 },
+                { label: '1 hr', ms: 3600000 },
+                { label: '5 hrs', ms: 18000000 },
+                { label: '24 hrs', ms: 86400000 },
+              ].map((opt) => {
+                const active = currentDisappearMs === opt.ms;
+                return (
+                  <TouchableOpacity
+                    key={opt.label}
+                    activeOpacity={0.8}
+                    onPress={() => handleSelectDisappearing(opt.ms, opt.label)}
+                    style={[
+                      styles.timerChip,
+                      {
+                        backgroundColor: active ? theme.primary : theme.base300,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.timerChipText,
+                        { color: active ? theme.primaryContent : theme.baseContent },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                    {active && <Check size={12} color={theme.primaryContent} strokeWidth={3} />}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <View style={[styles.menuDivider, { backgroundColor: theme.base300 }]} />
+
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={handleConfirmClearChat}
+              style={styles.menuActionRow}
+            >
+              <Trash2 size={18} color={theme.error} />
+              <Text style={[styles.menuActionText, { color: theme.error }]}>
+                Clear Conversation
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={handleConfirmUnfriend}
+              style={styles.menuActionRow}
+            >
+              <UserMinus size={18} color={theme.error} />
+              <Text style={[styles.menuActionText, { color: theme.error }]}>
+                Unfriend
+              </Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -342,6 +475,63 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: -0.3,
     marginTop: 4,
+  },
+  menuOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.52)',
+    justifyContent: 'flex-end',
+    padding: 16,
+  },
+  menuSheet: {
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 18,
+    gap: 10,
+  },
+  menuSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  menuSectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  menuSectionDesc: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  timerGrid: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 4,
+  },
+  timerChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 10,
+    borderRadius: 12,
+  },
+  timerChipText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  menuDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginVertical: 4,
+  },
+  menuActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 10,
+  },
+  menuActionText: {
+    fontSize: 15,
+    fontWeight: '600',
   },
   emptyText: {
     fontSize: 14,

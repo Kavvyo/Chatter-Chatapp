@@ -1,32 +1,340 @@
-const { withAndroidManifest, AndroidConfig } = require('expo/config-plugins');
+const fs = require('fs');
+const path = require('path');
+const {
+  AndroidConfig,
+  withAndroidManifest,
+  withAppBuildGradle,
+  withDangerousMod,
+  withMainActivity,
+  withMainApplication,
+} = require('@expo/config-plugins');
+
+const NATIVE_KOTLIN_FILES = [
+  'CallPushBridge.kt',
+  'CallActionReceiver.kt',
+  'IncomingCallActivity.kt',
+  'ChatterFirebaseMessagingService.kt',
+  'CallPushPackage.kt',
+  'AppUpdaterModule.kt',
+];
+
+const FILE_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <cache-path name="apk_updates" path="updates/" />
+</paths>
+`;
+
+const REQUIRED_PERMISSIONS = [
+  'android.permission.CAMERA',
+  'android.permission.RECORD_AUDIO',
+  'android.permission.MODIFY_AUDIO_SETTINGS',
+  'android.permission.ACCESS_NETWORK_STATE',
+  'android.permission.WAKE_LOCK',
+  'android.permission.BLUETOOTH_CONNECT',
+  'android.permission.VIBRATE',
+  'android.permission.POST_NOTIFICATIONS',
+  'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.SYSTEM_ALERT_WINDOW',
+  'android.permission.REQUEST_INSTALL_PACKAGES',
+];
+
+function ensureApkFileProvider(application) {
+  application.provider = application.provider || [];
+  const name = '.ChatterApkFileProvider';
+  let entry = application.provider.find((item) => item?.$?.['android:name'] === name);
+  const providerObj = {
+    $: {
+      'android:name': name,
+      'android:authorities': '${applicationId}.apkfileprovider',
+      'android:exported': 'false',
+      'android:grantUriPermissions': 'true',
+    },
+    'meta-data': [
+      {
+        $: {
+          'android:name': 'android.support.FILE_PROVIDER_PATHS',
+          'android:resource': '@xml/file_paths',
+        },
+      },
+    ],
+  };
+  if (!entry) {
+    application.provider.push(providerObj);
+  } else {
+    Object.assign(entry, providerObj);
+  }
+}
+
+function ensureActivity(application, name, attrs) {
+  application.activity = application.activity || [];
+  let entry = application.activity.find((item) => item?.$?.['android:name'] === name);
+  if (!entry) {
+    entry = { $: { 'android:name': name, ...attrs } };
+    application.activity.push(entry);
+  } else {
+    entry.$ = { ...entry.$, ...attrs };
+  }
+  return entry;
+}
+
+function ensureReceiver(application, name, attrs) {
+  application.receiver = application.receiver || [];
+  let entry = application.receiver.find((item) => item?.$?.['android:name'] === name);
+  if (!entry) {
+    entry = { $: { 'android:name': name, ...attrs } };
+    application.receiver.push(entry);
+  } else {
+    entry.$ = { ...entry.$, ...attrs };
+  }
+  return entry;
+}
+
+function ensureFcmService(application) {
+  application.service = application.service || [];
+  const name = '.ChatterFirebaseMessagingService';
+  let entry = application.service.find((item) => item?.$?.['android:name'] === name);
+  if (!entry) {
+    entry = {
+      $: {
+        'android:name': name,
+        'android:exported': 'false',
+      },
+      'intent-filter': [
+        {
+          $: { 'android:priority': '10' },
+          action: [{ $: { 'android:name': 'com.google.firebase.MESSAGING_EVENT' } }],
+        },
+      ],
+    };
+    application.service.push(entry);
+  } else {
+    entry.$ = {
+      ...entry.$,
+      'android:exported': 'false',
+    };
+    entry['intent-filter'] = [
+      {
+        $: { 'android:priority': '10' },
+        action: [{ $: { 'android:name': 'com.google.firebase.MESSAGING_EVENT' } }],
+      },
+    ];
+  }
+}
 
 /**
- * Config plugin enabling Android System Picture-in-Picture (PiP) on MainActivity
- * and declaring call notification/audio permissions cleanly.
+ * Finds the matching closing brace '}' for the opening brace at `openIdx`,
+ * skipping Groovy/Java comments and quoted strings.
  */
-module.exports = function withCallSupport(config) {
-  config = AndroidConfig.Permissions.withPermissions(config, [
-    'android.permission.USE_FULL_SCREEN_INTENT',
-    'android.permission.POST_NOTIFICATIONS',
-    'android.permission.BLUETOOTH_CONNECT',
-  ]);
-
-  config = withAndroidManifest(config, (modConfig) => {
-    const application = modConfig.modResults.manifest.application?.[0];
-    if (!application || !Array.isArray(application.activity)) {
-      return modConfig;
+function findClosingBrace(source, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      if (nl === -1) break;
+      i = nl;
+      continue;
     }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < source.length) {
+        if (source[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
 
-    const mainActivity = application.activity.find(
-      (act) => act.$?.['android:name'] === '.MainActivity'
+module.exports = function withCallSupport(config) {
+  config = AndroidConfig.Permissions.withPermissions(config, REQUIRED_PERMISSIONS);
+
+  config = withAndroidManifest(config, (cfg) => {
+    const manifest = cfg.modResults.manifest;
+    const application = manifest.application?.[0];
+    if (!application) return cfg;
+
+    const mainActivity = (application.activity || []).find(
+      (item) => item?.$?.['android:name'] === '.MainActivity'
     );
-
-    if (mainActivity && mainActivity.$) {
+    if (mainActivity) {
       mainActivity.$['android:supportsPictureInPicture'] = 'true';
       mainActivity.$['android:resizeableActivity'] = 'true';
+      const currentChanges = mainActivity.$['android:configChanges'] || '';
+      if (!currentChanges.includes('assetsPaths')) {
+        mainActivity.$['android:configChanges'] = currentChanges
+          ? `${currentChanges}|assetsPaths`
+          : 'keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths';
+      }
     }
 
-    return modConfig;
+    ensureActivity(application, '.IncomingCallActivity', {
+      'android:exported': 'false',
+      'android:excludeFromRecents': 'true',
+      'android:launchMode': 'singleTop',
+      'android:showWhenLocked': 'true',
+      'android:turnScreenOn': 'true',
+      'android:screenOrientation': 'portrait',
+      'android:taskAffinity': '',
+      'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
+    });
+
+    ensureReceiver(application, '.CallActionReceiver', {
+      'android:exported': 'false',
+    });
+
+    ensureApkFileProvider(application);
+    ensureFcmService(application);
+
+    return cfg;
+  });
+
+  config = withAppBuildGradle(config, (cfg) => {
+    let contents = cfg.modResults.contents;
+    if (!contents.includes('expo.modules.notifications')) {
+      const notifBlock = [
+        '    if (findProject(":expo-notifications") != null) {',
+        '        implementation(project(":expo-notifications"))',
+        '    } else {',
+        '        def expoNotifPkg = new groovy.json.JsonSlurper().parse(',
+        '            new File(rootDir, "../node_modules/expo-notifications/package.json")',
+        '        )',
+        '        implementation("host.exp.exponent:expo.modules.notifications:${expoNotifPkg.version}")',
+        '    }',
+        '    implementation("com.google.firebase:firebase-messaging:25.0.1")',
+      ].join('\n');
+      // Insert at the end of top-level `dependencies { ... }` so nested if/else blocks are never split.
+      const depsMatch = /^dependencies\s*\{/m.exec(contents);
+      const openIdx = depsMatch ? contents.indexOf('{', depsMatch.index) : -1;
+      const closeIdx = openIdx !== -1 ? findClosingBrace(contents, openIdx) : -1;
+      if (closeIdx !== -1) {
+        const prefix = contents.slice(0, closeIdx).replace(/[ \t]*$/, '');
+        const sep = prefix.endsWith('\n') ? '' : '\n';
+        contents = `${prefix}${sep}\n${notifBlock}\n${contents.slice(closeIdx)}`;
+      } else {
+        contents = contents.replace(
+          /(implementation\(["']com\.facebook\.react:react-android["']\))/,
+          (_, m) => `${m}\n\n${notifBlock}`
+        );
+      }
+    }
+    cfg.modResults.contents = contents;
+    return cfg;
+  });
+
+  config = withDangerousMod(config, [
+    'android',
+    async (cfg) => {
+      const pkg = cfg.android?.package || 'com.kavindu.chatter';
+      const pkgPath = pkg.replace(/\./g, path.sep);
+      const srcDir = path.join(cfg.modRequest.projectRoot, 'plugins', 'native-android');
+      const destDir = path.join(cfg.modRequest.platformProjectRoot, 'app', 'src', 'main', 'java', pkgPath);
+      fs.mkdirSync(destDir, { recursive: true });
+      for (const fileName of NATIVE_KOTLIN_FILES) {
+        const srcFile = path.join(srcDir, fileName);
+        if (fs.existsSync(srcFile)) {
+          fs.copyFileSync(srcFile, path.join(destDir, fileName));
+        }
+      }
+
+      const filePathsDest = path.join(
+        cfg.modRequest.platformProjectRoot,
+        'app',
+        'src',
+        'main',
+        'res',
+        'xml',
+        'file_paths.xml'
+      );
+      fs.mkdirSync(path.dirname(filePathsDest), { recursive: true });
+      fs.writeFileSync(filePathsDest, FILE_PATHS_XML, 'utf8');
+      return cfg;
+    },
+  ]);
+
+  config = withMainApplication(config, (cfg) => {
+    let contents = cfg.modResults.contents;
+    if (!contents.includes('add(CallPushPackage())')) {
+      if (contents.includes('add(StickerIntentPackage())')) {
+        contents = contents.replace(
+          /(add\(StickerIntentPackage\(\)\))/,
+          '$1\n          add(CallPushPackage())'
+        );
+      } else if (contents.includes('// add(MyReactNativePackage())')) {
+        contents = contents.replace(
+          '// add(MyReactNativePackage())',
+          '// add(MyReactNativePackage())\n          add(CallPushPackage())'
+        );
+      } else {
+        contents = contents.replace(
+          /(PackageList\(this\)\.packages\.apply\s*\{)/,
+          '$1\n          add(CallPushPackage())'
+        );
+      }
+    }
+    cfg.modResults.contents = contents;
+    return cfg;
+  });
+
+  config = withMainActivity(config, (cfg) => {
+    let contents = cfg.modResults.contents;
+    if (!contents.includes('import android.content.Intent')) {
+      contents = contents.replace(
+        'import android.os.Build',
+        'import android.content.Intent\nimport android.os.Build'
+      );
+    }
+    if (!contents.includes('CallPushBridge.registerLifecycle(application)')) {
+      if (contents.includes('StickerIntentHandler.handleIntent(this, intent)')) {
+        contents = contents.replace(
+          /(super\.onCreate\(null\)\s*\n\s*StickerIntentHandler\.handleIntent\(this, intent\))/,
+          '$1\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.handleCallIntent(this, intent)'
+        );
+      } else {
+        contents = contents.replace(
+          'super.onCreate(null)',
+          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.handleCallIntent(this, intent)'
+        );
+      }
+    }
+    if (!contents.includes('override fun onNewIntent(')) {
+      contents = contents.replace(
+        'override fun getMainComponentName(): String = "main"',
+        'override fun onNewIntent(intent: Intent) {\n    super.onNewIntent(intent)\n    setIntent(intent)\n    CallPushBridge.handleCallIntent(this, intent)\n  }\n\n  override fun getMainComponentName(): String = "main"'
+      );
+    } else if (!contents.match(/onNewIntent[\s\S]*?CallPushBridge\.handleCallIntent/)) {
+      if (contents.match(/onNewIntent[\s\S]*?StickerIntentHandler\.handleIntent\(this, intent\)/)) {
+        contents = contents.replace(
+          /(override fun onNewIntent[\s\S]*?StickerIntentHandler\.handleIntent\(this, intent\))/,
+          '$1\n    CallPushBridge.handleCallIntent(this, intent)'
+        );
+      } else {
+        contents = contents.replace(
+          /(override fun onNewIntent[\s\S]*?setIntent\(intent\))/,
+          '$1\n    CallPushBridge.handleCallIntent(this, intent)'
+        );
+      }
+    }
+    cfg.modResults.contents = contents;
+    return cfg;
   });
 
   return config;

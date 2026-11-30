@@ -3,13 +3,24 @@ import http from 'http';
 import express from 'express';
 import { AccessToken } from 'livekit-server-sdk';
 import User from '../models/user.model.js';
-import { sendIncomingCallPush, sendMissedCallPush } from './pushNotifications.js';
+import { sendIncomingCallPush, sendMissedCallPush, sendNewMessagePush } from './pushNotifications.js';
 import { checkAreFriends } from './friendshipCache.js';
-import { relayOrQueueSticker, flushPendingStickersForUser } from './stickerRelay.js';
+import {
+    relayOrQueueSticker,
+    flushPendingStickersForUser,
+    acknowledgePendingSticker,
+} from './stickerRelay.js';
+import {
+    cacheUserPrivacy,
+    getUserPrivacy,
+    filterVisibleOnlineUserIds,
+} from './privacy.js';
 import {
     buildMessagePayload,
     persistMessageInBackground,
     markConversationReadFast,
+    markMessagesDelivered,
+    getDisappearDurationMs,
 } from './messageService.js';
 
 async function generateCallToken(identity, name, roomName) {
@@ -78,6 +89,10 @@ export function getReciverSocketId(userId) {
     return null;
 }
 
+export function broadcastOnlineUsers() {
+    io.emit("getOnlineUsers", filterVisibleOnlineUserIds(userSocketsMap));
+}
+
 io.on("connection", (socket) => {
     console.log("A user connected", socket.id);
 
@@ -91,9 +106,18 @@ io.on("connection", (socket) => {
             userSocketsMap.set(uid, new Set());
         }
         userSocketsMap.get(uid).add(socket.id);
-    }
 
-    io.emit("getOnlineUsers", Array.from(userSocketsMap.keys()));
+        getUserPrivacy(uid)
+            .then(() => {
+                broadcastOnlineUsers();
+            })
+            .catch(() => {
+                broadcastOnlineUsers();
+            });
+        markMessagesDelivered(uid, io);
+    } else {
+        broadcastOnlineUsers();
+    }
 
     socket.on("typing", ({ to }) => {
         if (to) {
@@ -129,14 +153,22 @@ io.on("connection", (socket) => {
                 return;
             }
 
+            const isTargetOnline = Boolean(userSocketsMap.get(targetId)?.size);
+            const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
+            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
             const { doc, wire } = buildMessagePayload({
                 senderId,
                 receiverId: targetId,
                 text: cleanText,
+                delivered: isTargetOnline,
+                expiresAt,
             });
 
             // Deliver immediately over live WebSocket before database write settles
-            io.to(targetId).emit("newMessage", wire);
+            if (isTargetOnline) {
+                io.to(targetId).emit("newMessage", wire);
+            }
             // Mirror across sender's other logged-in tabs/devices
             socket.to(senderId.toString()).emit("newMessage", wire);
 
@@ -146,6 +178,27 @@ io.on("connection", (socket) => {
 
             // Persist silently in background
             persistMessageInBackground(doc);
+
+            if (!isTargetOnline) {
+                Promise.all([
+                    User.findById(senderId).select("fullName profilePic").lean(),
+                    User.findById(targetId).select("expoPushToken").lean(),
+                ])
+                    .then(([sender, target]) => {
+                        if (target?.expoPushToken) {
+                            sendNewMessagePush({
+                                expoPushToken: target.expoPushToken,
+                                senderId,
+                                senderName: sender?.fullName || "New message",
+                                senderAvatar: sender?.profilePic || "",
+                                messageId: wire._id,
+                                text: cleanText,
+                                hasImage: false,
+                            });
+                        }
+                    })
+                    .catch(() => {});
+            }
         } catch (err) {
             if (typeof ack === "function") {
                 ack({ ok: false, message: err?.message || "Failed to relay message" });
@@ -168,8 +221,11 @@ io.on("connection", (socket) => {
         if (typeof ack === "function") ack({ ok: true });
     });
 
-    socket.on("requestOnlineUsers", () => {
-        socket.emit("getOnlineUsers", Array.from(userSocketsMap.keys()));
+    socket.on("requestOnlineUsers", async () => {
+        if (socket.userId) {
+            await getUserPrivacy(socket.userId).catch(() => {});
+        }
+        socket.emit("getOnlineUsers", filterVisibleOnlineUserIds(userSocketsMap));
     });
 
     socket.on("syncPendingStickers", () => {
@@ -178,7 +234,7 @@ io.on("connection", (socket) => {
         }
     });
 
-    // Reliable P2P sticker relay with temporary store-and-forward queue when recipient is offline
+    // Reliable P2P sticker relay with temporary Cloudinary store-and-forward when recipient is offline
     socket.on("sendSticker", async (payload = {}, ack) => {
         try {
             const senderId = socket.userId;
@@ -186,6 +242,10 @@ io.on("connection", (socket) => {
             const targetId = to ? to.toString() : "";
             const targetSockets = targetId ? userSocketsMap.get(targetId) : null;
             const isTargetOnline = Boolean(targetSockets && targetSockets.size > 0);
+            const disappearAfterMs = senderId && targetId
+                ? await getDisappearDurationMs(senderId, targetId)
+                : 0;
+            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
             const result = await relayOrQueueSticker({
                 senderId,
@@ -197,6 +257,7 @@ io.on("connection", (socket) => {
                 height,
                 dataBase64,
                 createdAt,
+                expiresAt,
                 io,
                 isTargetOnline,
                 excludeSenderSocket: socket,
@@ -204,6 +265,26 @@ io.on("connection", (socket) => {
 
             if (typeof ack === "function") {
                 ack(result);
+            }
+
+            if (result?.ok && !isTargetOnline && targetId && senderId) {
+                Promise.all([
+                    User.findById(senderId).select("fullName profilePic").lean(),
+                    User.findById(targetId).select("expoPushToken").lean(),
+                ])
+                    .then(([sender, target]) => {
+                        if (target?.expoPushToken) {
+                            sendNewMessagePush({
+                                expoPushToken: target.expoPushToken,
+                                senderId,
+                                senderName: sender?.fullName || "New sticker",
+                                senderAvatar: sender?.profilePic || "",
+                                messageId: result.messageId,
+                                isSticker: true,
+                            });
+                        }
+                    })
+                    .catch(() => {});
             }
         } catch (err) {
             if (typeof ack === "function") {
@@ -214,6 +295,7 @@ io.on("connection", (socket) => {
 
     socket.on("stickerDelivered", ({ to, messageId, stickerHash } = {}) => {
         if (!socket.userId || !to || !messageId) return;
+        acknowledgePendingSticker(messageId);
         io.to(to.toString()).emit("stickerDelivered", {
             peerId: socket.userId.toString(),
             messageId,
@@ -225,6 +307,7 @@ io.on("connection", (socket) => {
         if (!socket.userId || !to || !Array.isArray(messageIds) || messageIds.length === 0) return;
         const cleanIds = messageIds.map((id) => id?.toString()).filter(Boolean);
         if (cleanIds.length === 0) return;
+        cleanIds.forEach((id) => acknowledgePendingSticker(id));
         io.to(to.toString()).emit("messageRead", {
             readerId: socket.userId.toString(),
             messages: cleanIds.map((_id) => ({ _id })),
@@ -241,7 +324,7 @@ io.on("connection", (socket) => {
         });
     });
 
-    socket.on("disconnect", () => {
+    socket.on("disconnect", async () => {
         console.log("A user disconnected", socket.id);
         if (socket.userId) {
             const uid = socket.userId;
@@ -252,14 +335,15 @@ io.on("connection", (socket) => {
                     userSocketsMap.delete(uid);
                     const lastSeen = new Date();
                     User.findByIdAndUpdate(uid, { lastSeen }).catch(() => {});
+                    const priv = await getUserPrivacy(uid).catch(() => null);
                     io.emit("userLastSeen", {
                         userId: uid,
-                        lastSeen: lastSeen.toISOString(),
+                        lastSeen: priv?.hideLastSeen ? null : lastSeen.toISOString(),
                     });
                 }
             }
         }
-        io.emit("getOnlineUsers", Array.from(userSocketsMap.keys()));
+        broadcastOnlineUsers();
     });
 
     // LiveKit Call Signalling Events

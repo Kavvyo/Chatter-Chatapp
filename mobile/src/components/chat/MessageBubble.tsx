@@ -375,6 +375,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                     <ArrowUp size={12} color={theme.primary} />
                   ) : message.read ? (
                     <CheckCheck size={13} color={theme.primary} />
+                  ) : message.delivered ? (
+                    <CheckCheck size={13} color={theme.baseContentMuted} />
                   ) : (
                     <Check size={13} color={theme.baseContentMuted} />
                   )}
@@ -451,9 +453,11 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                 {isPending ? (
                   <Clock size={12} color={theme.primaryContent + '85'} />
                 ) : message.read ? (
-                  <CheckCheck size={14} color={theme.primaryContent} />
+                  <CheckCheck size={14} color="#38bdf8" />
+                ) : message.delivered ? (
+                  <CheckCheck size={14} color={theme.primaryContent + 'b3'} />
                 ) : (
-                  <Check size={14} color={theme.primaryContent + '90'} />
+                  <Check size={14} color={theme.primaryContent + '78'} />
                 )}
               </View>
             )}
@@ -466,6 +470,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
   (prev, next) =>
     prev.message._id === next.message._id &&
     prev.message.read === next.message.read &&
+    prev.message.delivered === next.message.delivered &&
+    prev.message.expiresAt === next.message.expiresAt &&
     prev.message.text === next.message.text &&
     prev.message.image === next.message.image &&
     prev.message.stickerUri === next.message.stickerUri &&

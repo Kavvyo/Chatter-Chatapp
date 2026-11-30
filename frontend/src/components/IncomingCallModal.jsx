@@ -6,6 +6,7 @@ import { usePrivacyStore } from "../store/usePrivacyStore";
 const IncomingCallModal = () => {
   const {
     receivingCall,
+    caller,
     callerName,
     callerAvatar,
     callType,
@@ -13,7 +14,10 @@ const IncomingCallModal = () => {
     rejectCall,
     callAccepted,
   } = useCallStore();
-  const protectScreenshots = usePrivacyStore((s) => s.protectScreenshots);
+  const myProtectScreenshots = usePrivacyStore((s) => s.protectScreenshots);
+  const peerScreenshotPrivacy = usePrivacyStore((s) => s.peerScreenshotPrivacy);
+  const peerProtected = caller ? peerScreenshotPrivacy[caller] ?? true : false;
+  const protectScreenshots = myProtectScreenshots || Boolean(peerProtected);
 
   useEffect(() => {
     if (!receivingCall || callAccepted || !protectScreenshots) return undefined;

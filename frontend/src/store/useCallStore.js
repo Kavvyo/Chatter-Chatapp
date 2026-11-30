@@ -65,6 +65,7 @@ export const useCallStore = create((set, get) => ({
   remoteVideoMuted: false,
   remoteAudioMuted: false,
   audioBlocked: false,
+  localConnectionQuality: "unknown",
 
   receivingCall: false,
   caller: null,
@@ -482,6 +483,12 @@ export const useCallStore = create((set, get) => ({
         set({ audioBlocked: !room.canPlaybackAudio });
       });
 
+      room.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+        if (participant === room.localParticipant || participant?.isLocal) {
+          set({ localConnectionQuality: String(quality || "unknown").toLowerCase() });
+        }
+      });
+
       room.on(RoomEvent.Disconnected, () => {
         if (mutedFallbackTimer) {
           clearTimeout(mutedFallbackTimer);
@@ -751,6 +758,7 @@ export const useCallStore = create((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      localConnectionQuality: "unknown",
       receivingCall: false,
       caller: null,
       callerName: "",

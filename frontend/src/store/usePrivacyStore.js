@@ -1,32 +1,197 @@
 import { create } from "zustand";
+import { axiosInstanace } from "../lib/axios";
+import toast from "react-hot-toast";
 
-const STORAGE_KEY = "chatter_privacy_settings_v1";
+const STORAGE_KEY = "chatter_privacy_settings_v2";
+const LEGACY_STORAGE_KEY = "chatter_privacy_settings_v1";
+const DEFAULT_FAVICON_HREF = "/favicon.ico";
 
-function loadInitialScreenshotSetting() {
+function loadInitialSettings() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw =
+      localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (typeof parsed?.protectScreenshots === "boolean") {
-        return parsed.protectScreenshots;
-      }
+      return {
+        protectScreenshots:
+          typeof parsed?.protectScreenshots === "boolean"
+            ? parsed.protectScreenshots
+            : true,
+        hideActiveStatus:
+          typeof parsed?.hideActiveStatus === "boolean" ? parsed.hideActiveStatus : false,
+        hideLastSeen:
+          typeof parsed?.hideLastSeen === "boolean" ? parsed.hideLastSeen : false,
+        isPublic:
+          typeof parsed?.isPublic === "boolean" ? parsed.isPublic : true,
+        appTitle:
+          typeof parsed?.appTitle === "string" && parsed.appTitle.trim()
+            ? parsed.appTitle.trim()
+            : "Chatter",
+        appIconUrl:
+          typeof parsed?.appIconUrl === "string" ? parsed.appIconUrl.trim() : "",
+      };
     }
   } catch {
     // Ignore storage read errors
   }
-  return true;
+  return {
+    protectScreenshots: true,
+    hideActiveStatus: false,
+    hideLastSeen: false,
+    isPublic: true,
+    appTitle: "Chatter",
+    appIconUrl: "",
+  };
 }
 
-export const usePrivacyStore = create((set) => ({
-  protectScreenshots: loadInitialScreenshotSetting(),
+function persistSettings(state) {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        protectScreenshots: state.protectScreenshots,
+        hideActiveStatus: state.hideActiveStatus,
+        hideLastSeen: state.hideLastSeen,
+        isPublic: state.isPublic,
+        appTitle: state.appTitle,
+        appIconUrl: state.appIconUrl,
+      })
+    );
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
-  setProtectScreenshots: (enabled) => {
+export function applyWebBranding(appTitle, appIconUrl) {
+  if (typeof document === "undefined") return;
+  const cleanTitle = typeof appTitle === "string" && appTitle.trim() ? appTitle.trim() : "Chatter";
+  document.title = cleanTitle;
+
+  const iconHref =
+    typeof appIconUrl === "string" && appIconUrl.trim() ? appIconUrl.trim() : DEFAULT_FAVICON_HREF;
+  let link = document.querySelector("link[rel~='icon']");
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "icon";
+    document.head.appendChild(link);
+  }
+  link.href = iconHref;
+}
+
+const initial = loadInitialSettings();
+applyWebBranding(initial.appTitle, initial.appIconUrl);
+
+export const usePrivacyStore = create((set, get) => ({
+  protectScreenshots: initial.protectScreenshots,
+  hideActiveStatus: initial.hideActiveStatus,
+  hideLastSeen: initial.hideLastSeen,
+  isPublic: initial.isPublic,
+  appTitle: initial.appTitle,
+  appIconUrl: initial.appIconUrl,
+  peerScreenshotPrivacy: {},
+  isUpdatingPrivacy: false,
+
+  syncFromAuthUser: (user) => {
+    if (!user) return;
+    const patch = {};
+    if (typeof user.screenshotPrivacy === "boolean") {
+      patch.protectScreenshots = user.screenshotPrivacy;
+    }
+    if (typeof user.hideActiveStatus === "boolean") {
+      patch.hideActiveStatus = user.hideActiveStatus;
+    }
+    if (typeof user.hideLastSeen === "boolean") {
+      patch.hideLastSeen = user.hideLastSeen;
+    }
+    if (typeof user.isPublic === "boolean") {
+      patch.isPublic = user.isPublic;
+    }
+    if (Object.keys(patch).length > 0) {
+      set(patch);
+      persistSettings(get());
+    }
+  },
+
+  updateServerPrivacy: async (patch) => {
+    set({ isUpdatingPrivacy: true });
+    try {
+      const res = await axiosInstanace.put("/auth/privacy", patch);
+      if (res?.data) {
+        get().syncFromAuthUser(res.data);
+      }
+      return true;
+    } catch (error) {
+      toast.error(error?.response?.data?.message || "Failed to update privacy setting");
+      return false;
+    } finally {
+      set({ isUpdatingPrivacy: false });
+    }
+  },
+
+  setProtectScreenshots: async (enabled) => {
     const value = Boolean(enabled);
     set({ protectScreenshots: value });
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ protectScreenshots: value }));
-    } catch {
-      // Ignore storage write errors
-    }
+    persistSettings(get());
+    await get().updateServerPrivacy({ screenshotPrivacy: value });
+  },
+
+  setHideActiveStatus: async (enabled) => {
+    const value = Boolean(enabled);
+    set({ hideActiveStatus: value });
+    persistSettings(get());
+    await get().updateServerPrivacy({ hideActiveStatus: value });
+  },
+
+  setHideLastSeen: async (enabled) => {
+    const value = Boolean(enabled);
+    set({ hideLastSeen: value });
+    persistSettings(get());
+    await get().updateServerPrivacy({ hideLastSeen: value });
+  },
+
+  setIsPublic: async (enabled) => {
+    const value = Boolean(enabled);
+    set({ isPublic: value });
+    persistSettings(get());
+    await get().updateServerPrivacy({ isPublic: value });
+  },
+
+  setWebBranding: ({ appTitle, appIconUrl }) => {
+    const nextTitle =
+      typeof appTitle === "string" && appTitle.trim() ? appTitle.trim() : "Chatter";
+    const nextIcon = typeof appIconUrl === "string" ? appIconUrl.trim() : "";
+    set({ appTitle: nextTitle, appIconUrl: nextIcon });
+    persistSettings(get());
+    applyWebBranding(nextTitle, nextIcon);
+  },
+
+  setPeerScreenshotPrivacy: (userId, enabled) => {
+    if (!userId || typeof enabled !== "boolean") return;
+    set((state) => {
+      if (state.peerScreenshotPrivacy[userId] === enabled) return state;
+      return {
+        peerScreenshotPrivacy: {
+          ...state.peerScreenshotPrivacy,
+          [userId]: enabled,
+        },
+      };
+    });
+  },
+
+  setPeerPrivacyBatch: (users) => {
+    if (!Array.isArray(users) || users.length === 0) return;
+    set((state) => {
+      let changed = false;
+      const next = { ...state.peerScreenshotPrivacy };
+      for (const user of users) {
+        const id = user?._id ? String(user._id) : "";
+        if (!id || typeof user.screenshotPrivacy !== "boolean") continue;
+        if (next[id] !== user.screenshotPrivacy) {
+          next[id] = user.screenshotPrivacy;
+          changed = true;
+        }
+      }
+      return changed ? { peerScreenshotPrivacy: next } : state;
+    });
   },
 }));

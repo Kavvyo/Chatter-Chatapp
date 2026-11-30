@@ -13,6 +13,10 @@ expo-env.d.ts
 .kotlin/
 *.orig.*
 *.jks
+*.keystore
+!**/debug.keystore
+keystore.properties
+*.apk
 *.p8
 *.p12
 *.key

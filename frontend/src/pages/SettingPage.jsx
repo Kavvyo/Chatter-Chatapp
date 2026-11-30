@@ -1,17 +1,98 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { THEMES } from "../constants";
 import { useThemeStore } from "../store/useThemeStore";
 import { usePrivacyStore } from "../store/usePrivacyStore";
-import { Send, ShieldCheck, X } from "lucide-react";
+import { Clock, EyeOff, Send, ShieldCheck, UserX, X } from "lucide-react";
 
 const PREVIEW_MESSAGES = [
   { id: 1, content: "Hey! How's it going?", isSent: false },
   { id: 2, content: "I'm doing great! Just working on some new features.", isSent: true },
 ];
 
+const WEB_ICON_PRESETS = [
+  { id: "default", label: "Chatter", title: "Chatter", iconUrl: "" },
+  {
+    id: "notes",
+    label: "Notes",
+    title: "Notes",
+    iconUrl:
+      "data:image/svg+xml," +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#F59E0B"/><path d="M18 18h28v28H18z" fill="none" stroke="#fff" stroke-width="4"/><path d="M24 27h16M24 35h12" stroke="#fff" stroke-width="4" stroke-linecap="round"/></svg>'
+      ),
+  },
+  {
+    id: "calculator",
+    label: "Calculator",
+    title: "Calculator",
+    iconUrl:
+      "data:image/svg+xml," +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2563EB"/><rect x="18" y="14" width="28" height="10" rx="2" fill="#fff"/><circle cx="23" cy="34" r="3" fill="#fff"/><circle cx="32" cy="34" r="3" fill="#fff"/><circle cx="41" cy="34" r="3" fill="#fff"/><circle cx="23" cy="44" r="3" fill="#fff"/><circle cx="32" cy="44" r="3" fill="#fff"/><circle cx="41" cy="44" r="3" fill="#fff"/></svg>'
+      ),
+  },
+  {
+    id: "study",
+    label: "Study",
+    title: "Study",
+    iconUrl:
+      "data:image/svg+xml," +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#7C3AED"/><path d="M16 20l16-6 16 6-16 6z" fill="#fff"/><path d="M22 25v14c0 3 4 6 10 6s10-3 10-6V25" fill="none" stroke="#fff" stroke-width="4"/></svg>'
+      ),
+  },
+];
+
+function PrivacyToggleRow({ icon, title, badgeText, checked, description, onChange }) {
+  return (
+    <label className="flex items-center justify-between gap-4 p-4 rounded-2xl bg-base-200/80 border border-base-300 cursor-pointer">
+      <div className="flex items-start gap-3.5 min-w-0">
+        <div className="size-10 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0 mt-0.5">
+          {icon}
+        </div>
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-sm sm:text-base">{title}</span>
+            <span
+              className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+                checked ? "bg-primary/15 text-primary" : "bg-base-300 text-base-content/60"
+              }`}
+            >
+              {badgeText}
+            </span>
+          </div>
+          <p className="text-xs sm:text-sm text-base-content/65 leading-relaxed">{description}</p>
+        </div>
+      </div>
+
+      <input
+        type="checkbox"
+        className="toggle toggle-primary shrink-0"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+    </label>
+  );
+}
+
 const SettingsPage = () => {
   const { theme, setTheme } = useThemeStore();
-  const { protectScreenshots, setProtectScreenshots } = usePrivacyStore();
+  const {
+    protectScreenshots,
+    setProtectScreenshots,
+    hideActiveStatus,
+    setHideActiveStatus,
+    hideLastSeen,
+    setHideLastSeen,
+    isPublic,
+    setIsPublic,
+    appTitle,
+    appIconUrl,
+    setWebBranding,
+  } = usePrivacyStore();
+  const [titleInput, setTitleInput] = useState(appTitle || "Chatter");
+  const [iconInput, setIconInput] = useState(appIconUrl || "");
 
   return (
     <div className="min-h-screen container mx-auto px-4 pt-20 pb-10 max-w-5xl">
@@ -20,9 +101,9 @@ const SettingsPage = () => {
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex flex-col gap-1">
-              <h2 className="text-lg font-semibold">Privacy</h2>
+              <h2 className="text-lg font-semibold">Privacy & Visibility</h2>
               <p className="text-sm text-base-content/70">
-                Control screenshot and media capture protection
+                Control screenshot protection, online visibility, and public search
               </p>
             </div>
             <Link
@@ -34,39 +115,105 @@ const SettingsPage = () => {
             </Link>
           </div>
 
-          <label className="flex items-center justify-between gap-4 p-4 rounded-2xl bg-base-200/80 border border-base-300 cursor-pointer">
-            <div className="flex items-start gap-3.5 min-w-0">
-              <div className="size-10 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0 mt-0.5">
-                <ShieldCheck className="size-5" />
-              </div>
-              <div className="space-y-0.5 min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-sm sm:text-base">
-                    Screenshot Protection
-                  </span>
-                  <span
-                    className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
-                      protectScreenshots
-                        ? "bg-primary/15 text-primary"
-                        : "bg-base-300 text-base-content/60"
-                    }`}
+          <div className="space-y-2.5">
+            <PrivacyToggleRow
+              icon={<ShieldCheck className="size-5" />}
+              title="Screenshot Protection"
+              badgeText={protectScreenshots ? "Protected" : "Off"}
+              checked={protectScreenshots}
+              description="Blocks media saving, Picture-in-Picture, selection, and printing in Web chats & calls for both participants."
+              onChange={setProtectScreenshots}
+            />
+            <PrivacyToggleRow
+              icon={<EyeOff className="size-5" />}
+              title="Hide Active Status"
+              badgeText={hideActiveStatus ? "Hidden" : "Visible"}
+              checked={hideActiveStatus}
+              description="Stop showing others when you are online (you still see theirs)."
+              onChange={setHideActiveStatus}
+            />
+            <PrivacyToggleRow
+              icon={<Clock className="size-5" />}
+              title="Hide Last Seen"
+              badgeText={hideLastSeen ? "Hidden" : "Visible"}
+              checked={hideLastSeen}
+              description="Hide your last active timestamp from others."
+              onChange={setHideLastSeen}
+            />
+            <PrivacyToggleRow
+              icon={<UserX className="size-5" />}
+              title="Hide from Find Friends"
+              badgeText={!isPublic ? "Hidden" : "Public"}
+              checked={!isPublic}
+              description="Hide your profile when others search or browse Find Friends (friends unaffected)."
+              onChange={(hide) => setIsPublic(!hide)}
+            />
+          </div>
+        </div>
+
+        {/* Browser Tab Title & Icon */}
+        <div className="space-y-3">
+          <div className="flex flex-col gap-1">
+            <h2 className="text-lg font-semibold">Browser Tab Name & Icon</h2>
+            <p className="text-sm text-base-content/70">
+              Customize how Chatter appears in your browser tab title & favicon
+            </p>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-base-200/80 border border-base-300 space-y-4">
+            <div className="flex flex-wrap gap-2">
+              {WEB_ICON_PRESETS.map((preset) => {
+                const isSelected = appTitle === preset.title && appIconUrl === preset.iconUrl;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setTitleInput(preset.title);
+                      setIconInput(preset.iconUrl);
+                      setWebBranding({ appTitle: preset.title, appIconUrl: preset.iconUrl });
+                    }}
+                    className={`btn btn-sm ${isSelected ? "btn-primary" : "btn-outline"}`}
                   >
-                    {protectScreenshots ? "Protected" : "Off"}
-                  </span>
-                </div>
-                <p className="text-xs sm:text-sm text-base-content/65 leading-relaxed">
-                  Blocks media saving, Picture-in-Picture, selection, and printing inside Web chats & calls. Full OS-level screenshot & screen-recording blocking applies natively in the Chatter Android app.
-                </p>
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-base-content/70">Tab Name</label>
+                <input
+                  type="text"
+                  className="input input-bordered input-sm w-full"
+                  placeholder="Chatter"
+                  value={titleInput}
+                  onChange={(e) => setTitleInput(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-base-content/70">
+                  Custom Icon URL (optional)
+                </label>
+                <input
+                  type="url"
+                  className="input input-bordered input-sm w-full"
+                  placeholder="Leave blank for default icon"
+                  value={iconInput}
+                  onChange={(e) => setIconInput(e.target.value)}
+                />
               </div>
             </div>
 
-            <input
-              type="checkbox"
-              className="toggle toggle-primary shrink-0"
-              checked={protectScreenshots}
-              onChange={(e) => setProtectScreenshots(e.target.checked)}
-            />
-          </label>
+            <button
+              type="button"
+              onClick={() => setWebBranding({ appTitle: titleInput, appIconUrl: iconInput })}
+              className="btn btn-primary btn-sm"
+            >
+              Apply Tab Branding
+            </button>
+          </div>
         </div>
 
         {/* Theme Section */}

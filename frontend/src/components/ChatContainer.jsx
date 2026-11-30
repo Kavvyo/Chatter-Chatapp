@@ -63,7 +63,16 @@ function ChatContainer() {
   } = useChatStore();
   const { authUser } = useAuthStore();
   const { packs, saveStickerToCollection } = useStickerStore();
-  const { protectScreenshots } = usePrivacyStore();
+  const {
+    protectScreenshots: myProtectScreenshots,
+    peerScreenshotPrivacy,
+  } = usePrivacyStore();
+  const protectScreenshots = Boolean(
+    myProtectScreenshots ||
+      (selectedUser?._id && peerScreenshotPrivacy[selectedUser._id] !== undefined
+        ? peerScreenshotPrivacy[selectedUser._id]
+        : selectedUser?.screenshotPrivacy)
+  );
 
   const [previewSticker, setPreviewSticker] = useState(null);
   const [savingSticker, setSavingSticker] = useState(false);
@@ -275,9 +284,11 @@ function ChatContainer() {
                         ) : isUploading ? (
                           <ArrowUp className="size-3 text-primary animate-pulse" />
                         ) : message.read ? (
-                          <CheckCheck className="size-3 text-primary" />
+                          <CheckCheck className="size-3 text-info" />
+                        ) : message.delivered ? (
+                          <CheckCheck className="size-3 opacity-75" />
                         ) : (
-                          <Check className="size-3" />
+                          <Check className="size-3 opacity-55" />
                         ))}
                     </div>
                   </div>
@@ -315,9 +326,11 @@ function ChatContainer() {
                         (message._id?.toString().startsWith("temp_") ? (
                           <Clock className="size-3" />
                         ) : message.read ? (
-                          <CheckCheck className="size-3.5" />
+                          <CheckCheck className="size-3.5 text-info" />
+                        ) : message.delivered ? (
+                          <CheckCheck className="size-3.5 opacity-80" />
                         ) : (
-                          <Check className="size-3.5" />
+                          <Check className="size-3.5 opacity-60" />
                         ))}
                     </div>
                   </div>

@@ -5,6 +5,7 @@ import {axiosInstanace} from '../lib/axios.js';
 import { useChatStore } from './useChatStore.js';
 import { useCallStore } from './useCallStore.js';
 import { useStickerStore } from './useStickerStore.js';
+import { usePrivacyStore } from './usePrivacyStore.js';
 
 const BASE_URL = import.meta.env.MODE === "development" ? "http://localhost:5001": "/";
 
@@ -27,6 +28,7 @@ export const useAuthStore = create((set, get) => ({
         try {
             const res = await axiosInstanace.get("/auth/check");
             set({ authUser: res.data });
+            usePrivacyStore.getState().syncFromAuthUser(res.data);
             get().connectSocket();
 
         } catch (error) {
@@ -169,11 +171,63 @@ export const useAuthStore = create((set, get) => ({
             useChatStore.getState().flushStickerOutbox(normalized);
         });
 
-        socket.on("userLastSeen", ({ userId, lastSeen }) => {
-            if (!userId || !lastSeen) return;
-            set((state) => ({
-                lastSeenMap: { ...state.lastSeenMap, [userId.toString()]: lastSeen },
+        socket.on("userPrivacyUpdated", (payload) => {
+            if (!payload?.userId) return;
+            const uid = String(payload.userId);
+            const currentAuth = get().authUser;
+            if (currentAuth && String(currentAuth._id) === uid) {
+                const updatedAuth = {
+                    ...currentAuth,
+                    ...(typeof payload.screenshotPrivacy === "boolean" ? { screenshotPrivacy: payload.screenshotPrivacy } : {}),
+                    ...(typeof payload.hideActiveStatus === "boolean" ? { hideActiveStatus: payload.hideActiveStatus } : {}),
+                    ...(typeof payload.hideLastSeen === "boolean" ? { hideLastSeen: payload.hideLastSeen } : {}),
+                    ...(typeof payload.isPublic === "boolean" ? { isPublic: payload.isPublic } : {}),
+                };
+                set({ authUser: updatedAuth });
+                usePrivacyStore.getState().syncFromAuthUser(updatedAuth);
+            }
+            if (typeof payload.screenshotPrivacy === "boolean") {
+                usePrivacyStore.getState().setPeerScreenshotPrivacy(uid, payload.screenshotPrivacy);
+            }
+            const patchUser = (u) => {
+                if (!u || String(u._id) !== uid) return u;
+                return {
+                    ...u,
+                    ...(typeof payload.screenshotPrivacy === "boolean" ? { screenshotPrivacy: payload.screenshotPrivacy } : {}),
+                    ...(typeof payload.hideActiveStatus === "boolean" ? { hideActiveStatus: payload.hideActiveStatus } : {}),
+                    ...(typeof payload.hideLastSeen === "boolean" ? { hideLastSeen: payload.hideLastSeen } : {}),
+                    ...(payload.hideLastSeen ? { lastSeen: null } : {}),
+                    ...(typeof payload.isPublic === "boolean" ? { isPublic: payload.isPublic } : {}),
+                };
+            };
+            useChatStore.setState((s) => {
+                const updatedUsers = Array.isArray(s.users) ? s.users.map(patchUser) : s.users;
+                const filteredUsers =
+                    payload.isPublic === false && Array.isArray(updatedUsers)
+                        ? updatedUsers.filter((u) => String(u._id) !== uid)
+                        : updatedUsers;
+                return {
+                    users: filteredUsers,
+                    selectedUser: patchUser(s.selectedUser),
+                };
+            });
+            useCallStore.setState((s) => ({
+                targetUser: patchUser(s.targetUser),
             }));
+        });
+
+        socket.on("userLastSeen", ({ userId, lastSeen }) => {
+            if (!userId) return;
+            const uid = userId.toString();
+            set((state) => {
+                const nextMap = { ...state.lastSeenMap };
+                if (lastSeen) {
+                    nextMap[uid] = lastSeen;
+                } else {
+                    delete nextMap[uid];
+                }
+                return { lastSeenMap: nextMap };
+            });
         });
 
         socket.on("newFriendship", (newFriendship) => {

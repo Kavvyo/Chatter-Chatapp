@@ -1,8 +1,14 @@
 package expo.modules.callaudio
 
+import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.app.PictureInPictureParams
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -11,12 +17,16 @@ import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
+import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Rational
 import android.view.WindowManager
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -31,23 +41,44 @@ class CallAudioModule : Module() {
   private var ringtonePlayer: MediaPlayer? = null
   private var fallbackRingtone: Ringtone? = null
   private var ringbackToneGen: ToneGenerator? = null
+  private var endToneGen: ToneGenerator? = null
   private val ringHandler = Handler(Looper.getMainLooper())
   private var ringbackRunnable: Runnable? = null
+  private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+  @Volatile
+  private var desiredSpeakerOn: Boolean = false
+  @Volatile
+  private var isAudioCallSessionActive: Boolean = false
 
   override fun definition() = ModuleDefinition {
     Name("CallAudio")
 
     Function("startCallAudio") { speakerOn: Boolean, proximityEnabled: Boolean ->
       val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      desiredSpeakerOn = speakerOn
+      isAudioCallSessionActive = true
       requestCallAudioFocus(audioManager)
       audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+      registerCommDeviceGuard(audioManager)
       applySpeakerRoute(audioManager, speakerOn)
+      // Re-apply after Chromium WebView initializes WebRTC AudioTrack/AudioRecord
+      ringHandler.postDelayed({
+        if (isAudioCallSessionActive && !desiredSpeakerOn) {
+          applySpeakerRoute(audioManager, false)
+        }
+      }, 180L)
+      ringHandler.postDelayed({
+        if (isAudioCallSessionActive && !desiredSpeakerOn) {
+          applySpeakerRoute(audioManager, false)
+        }
+      }, 550L)
       updateProximityLock(proximityEnabled)
       return@Function true
     }
 
     Function("setSpeakerphoneOn") { enabled: Boolean ->
       val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      desiredSpeakerOn = enabled
       audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
       return@Function applySpeakerRoute(audioManager, enabled)
     }
@@ -70,6 +101,11 @@ class CallAudioModule : Module() {
 
     Function("playOutgoingRingback") {
       playOutgoingRingbackInternal()
+      return@Function true
+    }
+
+    Function("playEndCallTone") {
+      playEndCallToneInternal()
       return@Function true
     }
 
@@ -126,8 +162,183 @@ class CallAudioModule : Module() {
       return@Function true
     }
 
+    Function("canAuthenticateBiometrics") {
+      return@Function canAuthenticateBiometricsInternal()
+    }
+
+    AsyncFunction("authenticateBiometricsAsync") { title: String, subtitle: String, promise: Promise ->
+      authenticateBiometricsInternal(title, subtitle, promise)
+    }
+
+    Function("getFullScreenCallsEnabled") {
+      val prefs = context.getSharedPreferences("chatter_call_prefs", Context.MODE_PRIVATE)
+      return@Function prefs.getBoolean("full_screen_calls_enabled", true)
+    }
+
+    Function("setFullScreenCallsEnabled") { enabled: Boolean ->
+      val prefs = context.getSharedPreferences("chatter_call_prefs", Context.MODE_PRIVATE)
+      prefs.edit().putBoolean("full_screen_calls_enabled", enabled).apply()
+      return@Function true
+    }
+
+    Function("canUseFullScreenIntent") {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return@Function nm.canUseFullScreenIntent()
+      }
+      return@Function true
+    }
+
+    Function("openFullScreenIntentSettings") {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        try {
+          val intent = Intent(
+            Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+            Uri.parse("package:${context.packageName}")
+          ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          context.startActivity(intent)
+          return@Function true
+        } catch (_: Exception) {
+          return@Function false
+        }
+      }
+      return@Function false
+    }
+
+    Function("getActiveAppPreset") {
+      val prefs = context.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
+      return@Function prefs.getString("active_launcher_preset", "chatter") ?: "chatter"
+    }
+
+    Function("setAppLauncherPreset") { presetId: String ->
+      return@Function setAppLauncherPresetInternal(presetId)
+    }
+
     OnDestroy {
       cleanupCallAudio()
+    }
+  }
+
+  private fun canAuthenticateBiometricsInternal(): Boolean {
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val bm = context.getSystemService(BiometricManager::class.java) ?: return false
+        val authenticators =
+          BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        bm.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val bm = context.getSystemService(BiometricManager::class.java)
+        val kg = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        (bm?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS) || kg.isDeviceSecure
+      } else {
+        val kg = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        kg.isDeviceSecure
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun authenticateBiometricsInternal(title: String, subtitle: String, promise: Promise) {
+    val activity = appContext.currentActivity
+    if (activity == null) {
+      promise.resolve(false)
+      return
+    }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      promise.resolve(false)
+      return
+    }
+
+    activity.runOnUiThread {
+      try {
+        var settled = false
+        val resolveOnce = { ok: Boolean ->
+          if (!settled) {
+            settled = true
+            promise.resolve(ok)
+          }
+        }
+
+        val builder = BiometricPrompt.Builder(activity)
+          .setTitle(title.ifBlank { "Unlock Chatter" })
+          .setSubtitle(subtitle.ifBlank { "Verify your identity to continue" })
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          builder.setAllowedAuthenticators(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+              BiometricManager.Authenticators.BIOMETRIC_WEAK or
+              BiometricManager.Authenticators.DEVICE_CREDENTIAL
+          )
+        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+          @Suppress("DEPRECATION")
+          builder.setDeviceCredentialAllowed(true)
+        } else {
+          builder.setNegativeButton("Cancel", context.mainExecutor) { _, _ ->
+            resolveOnce(false)
+          }
+        }
+
+        val prompt = builder.build()
+        prompt.authenticate(
+          CancellationSignal(),
+          context.mainExecutor,
+          object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+              resolveOnce(true)
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+              resolveOnce(false)
+            }
+
+            override fun onAuthenticationFailed() {
+              // Let user retry inside system biometric dialog
+            }
+          }
+        )
+      } catch (_: Exception) {
+        promise.resolve(false)
+      }
+    }
+  }
+
+  private fun setAppLauncherPresetInternal(presetId: String): Boolean {
+    val aliasMap = mapOf(
+      "chatter" to "${context.packageName}.MainActivityChatter",
+      "notes" to "${context.packageName}.MainActivityNotes",
+      "calculator" to "${context.packageName}.MainActivityCalculator",
+      "study" to "${context.packageName}.MainActivityStudy"
+    )
+    val chosenClass = aliasMap[presetId] ?: return false
+    return try {
+      val pm = context.packageManager
+      // Enable target alias first so there is never zero launcher components
+      pm.setComponentEnabledSetting(
+        ComponentName(context.packageName, chosenClass),
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        PackageManager.DONT_KILL_APP
+      )
+      for ((key, className) in aliasMap) {
+        if (key != presetId) {
+          pm.setComponentEnabledSetting(
+            ComponentName(context.packageName, className),
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            PackageManager.DONT_KILL_APP
+          )
+        }
+      }
+      context.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
+        .edit()
+        .putString("active_launcher_preset", presetId)
+        .apply()
+      true
+    } catch (_: Exception) {
+      false
     }
   }
 
@@ -299,6 +510,59 @@ class CallAudioModule : Module() {
     }
   }
 
+  private fun registerCommDeviceGuard(audioManager: AudioManager) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    unregisterCommDeviceGuard(audioManager)
+    try {
+      val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+        if (isAudioCallSessionActive && !desiredSpeakerOn && device != null &&
+          device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        ) {
+          ringHandler.postDelayed({
+            if (isAudioCallSessionActive && !desiredSpeakerOn) {
+              applySpeakerRoute(audioManager, false)
+            }
+          }, 80L)
+        }
+      }
+      commDeviceListener = listener
+      audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterCommDeviceGuard(audioManager: AudioManager) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    try {
+      commDeviceListener?.let { audioManager.removeOnCommunicationDeviceChangedListener(it) }
+    } catch (_: Exception) {
+    }
+    commDeviceListener = null
+  }
+
+  @Synchronized
+  private fun playEndCallToneInternal() {
+    try {
+      endToneGen?.release()
+    } catch (_: Exception) {
+    }
+    endToneGen = null
+    try {
+      val gen = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+      endToneGen = gen
+      gen.startTone(ToneGenerator.TONE_PROP_PROMPT, 320)
+      ringHandler.postDelayed({
+        try {
+          endToneGen?.stopTone()
+          endToneGen?.release()
+        } catch (_: Exception) {
+        }
+        endToneGen = null
+      }, 420L)
+    } catch (_: Exception) {
+    }
+  }
+
   @Synchronized
   private fun stopRingingInternal() {
     try {
@@ -331,10 +595,13 @@ class CallAudioModule : Module() {
   }
 
   private fun cleanupCallAudio() {
+    isAudioCallSessionActive = false
+    desiredSpeakerOn = false
     stopRingingInternal()
     releaseProximityLock()
     try {
       val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      unregisterCommDeviceGuard(audioManager)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         audioManager.clearCommunicationDevice()
       }

@@ -24,3 +24,10 @@ dist-ssr
 *.sw?
 
 .env 
+
+# Android signing keystores & built APKs
+*.jks
+*.keystore
+!**/debug.keystore
+keystore.properties
+*.apk

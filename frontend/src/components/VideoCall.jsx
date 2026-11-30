@@ -11,6 +11,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { useCallStore } from "../store/useCallStore";
 import { usePrivacyStore } from "../store/usePrivacyStore";
+import SignalBars from "./SignalBars";
 
 function formatDuration(seconds) {
   const mins = Math.floor(seconds / 60);
@@ -26,7 +27,9 @@ function VideoCall() {
     remoteVideoMuted,
     remoteAudioMuted,
     audioBlocked,
+    localConnectionQuality,
     targetUser,
+    caller,
     callerName,
     callerAvatar,
     callType,
@@ -44,7 +47,13 @@ function VideoCall() {
 
   const [isSwapped, setIsSwapped] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
-  const protectScreenshots = usePrivacyStore((s) => s.protectScreenshots);
+  const myProtectScreenshots = usePrivacyStore((s) => s.protectScreenshots);
+  const peerScreenshotPrivacy = usePrivacyStore((s) => s.peerScreenshotPrivacy);
+  const activePeerId = targetUser?._id || caller || null;
+  const peerProtected = activePeerId
+    ? peerScreenshotPrivacy[activePeerId] ?? targetUser?.screenshotPrivacy ?? false
+    : false;
+  const protectScreenshots = myProtectScreenshots || Boolean(peerProtected);
 
   useEffect(() => {
     if (!protectScreenshots) return undefined;
@@ -166,8 +175,11 @@ function VideoCall() {
         <div className="w-10" />
 
         <div className="flex flex-col items-center text-center min-w-0">
-          <span className="text-xs sm:text-sm font-medium text-white/80 tracking-wide">
-            {isVoice ? "Chatter Audio" : "Chatter Video"} • {statusText}
+          <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-medium text-white/80 tracking-wide">
+            <SignalBars quality={localConnectionQuality} />
+            <span>
+              {isVoice ? "Chatter Audio" : "Chatter Video"} • {statusText}
+            </span>
           </span>
           <h2 className="text-2xl sm:text-3xl font-bold tracking-tight mt-1 truncate max-w-[70vw] drop-shadow-md">
             {participantName}

@@ -3,7 +3,7 @@ import { create } from 'zustand';
 import { Socket } from 'socket.io-client';
 import { useAuthStore } from './useAuthStore';
 import { useToastStore } from './useToastStore';
-import { playRingtone, playOutgoingRingback, stopCallSounds } from '../lib/sound';
+import { playRingtone, playOutgoingRingback, playEndCallTone, stopCallSounds } from '../lib/sound';
 import { requestCallPermissions, type CallPermissionResult } from '../lib/permissions';
 import { axiosInstance } from '../lib/axios';
 import {
@@ -17,11 +17,13 @@ import {
   dismissIncomingCallNotifications,
 } from '../lib/notifications';
 import type { BridgeOutgoingMessage } from '../lib/callBridgeHtml';
+import type { ConnectionQualityLevel } from '../components/call/SignalBars';
 
 export interface CallTargetUser {
   _id: string;
   fullName: string;
   profilePic?: string;
+  screenshotPrivacy?: boolean;
 }
 
 export type BridgeCommand =
@@ -60,6 +62,7 @@ interface CallState {
   remoteVideoMuted: boolean;
   remoteAudioMuted: boolean;
   audioBlocked: boolean;
+  localConnectionQuality: ConnectionQualityLevel;
   receivingCall: boolean;
   caller: string | null;
   callerName: string;
@@ -116,6 +119,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   remoteVideoMuted: false,
   remoteAudioMuted: false,
   audioBlocked: false,
+  localConnectionQuality: 'unknown',
   receivingCall: false,
   caller: null,
   callerName: '',
@@ -199,6 +203,10 @@ export const useCallStore = create<CallState>((set, get) => ({
         if (Object.keys(updates).length > 0) {
           set(updates);
         }
+        // Re-assert earpiece output after WebView activates WebRTC mic stream on voice calls
+        if (msg.hasAudio && get().callType === 'voice' && !get().isSpeakerOn) {
+          setSpeakerphoneOn(false);
+        }
         break;
       }
 
@@ -226,6 +234,14 @@ export const useCallStore = create<CallState>((set, get) => ({
 
       case 'AUDIO_PLAYBACK_BLOCKED': {
         set({ audioBlocked: msg.blocked });
+        break;
+      }
+
+      case 'LOCAL_CONNECTION_QUALITY': {
+        const q = String(msg.quality || 'unknown').toLowerCase();
+        const normalized: ConnectionQualityLevel =
+          q === 'excellent' || q === 'good' || q === 'poor' || q === 'lost' ? q : 'unknown';
+        set({ localConnectionQuality: normalized });
         break;
       }
 
@@ -454,6 +470,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      localConnectionQuality: 'unknown',
     });
 
     // 2. Emit callUser to backend and retrieve caller's LiveKit token
@@ -573,6 +590,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      localConnectionQuality: 'unknown',
     });
 
     if (socket?.connected) {
@@ -618,17 +636,24 @@ export const useCallStore = create<CallState>((set, get) => ({
   },
 
   leaveCall: (emitEvent = true) => {
-    stopCallSounds();
-    dismissIncomingCallNotifications();
-    stopCallAudio();
-
     const {
       caller,
       callActive,
+      receivingCall,
       callTimeoutId,
       timerIntervalId,
       bridgeCommandHandler,
     } = get();
+    const shouldPlayEndTone = callActive || receivingCall;
+
+    stopCallSounds();
+    dismissIncomingCallNotifications();
+    stopCallAudio();
+
+    if (shouldPlayEndTone) {
+      playEndCallTone();
+    }
+
     const socket = useAuthStore.getState().socket;
 
     if (callTimeoutId) clearTimeout(callTimeoutId);
@@ -654,6 +679,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      localConnectionQuality: 'unknown',
       receivingCall: false,
       caller: null,
       callerName: '',

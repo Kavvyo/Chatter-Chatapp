@@ -1,12 +1,47 @@
 import mongoose from "mongoose";
 import Message from "../models/message.model.js";
+import ConversationSetting from "../models/conversationSetting.model.js";
+import { getConversationPairKey } from "../models/conversationClear.model.js";
 
 // Track messages currently waiting on background DB insertion so instant read receipts never miss them
 const pendingDocs = new Map();
+const disappearDurationCache = new Map();
 
-export function buildMessagePayload({ senderId, receiverId, text, imageUrl }) {
+export function setDisappearCache(userA, userB, durationMs) {
+  if (!userA || !userB) return;
+  disappearDurationCache.set(getConversationPairKey(userA, userB), Number(durationMs) || 0);
+}
+
+export async function getDisappearDurationMs(userA, userB) {
+  if (!userA || !userB) return 0;
+  const key = getConversationPairKey(userA, userB);
+  if (disappearDurationCache.has(key)) {
+    return disappearDurationCache.get(key) || 0;
+  }
+  try {
+    const doc = await ConversationSetting.findOne({ participantsKey: key })
+      .select("disappearAfterMs")
+      .lean();
+    const val = Number(doc?.disappearAfterMs) || 0;
+    disappearDurationCache.set(key, val);
+    return val;
+  } catch {
+    return 0;
+  }
+}
+
+export function buildMessagePayload({
+  senderId,
+  receiverId,
+  text,
+  imageUrl,
+  delivered = false,
+  expiresAt = null,
+}) {
   const id = new mongoose.Types.ObjectId();
   const now = new Date();
+  const isDelivered = Boolean(delivered);
+  const expDate = expiresAt ? new Date(expiresAt) : null;
 
   const doc = {
     _id: id,
@@ -14,7 +49,10 @@ export function buildMessagePayload({ senderId, receiverId, text, imageUrl }) {
     receiverId,
     ...(text !== undefined ? { text } : {}),
     ...(imageUrl !== undefined ? { image: imageUrl } : {}),
+    delivered: isDelivered,
+    deliveredAt: isDelivered ? now : null,
     read: false,
+    expiresAt: expDate,
     createdAt: now,
     updatedAt: now,
   };
@@ -25,7 +63,10 @@ export function buildMessagePayload({ senderId, receiverId, text, imageUrl }) {
     receiverId: receiverId.toString(),
     ...(text !== undefined ? { text } : {}),
     ...(imageUrl !== undefined ? { image: imageUrl } : {}),
+    delivered: isDelivered,
+    ...(isDelivered ? { deliveredAt: now.toISOString() } : {}),
     read: false,
+    ...(expDate ? { expiresAt: expDate.toISOString() } : {}),
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
   };
@@ -88,7 +129,76 @@ function emitReadReceipt(ioInstance, senderId, receiverId, ids) {
   });
 }
 
+function emitDeliveredReceipt(ioInstance, senderId, receiverId, ids, deliveredAtIso) {
+  if (!ioInstance || !ids || ids.length === 0) return;
+  ioInstance.to(senderId.toString()).emit("messageDelivered", {
+    receiverId: receiverId.toString(),
+    messageIds: ids,
+    deliveredAt: deliveredAtIso || new Date().toISOString(),
+  });
+}
+
+export async function markMessagesDelivered(receiverId, ioInstance, senderId = null) {
+  if (!receiverId) return [];
+  const rId = receiverId.toString();
+  const sId = senderId ? senderId.toString() : null;
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  for (const doc of pendingDocs.values()) {
+    if (
+      doc.receiverId?.toString() === rId &&
+      (!sId || doc.senderId?.toString() === sId) &&
+      !doc.delivered
+    ) {
+      doc.delivered = true;
+      doc.deliveredAt = now;
+    }
+  }
+
+  try {
+    const filter = {
+      receiverId: rId,
+      delivered: { $ne: true },
+      ...(sId ? { senderId: sId } : {}),
+    };
+    const undelivered = await Message.find(filter).select("_id senderId").lean();
+    if (!undelivered || undelivered.length === 0) return [];
+
+    const dbIds = undelivered.map((m) => m._id);
+    await Message.updateMany(
+      { _id: { $in: dbIds } },
+      { $set: { delivered: true, deliveredAt: now } }
+    );
+
+    const bySender = new Map();
+    for (const msg of undelivered) {
+      const k = msg.senderId?.toString();
+      if (!k) continue;
+      if (!bySender.has(k)) bySender.set(k, []);
+      bySender.get(k).push(msg._id.toString());
+    }
+
+    for (const [sid, ids] of bySender.entries()) {
+      emitDeliveredReceipt(ioInstance, sid, rId, ids, nowIso);
+    }
+    return dbIds;
+  } catch (err) {
+    console.warn("Failed marking messages delivered:", err?.message || err);
+    return [];
+  }
+}
+
+export async function purgeExpiredMessagesNow() {
+  try {
+    await Message.deleteMany({ expiresAt: { $ne: null, $lte: new Date() } });
+  } catch {
+    // Non-critical sweep
+  }
+}
+
 function syncReadInBackground(senderId, receiverId, emittedSet, hasInFlight, ioInstance) {
+  const now = new Date();
   const runSync = async () => {
     const dbUnread = await Message.find({
       senderId,
@@ -100,7 +210,10 @@ function syncReadInBackground(senderId, receiverId, emittedSet, hasInFlight, ioI
 
     if (dbUnread.length > 0) {
       const dbIds = dbUnread.map((m) => m._id);
-      await Message.updateMany({ _id: { $in: dbIds } }, { $set: { read: true } });
+      await Message.updateMany(
+        { _id: { $in: dbIds } },
+        { $set: { read: true, delivered: true, deliveredAt: now } }
+      );
 
       // Notify sender for any older unread DB docs not already included in immediate emit
       const extraIds = dbUnread
@@ -115,7 +228,7 @@ function syncReadInBackground(senderId, receiverId, emittedSet, hasInFlight, ioI
       setTimeout(() => {
         Message.updateMany(
           { senderId, receiverId, read: false },
-          { $set: { read: true } }
+          { $set: { read: true, delivered: true, deliveredAt: new Date() } }
         ).catch(() => {});
       }, 450);
     }
@@ -146,6 +259,8 @@ export async function markConversationReadFast(senderId, receiverId, ioInstance,
     if (doc.senderId?.toString() === sId && doc.receiverId?.toString() === rId) {
       hasInFlight = true;
       doc.read = true;
+      doc.delivered = true;
+      doc.deliveredAt = doc.deliveredAt || new Date();
       immediateSet.add(doc._id.toString());
     }
   }
@@ -176,7 +291,7 @@ export async function markConversationReadFast(senderId, receiverId, ioInstance,
 
   Message.updateMany(
     { _id: { $in: unreadDocs.map((m) => m._id) } },
-    { $set: { read: true } }
+    { $set: { read: true, delivered: true, deliveredAt: new Date() } }
   ).catch((err) => {
     console.warn("Background mark-read update failed:", err?.message || err);
   });

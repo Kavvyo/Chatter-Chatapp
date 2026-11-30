@@ -20,8 +20,14 @@ function formatLastSeen(iso) {
   return `Last seen ${new Date(ts).toLocaleDateString()}`;
 }
 
+function formatDisappearShort(ms) {
+  if (!ms) return "";
+  const hrs = Math.round(ms / 3600000);
+  return `${hrs}h timer`;
+}
+
 const ChatHeader = () => {
-  const { selectedUser, setSelectedUser, typingUsers } = useChatStore();
+  const { selectedUser, setSelectedUser, typingUsers, disappearAfterMsByUser } = useChatStore();
   const { onlineUsers, lastSeenMap, isSocketConnected } = useAuthStore();
   const { callUser } = useCallStore();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -46,8 +52,11 @@ const ChatHeader = () => {
 
   const isOnline = onlineUsers.includes(selectedUser._id);
   const isTyping = Boolean(typingUsers?.[selectedUser._id]);
-  const lastSeenIso = lastSeenMap?.[selectedUser._id] || selectedUser.lastSeen;
+  const lastSeenIso = selectedUser?.hideLastSeen
+    ? null
+    : lastSeenMap?.[selectedUser._id] || selectedUser.lastSeen;
   const offlineLabel = !isSocketConnected ? "Connecting..." : formatLastSeen(lastSeenIso);
+  const disappearLabel = formatDisappearShort(disappearAfterMsByUser?.[selectedUser._id] || 0);
 
   return (
     <div className="relative z-30 px-3.5 py-2.5 border-b border-base-300/60 bg-base-100/95 backdrop-blur-sm max-sm:fixed max-sm:top-0 max-sm:left-0 max-sm:right-0 max-sm:z-40">
@@ -91,6 +100,7 @@ const ChatHeader = () => {
               }`}
             >
               {isTyping ? "typing..." : isOnline ? "Online" : offlineLabel}
+              {disappearLabel ? ` • ${disappearLabel}` : ""}
             </p>
           </div>
         </div>

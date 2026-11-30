@@ -71,6 +71,8 @@ export const ActiveCallView = () => {
     remoteHasVideo,
     remoteVideoMuted,
     remoteAudioMuted,
+    audioBlocked,
+    localConnectionQuality,
     isMicMuted,
     isCameraOff,
     isSpeakerOn,
@@ -422,6 +424,7 @@ export const ActiveCallView = () => {
           subtitle={topSubtitle}
           showPhoto={showFullScreenPhoto}
           mutedBadge={isConnected && remoteAudioMuted}
+          connectionQuality={localConnectionQuality}
           headerOpacity={controlsOpacity}
         />
       )}
@@ -431,8 +434,14 @@ export const ActiveCallView = () => {
         <View
           style={[
             styles.webviewWrapper,
-            (!callActive || (audioOnlyMode && !isMinimized)) && styles.hiddenAudioWebView,
-            callActive && isMinimized && { borderRadius: isVoice ? 34 : 18, overflow: 'hidden', backgroundColor: '#0b141a' },
+            (!callActive || audioOnlyMode) && styles.hiddenAudioWebView,
+            callActive &&
+              isMinimized &&
+              !audioOnlyMode && {
+                borderRadius: isVoice ? 34 : 18,
+                overflow: 'hidden',
+                backgroundColor: '#0b141a',
+              },
           ]}
           pointerEvents={!callActive || isMinimized || audioOnlyMode ? 'none' : 'auto'}
         >
@@ -748,6 +757,8 @@ const styles = StyleSheet.create({
     flex: 1,
     width: '100%',
     height: '100%',
+    zIndex: 10,
+    elevation: 10,
   },
   voicePipCard: {
     flex: 1,

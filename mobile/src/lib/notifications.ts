@@ -3,8 +3,10 @@ import * as Notifications from 'expo-notifications';
 import * as Device from 'expo-device';
 import Constants from 'expo-constants';
 import { axiosInstance } from './axios';
+import { dismissIncomingCallUi } from './callPush';
 
 export const INCOMING_CALL_CHANNEL_ID = 'incoming_calls';
+export const CHAT_MESSAGES_CHANNEL_ID = 'chat_messages';
 export const INCOMING_CALL_CATEGORY_ID = 'INCOMING_CALL';
 export const ACTION_ACCEPT_CALL = 'ACCEPT_CALL';
 export const ACTION_DECLINE_CALL = 'DECLINE_CALL';
@@ -58,6 +60,14 @@ export async function configureCallNotifications() {
       lightColor: '#10b981',
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
       bypassDnd: true,
+      sound: 'default',
+    }).catch(() => {});
+
+    await Notifications.setNotificationChannelAsync(CHAT_MESSAGES_CHANNEL_ID, {
+      name: 'Messages',
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 250, 150, 250],
+      lightColor: '#10b981',
       sound: 'default',
     }).catch(() => {});
   }
@@ -182,12 +192,18 @@ export async function presentIncomingCallLocalNotification(data: {
 
 export async function dismissIncomingCallNotifications() {
   if (Platform.OS === 'web') return;
+  dismissIncomingCallUi();
   try {
     if (activeCallNotificationId) {
       await Notifications.dismissNotificationAsync(activeCallNotificationId);
       activeCallNotificationId = null;
     }
-    await Notifications.dismissAllNotificationsAsync();
+    const presented = await Notifications.getPresentedNotificationsAsync();
+    await Promise.all(
+      presented
+        .filter((n) => (n.request.content.data as any)?.type === 'incoming_call')
+        .map((n) => Notifications.dismissNotificationAsync(n.request.identifier).catch(() => {}))
+    );
   } catch {
     // Ignore
   }
@@ -202,6 +218,7 @@ const handledResponseIds = new Set<string>();
 export function setupCallNotificationListeners(handlers: {
   onIncomingCallAction: (data: any, autoAccept: boolean) => void;
   onDeclineCallAction: (callerId: string) => void;
+  onNewMessageNotificationTap?: (senderId: string) => void;
 }) {
   if (Platform.OS === 'web') return () => {};
 
@@ -213,6 +230,16 @@ export function setupCallNotificationListeners(handlers: {
     if (handledResponseIds.has(notifId)) return;
 
     const data = response.notification.request.content.data as any;
+    if (data?.type === 'new_message') {
+      handledResponseIds.add(notifId);
+      Notifications.dismissNotificationAsync(notifId).catch(() => {});
+      const senderId = data.senderId ? String(data.senderId) : '';
+      if (senderId) {
+        handlers.onNewMessageNotificationTap?.(senderId);
+      }
+      return;
+    }
+
     if (!data || data.type !== 'incoming_call') return;
 
     handledResponseIds.add(notifId);

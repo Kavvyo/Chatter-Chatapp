@@ -38,6 +38,14 @@ const pendingStickerSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    stickerUrl: {
+      type: String,
+      default: null,
+    },
+    cloudinaryPublicId: {
+      type: String,
+      default: null,
+    },
     clientCreatedAt: {
       type: String,
       default: () => new Date().toISOString(),

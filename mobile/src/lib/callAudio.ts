@@ -8,8 +8,17 @@ interface NativeCallAudioModule {
   stopCallAudio(): boolean;
   playIncomingRingtone(): boolean;
   playOutgoingRingback(): boolean;
+  playEndCallTone(): boolean;
   stopRinging(): boolean;
   setScreenshotProtection(enabled: boolean): boolean;
+  canAuthenticateBiometrics(): boolean;
+  authenticateBiometricsAsync(title: string, subtitle: string): Promise<boolean>;
+  getFullScreenCallsEnabled(): boolean;
+  setFullScreenCallsEnabled(enabled: boolean): boolean;
+  canUseFullScreenIntent(): boolean;
+  openFullScreenIntentSettings(): boolean;
+  getActiveAppPreset(): string;
+  setAppLauncherPreset(presetId: string): boolean;
   enterPictureInPicture(widthRatio: number, heightRatio: number): boolean;
   isInPictureInPictureMode(): boolean;
 }
@@ -70,6 +79,14 @@ export function playNativeOutgoingRingback() {
   }
 }
 
+export function playNativeEndCallTone() {
+  try {
+    CallAudioNative?.playEndCallTone?.();
+  } catch {
+    // Safe fallback
+  }
+}
+
 export function stopNativeRinging() {
   try {
     CallAudioNative?.stopRinging?.();
@@ -83,6 +100,80 @@ export function setScreenshotProtection(enabled: boolean) {
     CallAudioNative?.setScreenshotProtection?.(enabled);
   } catch {
     // Safe fallback in Expo Go or unsupported platforms
+  }
+}
+
+export function canAuthenticateBiometrics(): boolean {
+  try {
+    return CallAudioNative?.canAuthenticateBiometrics?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export async function authenticateBiometricsAsync(
+  title = 'Unlock Chatter',
+  subtitle = 'Verify your identity to open Chatter'
+): Promise<boolean> {
+  try {
+    if (!CallAudioNative?.authenticateBiometricsAsync) return false;
+    return await CallAudioNative.authenticateBiometricsAsync(title, subtitle);
+  } catch {
+    return false;
+  }
+}
+
+export function getFullScreenCallsEnabled(): boolean {
+  try {
+    return CallAudioNative?.getFullScreenCallsEnabled?.() ?? true;
+  } catch {
+    return true;
+  }
+}
+
+export function setFullScreenCallsEnabled(enabled: boolean): boolean {
+  try {
+    return CallAudioNative?.setFullScreenCallsEnabled?.(enabled) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function canUseFullScreenIntent(): boolean {
+  try {
+    return CallAudioNative?.canUseFullScreenIntent?.() ?? true;
+  } catch {
+    return true;
+  }
+}
+
+export function openFullScreenIntentSettings(): boolean {
+  try {
+    return CallAudioNative?.openFullScreenIntentSettings?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export type AppLauncherPresetId = 'chatter' | 'notes' | 'calculator' | 'study';
+
+export function getActiveAppPreset(): AppLauncherPresetId {
+  try {
+    const val = CallAudioNative?.getActiveAppPreset?.();
+    if (val === 'notes' || val === 'calculator' || val === 'study' || val === 'chatter') {
+      return val;
+    }
+  } catch {
+    // ignore
+  }
+  return 'chatter';
+}
+
+export function setAppLauncherPreset(presetId: AppLauncherPresetId): boolean {
+  try {
+    return CallAudioNative?.setAppLauncherPreset?.(presetId) ?? false;
+  } catch {
+    return false;
   }
 }
 

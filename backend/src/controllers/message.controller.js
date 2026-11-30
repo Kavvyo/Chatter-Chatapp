@@ -9,17 +9,26 @@ import {
     buildMessagePayload,
     persistMessageInBackground,
     markConversationReadFast,
+    markMessagesDelivered,
+    purgeExpiredMessagesNow,
+    getDisappearDurationMs,
+    setDisappearCache,
     cancelPendingForConversation,
 } from "../lib/messageService.js";
 import ConversationClear, { getConversationPairKey } from "../models/conversationClear.model.js";
-import PendingSticker from "../models/pendingSticker.model.js";
-import { relayOrQueueSticker } from "../lib/stickerRelay.js";
+import ConversationSetting, { ALLOWED_DISAPPEAR_DURATIONS_MS } from "../models/conversationSetting.model.js";
+import { cleanupPendingStickersForPair, relayOrQueueSticker } from "../lib/stickerRelay.js";
+import { sendNewMessagePush } from "../lib/pushNotifications.js";
+import { sanitizeUserForPeer } from "../lib/privacy.js";
 
 export const getUserForSidebar = async (req, res) => {
     try {
         const loggedInUserId = req.user._id;
-        const filterdUsers = await User.find({ _id: {$ne: loggedInUserId}}).select("-password");
-        res.status(200).json(filterdUsers);
+        const filterdUsers = await User.find({
+            _id: { $ne: loggedInUserId },
+            isPublic: { $ne: false },
+        }).select("-password");
+        res.status(200).json(filterdUsers.map(sanitizeUserForPeer));
     } catch (error) {
         console.log('Error in getUserForSidebar: ', error.message);
         res.status(500).json({message: 'Internal Server Error'});
@@ -31,11 +40,25 @@ export const getMessages = async (req, res) => {
         const { id: userToChatId } = req.params;
         const { after, before, limit } = req.query;
         const myId = req.user._id;
+        const now = new Date();
+
+        // Background delivery confirmation + expired purge
+        markMessagesDelivered(myId, io, userToChatId);
+        purgeExpiredMessagesNow();
 
         const baseFilter = {
             $or: [
                 { senderId: myId, receiverId: userToChatId },
                 { senderId: userToChatId, receiverId: myId },
+            ],
+            $and: [
+                {
+                    $or: [
+                        { expiresAt: null },
+                        { expiresAt: { $exists: false } },
+                        { expiresAt: { $gt: now } },
+                    ],
+                },
             ],
         };
 
@@ -45,7 +68,7 @@ export const getMessages = async (req, res) => {
             if (!Number.isNaN(afterDate.getTime())) {
                 if (req.query.syncMeta === "1") {
                     const pairKey = getConversationPairKey(myId, userToChatId);
-                    const [deltaMessages, clearDoc, serverCount] = await Promise.all([
+                    const [deltaMessages, clearDoc, serverCount, disappearAfterMs] = await Promise.all([
                         Message.find({
                             ...baseFilter,
                             createdAt: { $gt: afterDate },
@@ -54,12 +77,14 @@ export const getMessages = async (req, res) => {
                             .select("clearedAt")
                             .lean(),
                         Message.countDocuments(baseFilter),
+                        getDisappearDurationMs(myId, userToChatId),
                     ]);
 
                     return res.status(200).json({
                         messages: deltaMessages,
                         clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                         serverCount,
+                        disappearAfterMs,
                         serverNow: new Date().toISOString(),
                     });
                 }
@@ -87,16 +112,18 @@ export const getMessages = async (req, res) => {
 
             if (req.query.syncMeta === "1" && !before) {
                 const pairKey = getConversationPairKey(myId, userToChatId);
-                const [recentDesc, clearDoc] = await Promise.all([
+                const [recentDesc, clearDoc, disappearAfterMs] = await Promise.all([
                     Message.find(queryFilter).sort({ createdAt: -1 }).limit(safeLimit),
                     ConversationClear.findOne({ participantsKey: pairKey })
                         .select("clearedAt")
                         .lean(),
+                    getDisappearDurationMs(myId, userToChatId),
                 ]);
 
                 return res.status(200).json({
                     messages: recentDesc.reverse(),
                     clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
+                    disappearAfterMs,
                     serverNow: new Date().toISOString(),
                 });
             }
@@ -110,15 +137,17 @@ export const getMessages = async (req, res) => {
 
         if (req.query.syncMeta === "1") {
             const pairKey = getConversationPairKey(myId, userToChatId);
-            const [messages, clearDoc] = await Promise.all([
+            const [messages, clearDoc, disappearAfterMs] = await Promise.all([
                 Message.find(baseFilter).sort({ createdAt: 1 }),
                 ConversationClear.findOne({ participantsKey: pairKey })
                     .select("clearedAt")
                     .lean(),
+                getDisappearDurationMs(myId, userToChatId),
             ]);
             return res.status(200).json({
                 messages,
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
+                disappearAfterMs,
                 serverNow: new Date().toISOString(),
             });
         }
@@ -149,12 +178,41 @@ export const sendMessages = async (req, res) => {
             imageUrl = uploadResponse.secure_url;
         }
 
-        const { doc, wire } = buildMessagePayload({ senderId, receiverId, text, imageUrl });
+        const reciverSocketId = getReciverSocketId(receiverId);
+        const isTargetOnline = Boolean(reciverSocketId);
+        const disappearAfterMs = await getDisappearDurationMs(senderId, receiverId);
+        const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
+        const { doc, wire } = buildMessagePayload({
+            senderId,
+            receiverId,
+            text,
+            imageUrl,
+            delivered: isTargetOnline,
+            expiresAt,
+        });
 
         // Relay over Socket.IO and respond immediately, persisting asynchronously to MongoDB
-        const reciverSocketId = getReciverSocketId(receiverId);
-        if(reciverSocketId){
+        if (isTargetOnline) {
             io.to(reciverSocketId).emit("newMessage", wire);
+        } else if (req.user) {
+            User.findById(receiverId)
+                .select("expoPushToken")
+                .lean()
+                .then((target) => {
+                    if (target?.expoPushToken) {
+                        sendNewMessagePush({
+                            expoPushToken: target.expoPushToken,
+                            senderId,
+                            senderName: req.user.fullName || "New message",
+                            senderAvatar: req.user.profilePic || "",
+                            messageId: wire._id,
+                            text: text || "",
+                            hasImage: Boolean(imageUrl),
+                        });
+                    }
+                })
+                .catch(() => {});
         }
 
         res.status(200).json(wire);
@@ -181,6 +239,9 @@ export const sendStickerHttp = async (req, res) => {
         } = req.body || {};
 
         const isTargetOnline = Boolean(getReciverSocketId(targetId));
+        const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
+        const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
         const result = await relayOrQueueSticker({
             senderId,
             targetId,
@@ -191,9 +252,29 @@ export const sendStickerHttp = async (req, res) => {
             height,
             dataBase64,
             createdAt,
+            expiresAt,
             io,
             isTargetOnline,
         });
+
+        if (result?.ok && !isTargetOnline && req.user) {
+            User.findById(targetId)
+                .select("expoPushToken")
+                .lean()
+                .then((target) => {
+                    if (target?.expoPushToken) {
+                        sendNewMessagePush({
+                            expoPushToken: target.expoPushToken,
+                            senderId,
+                            senderName: req.user.fullName || "New sticker",
+                            senderAvatar: req.user.profilePic || "",
+                            messageId: result.messageId,
+                            isSticker: true,
+                        });
+                    }
+                })
+                .catch(() => {});
+        }
 
         return res.status(result.status || 200).json(result);
     } catch (error) {
@@ -219,12 +300,7 @@ export const deleteAllMessages = async (req, res) => {
                     {senderId: receiverId, receiverId: myId}
                 ]
             }),
-            PendingSticker.deleteMany({
-                $or: [
-                    { from: myId, to: receiverId },
-                    { from: receiverId, to: myId },
-                ],
-            }),
+            cleanupPendingStickersForPair(myId, receiverId),
             ConversationClear.findOneAndUpdate(
                 { participantsKey: pairKey },
                 {
@@ -271,17 +347,34 @@ export const deleteAllMessages = async (req, res) => {
 export const unreadCounts = async (req, res) => {
 
     const userId = new mongoose.Types.ObjectId(req.user.id);
+    const now = new Date();
 
     try {
+        markMessagesDelivered(req.user._id, io);
+        purgeExpiredMessagesNow();
+
+        const unreadFilter = {
+            receiverId: userId,
+            read: false,
+            $or: [
+                { expiresAt: null },
+                { expiresAt: { $exists: false } },
+                { expiresAt: { $gt: now } },
+            ],
+        };
+
         if (req.query.includeClears === "1") {
             const myIdStr = req.user.id.toString();
-            const [counts, clearDocs] = await Promise.all([
+            const [counts, clearDocs, settingDocs] = await Promise.all([
                 Message.aggregate([
-                    { $match: { receiverId: userId, read: false } },
+                    { $match: unreadFilter },
                     { $group: { _id: "$senderId", count: { $sum: 1 } } }
                 ]),
                 ConversationClear.find({ participants: userId })
                     .select("participants clearedAt")
+                    .lean(),
+                ConversationSetting.find({ participants: userId })
+                    .select("participants disappearAfterMs")
                     .lean(),
             ]);
 
@@ -293,12 +386,19 @@ export const unreadCounts = async (req, res) => {
                 }
             }
 
-            return res.json({ counts, clears, serverNow: new Date().toISOString() });
+            const disappears = {};
+            for (const doc of settingDocs) {
+                const peer = doc.participants.find((p) => p.toString() !== myIdStr);
+                if (peer) {
+                    disappears[peer.toString()] = Number(doc.disappearAfterMs) || 0;
+                }
+            }
+
+            return res.json({ counts, clears, disappears, serverNow: new Date().toISOString() });
         }
 
         const unreadCounts = await Message.aggregate([
-
-            { $match: { receiverId: userId, read: false } },
+            { $match: unreadFilter },
             { $group: { _id: "$senderId", count: { $sum: 1 } } }
         ]);
 
@@ -310,6 +410,76 @@ export const unreadCounts = async (req, res) => {
     }
 
 }
+
+export const getDisappearingSetting = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const { id: peerId } = req.params;
+        const disappearAfterMs = await getDisappearDurationMs(myId, peerId);
+        res.status(200).json({ disappearAfterMs });
+    } catch (error) {
+        console.error("Error getting disappearing setting:", error.message);
+        res.status(500).json({ message: "Internal Server Error" });
+    }
+};
+
+export const setDisappearingSetting = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const { id: peerId } = req.params;
+        const { durationMs, durationHours } = req.body || {};
+
+        const resolvedMs =
+            typeof durationMs === "number"
+                ? durationMs
+                : typeof durationHours === "number"
+                ? durationHours * 60 * 60 * 1000
+                : NaN;
+
+        if (!ALLOWED_DISAPPEAR_DURATIONS_MS.has(resolvedMs)) {
+            return res.status(400).json({ message: "Invalid disappearing duration (use Off, 1hr, 5hrs, or 24hrs)" });
+        }
+
+        const areFriends = await checkAreFriends(myId, peerId);
+        if (!areFriends) {
+            return res.status(403).json({ message: "You must be friends to update disappearing messages" });
+        }
+
+        const pairKey = getConversationPairKey(myId, peerId);
+        await ConversationSetting.findOneAndUpdate(
+            { participantsKey: pairKey },
+            {
+                $set: {
+                    participants: [myId, peerId],
+                    disappearAfterMs: resolvedMs,
+                    updatedBy: myId,
+                },
+            },
+            { upsert: true, new: true }
+        );
+
+        setDisappearCache(myId, peerId, resolvedMs);
+
+        const updatedAt = new Date().toISOString();
+        io.to(peerId.toString()).emit("disappearingUpdated", {
+            peerId: myId.toString(),
+            disappearAfterMs: resolvedMs,
+            updatedBy: myId.toString(),
+            updatedAt,
+        });
+        io.to(myId.toString()).emit("disappearingUpdated", {
+            peerId: peerId.toString(),
+            disappearAfterMs: resolvedMs,
+            updatedBy: myId.toString(),
+            updatedAt,
+        });
+
+        res.status(200).json({ disappearAfterMs: resolvedMs, updatedAt });
+    } catch (error) {
+        console.error("Error setting disappearing messages:", error.message);
+        res.status(500).json({ message: "Internal Server Error" });
+    }
+};
 
 export const markMessagesAsRead = async (req, res) => {
     try {

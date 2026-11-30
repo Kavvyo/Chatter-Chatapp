@@ -18,9 +18,21 @@ const messageSchema = new mongoose.Schema(
         image: {
             type: String
         },
+        delivered: {
+            type: Boolean,
+            default: false,
+        },
+        deliveredAt: {
+            type: Date,
+            default: null,
+        },
         read: { 
             type: Boolean, 
             default: false 
+        },
+        expiresAt: {
+            type: Date,
+            default: null,
         },
     },
     {timestamps: true}
@@ -29,6 +41,8 @@ const messageSchema = new mongoose.Schema(
 messageSchema.index({ senderId: 1, receiverId: 1, createdAt: 1 });
 messageSchema.index({ receiverId: 1, senderId: 1, createdAt: 1 });
 messageSchema.index({ receiverId: 1, read: 1 });
+messageSchema.index({ receiverId: 1, delivered: 1 });
+messageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 const Message = mongoose.model("Message", messageSchema);
 export default Message;

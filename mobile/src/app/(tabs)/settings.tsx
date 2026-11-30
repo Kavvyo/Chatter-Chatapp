@@ -1,5 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
+  AppState,
+  Platform,
   View,
   Text,
   TouchableOpacity,
@@ -9,16 +13,137 @@ import {
   Switch,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Send, Check, ShieldCheck } from 'lucide-react-native';
+import {
+  Send,
+  Check,
+  ShieldCheck,
+  Lock,
+  PhoneCall,
+  EyeOff,
+  Clock,
+  UserX,
+  MessageCircle,
+  FileText,
+  Calculator,
+  BookOpen,
+  DownloadCloud,
+  RefreshCw,
+} from 'lucide-react-native';
 import { THEMES, ThemeColors } from '../../constants/themes';
 import { useThemeStore } from '../../store/useThemeStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useToastStore } from '../../store/useToastStore';
+import { useUpdateStore } from '../../store/useUpdateStore';
+import {
+  AppLauncherPresetId,
+  authenticateBiometricsAsync,
+  canAuthenticateBiometrics,
+  canUseFullScreenIntent,
+  openFullScreenIntentSettings,
+} from '../../lib/callAudio';
+
+const APP_PRESETS: Array<{
+  id: AppLauncherPresetId;
+  label: string;
+  color: string;
+  Icon: React.ComponentType<{ size?: number; color?: string }>;
+}> = [
+  { id: 'chatter', label: 'Chatter', color: '#10b981', Icon: MessageCircle },
+  { id: 'notes', label: 'Notes', color: '#f59e0b', Icon: FileText },
+  { id: 'calculator', label: 'Calculator', color: '#3b82f6', Icon: Calculator },
+  { id: 'study', label: 'Study', color: '#8b5cf6', Icon: BookOpen },
+];
+
+interface SettingToggleRowProps {
+  icon: React.ReactNode;
+  title: string;
+  description: string;
+  value: boolean;
+  onValueChange: (val: boolean) => void;
+  theme: ThemeColors;
+  showDivider?: boolean;
+}
+
+const SettingToggleRow: React.FC<SettingToggleRowProps> = ({
+  icon,
+  title,
+  description,
+  value,
+  onValueChange,
+  theme,
+  showDivider = false,
+}) => (
+  <View
+    style={[
+      styles.privacyRow,
+      showDivider && {
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: theme.base300,
+        paddingTop: 12,
+        marginTop: 12,
+      },
+    ]}
+  >
+    <View style={[styles.privacyIconWrap, { backgroundColor: theme.primary + '1f' }]}>
+      {icon}
+    </View>
+    <View style={styles.privacyTextWrap}>
+      <Text style={[styles.privacyTitle, { color: theme.baseContent }]}>{title}</Text>
+      <Text style={[styles.privacyDesc, { color: theme.baseContentMuted }]}>{description}</Text>
+    </View>
+    <Switch
+      value={value}
+      onValueChange={onValueChange}
+      trackColor={{
+        false: theme.base300,
+        true: theme.primary + '88',
+      }}
+      thumbColor={value ? theme.primary : '#f4f4f5'}
+    />
+  </View>
+);
 
 export default function SettingsTab() {
   const { theme, themeName, setTheme } = useThemeStore();
-  const { protectScreenshots, setProtectScreenshots } = usePrivacyStore();
+  const {
+    protectScreenshots,
+    setProtectScreenshots,
+    biometricsEnabled,
+    setBiometricsEnabled,
+    fullScreenCallsEnabled,
+    setFullScreenCalls,
+    hideActiveStatus,
+    setHideActiveStatus,
+    hideLastSeen,
+    setHideLastSeen,
+    isPublic,
+    setIsPublic,
+    appPreset,
+    setAppPreset,
+  } = usePrivacyStore();
   const { showToast } = useToastStore();
+  const {
+    installedInfo,
+    updateAvailable,
+    latestRelease,
+    checking: checkingUpdates,
+    checkForUpdates,
+    loadInstalledInfo,
+  } = useUpdateStore();
+  const [hasFullScreenPermission, setHasFullScreenPermission] = useState(() =>
+    canUseFullScreenIntent()
+  );
+
+  useEffect(() => {
+    loadInstalledInfo();
+    setHasFullScreenPermission(canUseFullScreenIntent());
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        setHasFullScreenPermission(canUseFullScreenIntent());
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   const themeKeys = Object.keys(THEMES);
 
@@ -37,14 +162,95 @@ export default function SettingsTab() {
     );
   };
 
+  const handleToggleBiometrics = async (nextValue: boolean) => {
+    if (nextValue) {
+      if (!canAuthenticateBiometrics()) {
+        showToast('No screen lock or biometrics configured on this device', 'error');
+        return;
+      }
+      const verified = await authenticateBiometricsAsync(
+        'Enable App Lock',
+        'Verify your biometrics or PIN to enable Chatter app lock'
+      );
+      if (!verified) {
+        showToast('Authentication cancelled', 'info');
+        return;
+      }
+      await setBiometricsEnabled(true);
+      showToast('Biometric app lock enabled', 'success');
+    } else {
+      await setBiometricsEnabled(false);
+      showToast('Biometric app lock disabled', 'info');
+    }
+  };
+
+  const handleToggleFullScreenCalls = (nextValue: boolean) => {
+    setFullScreenCalls(nextValue);
+    setHasFullScreenPermission(canUseFullScreenIntent());
+    showToast(
+      nextValue
+        ? 'Full-screen incoming call display enabled'
+        : 'Full-screen call overlay turned off',
+      'info'
+    );
+  };
+
+  const handleToggleHideActive = async (nextValue: boolean) => {
+    await setHideActiveStatus(nextValue);
+    showToast(
+      nextValue ? 'Your active status is now hidden' : 'Your active status is visible',
+      'info'
+    );
+  };
+
+  const handleToggleHideLastSeen = async (nextValue: boolean) => {
+    await setHideLastSeen(nextValue);
+    showToast(
+      nextValue ? 'Your last seen timestamp is hidden' : 'Your last seen is visible',
+      'info'
+    );
+  };
+
+  const handleToggleHideFromSearch = async (hideFromPublic: boolean) => {
+    await setIsPublic(!hideFromPublic);
+    showToast(
+      hideFromPublic
+        ? 'Hidden from Find People & public search'
+        : 'Visible in Find People & public search',
+      'info'
+    );
+  };
+
+  const handleSelectAppPreset = (presetId: AppLauncherPresetId, label: string) => {
+    if (presetId === appPreset) return;
+    Alert.alert(
+      'Change App Icon & Name',
+      `Switch launcher appearance to "${label}"? Your launcher may take a few seconds to update the home screen icon.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Apply',
+          onPress: () => {
+            const ok = setAppPreset(presetId);
+            if (ok) {
+              showToast(`Launcher set to ${label}`, 'success');
+            } else {
+              showToast('Could not switch launcher icon preset', 'error');
+            }
+          },
+        },
+      ]
+    );
+  };
+
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Privacy Section */}
+      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+        {/* Privacy & Calls */}
         <View style={styles.sectionHeader}>
-          <Text style={[styles.sectionTitle, { color: theme.baseContent }]}>Privacy</Text>
+          <Text style={[styles.sectionTitle, { color: theme.baseContent }]}>Privacy & Calls</Text>
           <Text style={[styles.subtitle, { color: theme.baseContentMuted }]}>
-            Control capture and screen security
+            Security, lock, visibility, and incoming call behavior
           </Text>
         </View>
 
@@ -54,31 +260,180 @@ export default function SettingsTab() {
             { backgroundColor: theme.base200, borderColor: theme.base300 },
           ]}
         >
-          <View style={styles.privacyRow}>
-            <View style={[styles.privacyIconWrap, { backgroundColor: theme.primary + '1f' }]}>
-              <ShieldCheck size={22} color={theme.primary} />
-            </View>
+          <SettingToggleRow
+            icon={<ShieldCheck size={20} color={theme.primary} />}
+            title="Screenshot Protection"
+            description="Block screenshots in chats & calls whenever you or your chat peer enable this."
+            value={protectScreenshots}
+            onValueChange={handleToggleScreenshots}
+            theme={theme}
+          />
 
-            <View style={styles.privacyTextWrap}>
-              <Text style={[styles.privacyTitle, { color: theme.baseContent }]}>
-                Screenshot Protection
-              </Text>
-              <Text style={[styles.privacyDesc, { color: theme.baseContentMuted }]}>
-                Block screenshots and screen recording inside chats, voice calls, and video calls.
-              </Text>
-            </View>
-
-            <Switch
-              value={protectScreenshots}
-              onValueChange={handleToggleScreenshots}
-              trackColor={{
-                false: theme.base300,
-                true: theme.primary + '88',
-              }}
-              thumbColor={protectScreenshots ? theme.primary : '#f4f4f5'}
+          {Platform.OS === 'android' && (
+            <SettingToggleRow
+              icon={<Lock size={20} color={theme.primary} />}
+              title="Biometric App Lock"
+              description="Require fingerprint, face, or device PIN every time Chatter opens."
+              value={biometricsEnabled}
+              onValueChange={handleToggleBiometrics}
+              theme={theme}
+              showDivider
             />
-          </View>
+          )}
+
+          {Platform.OS === 'android' && (
+            <>
+              <SettingToggleRow
+                icon={<PhoneCall size={20} color={theme.primary} />}
+                title="Full-Screen Incoming Calls"
+                description="Show incoming call screen over other apps and on lockscreen."
+                value={fullScreenCallsEnabled}
+                onValueChange={handleToggleFullScreenCalls}
+                theme={theme}
+                showDivider
+              />
+              {fullScreenCallsEnabled && !hasFullScreenPermission && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => openFullScreenIntentSettings()}
+                  style={[
+                    styles.permissionBanner,
+                    { backgroundColor: '#f59e0b22', borderColor: '#f59e0b66' },
+                  ]}
+                >
+                  <Text style={[styles.permissionBannerText, { color: '#f59e0b' }]}>
+                    Android requires Full-Screen Intent access. Tap here to allow in Settings.
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </>
+          )}
+
+          <SettingToggleRow
+            icon={<EyeOff size={20} color={theme.primary} />}
+            title="Hide Active Status"
+            description="Hide your online indicator from others (you still see theirs)."
+            value={hideActiveStatus}
+            onValueChange={handleToggleHideActive}
+            theme={theme}
+            showDivider
+          />
+
+          <SettingToggleRow
+            icon={<Clock size={20} color={theme.primary} />}
+            title="Hide Last Seen"
+            description="Hide when you were last active (you still see others' last seen)."
+            value={hideLastSeen}
+            onValueChange={handleToggleHideLastSeen}
+            theme={theme}
+            showDivider
+          />
+
+          <SettingToggleRow
+            icon={<UserX size={20} color={theme.primary} />}
+            title="Hide from Find People"
+            description="Keep yourself hidden from public search & Find People (friends unaffected)."
+            value={!isPublic}
+            onValueChange={handleToggleHideFromSearch}
+            theme={theme}
+            showDivider
+          />
         </View>
+
+        {/* Launcher Icon & Name Presets */}
+        {Platform.OS === 'android' && (
+          <>
+            <View style={styles.sectionHeader}>
+              <Text style={[styles.sectionTitle, { color: theme.baseContent }]}>
+                App Name & Icon
+              </Text>
+              <Text style={[styles.subtitle, { color: theme.baseContentMuted }]}>
+                Choose how Chatter appears on your home screen & launcher
+              </Text>
+            </View>
+
+            <View style={styles.presetGrid}>
+              {APP_PRESETS.map((preset) => {
+                const selected = appPreset === preset.id;
+                const IconComp = preset.Icon;
+                return (
+                  <TouchableOpacity
+                    key={preset.id}
+                    activeOpacity={0.8}
+                    onPress={() => handleSelectAppPreset(preset.id, preset.label)}
+                    style={[
+                      styles.presetCard,
+                      {
+                        backgroundColor: theme.base200,
+                        borderColor: selected ? theme.primary : theme.base300,
+                        borderWidth: selected ? 2 : 1,
+                      },
+                    ]}
+                  >
+                    <View style={[styles.presetBadge, { backgroundColor: preset.color }]}>
+                      <IconComp size={18} color="#ffffff" />
+                    </View>
+                    <Text
+                      style={[styles.presetLabel, { color: theme.baseContent }]}
+                      numberOfLines={1}
+                    >
+                      {preset.label}
+                    </Text>
+                    {selected && (
+                      <View style={[styles.presetCheck, { backgroundColor: theme.primary }]}>
+                        <Check size={10} color={theme.primaryContent} strokeWidth={3} />
+                      </View>
+                    )}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </>
+        )}
+
+        {/* App Updates Card (Android) */}
+        {Platform.OS === 'android' && (
+          <View
+            style={[
+              styles.privacyCard,
+              { backgroundColor: theme.base200, borderColor: theme.base300 },
+            ]}
+          >
+            <View style={styles.privacyRow}>
+              <View style={[styles.privacyIconWrap, { backgroundColor: theme.primary + '1f' }]}>
+                <DownloadCloud size={20} color={theme.primary} />
+              </View>
+              <View style={styles.privacyTextWrap}>
+                <Text style={[styles.privacyTitle, { color: theme.baseContent }]}>
+                  App Updates
+                </Text>
+                <Text style={[styles.privacyDesc, { color: theme.baseContentMuted }]}>
+                  {updateAvailable && latestRelease?.versionName
+                    ? `Installed v${installedInfo?.versionName || '1.0.0'} • v${latestRelease.versionName} ready`
+                    : `Installed v${installedInfo?.versionName || '1.0.0'} (Build ${installedInfo?.versionCode || 1}) via GitHub Releases`}
+                </Text>
+              </View>
+              <TouchableOpacity
+                activeOpacity={0.8}
+                disabled={checkingUpdates}
+                onPress={() => checkForUpdates({ manual: true })}
+                style={[
+                  styles.updateCheckBtn,
+                  { backgroundColor: theme.primary, opacity: checkingUpdates ? 0.7 : 1 },
+                ]}
+              >
+                {checkingUpdates ? (
+                  <ActivityIndicator size="small" color={theme.primaryContent} />
+                ) : (
+                  <RefreshCw size={14} color={theme.primaryContent} />
+                )}
+                <Text style={[styles.updateCheckText, { color: theme.primaryContent }]}>
+                  {checkingUpdates ? 'Checking' : 'Check'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
 
         {/* Theme Header */}
         <View style={styles.header}>
@@ -264,6 +619,64 @@ const styles = StyleSheet.create({
   privacyDesc: {
     fontSize: 12.5,
     lineHeight: 17,
+  },
+  permissionBanner: {
+    marginTop: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  permissionBannerText: {
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 16,
+  },
+  presetGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  presetCard: {
+    flexBasis: '47%',
+    flexGrow: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 14,
+  },
+  presetBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  presetLabel: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  presetCheck: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  updateCheckBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  updateCheckText: {
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   header: {
     paddingVertical: 8,

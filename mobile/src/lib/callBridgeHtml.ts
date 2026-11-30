@@ -66,6 +66,10 @@ export type BridgeOutgoingMessage =
   | { type: 'REMOTE_VIDEO_STATE'; hasVideo: boolean; muted: boolean }
   | { type: 'REMOTE_AUDIO_STATE'; hasAudio: boolean; muted: boolean }
   | { type: 'AUDIO_PLAYBACK_BLOCKED'; blocked: boolean }
+  | {
+      type: 'LOCAL_CONNECTION_QUALITY';
+      quality: 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
+    }
   | { type: 'ERROR'; message: string }
   | { type: 'LOG'; level: 'info' | 'warn' | 'error'; message: string };
 
@@ -965,6 +969,14 @@ export const BRIDGE_HTML = `<!DOCTYPE html>
               var blocked = !room.canPlaybackAudio;
               audioUnlockBtnEl.style.display = blocked ? 'flex' : 'none';
               post('AUDIO_PLAYBACK_BLOCKED', { blocked: blocked });
+            });
+
+            room.on(RoomEvent.ConnectionQualityChanged, function (quality, participant) {
+              if (participant === room.localParticipant || (participant && participant.isLocal)) {
+                post('LOCAL_CONNECTION_QUALITY', {
+                  quality: String(quality || 'unknown').toLowerCase(),
+                });
+              }
             });
 
             room.on(RoomEvent.Disconnected, function () {

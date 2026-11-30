@@ -36,6 +36,22 @@ const userSchema = new mongoose.Schema(
             type: Date,
             default: null,
         },
+        screenshotPrivacy: {
+            type: Boolean,
+            default: true,
+        },
+        hideActiveStatus: {
+            type: Boolean,
+            default: false,
+        },
+        hideLastSeen: {
+            type: Boolean,
+            default: false,
+        },
+        isPublic: {
+            type: Boolean,
+            default: true,
+        },
     },
     { timestamps: true }
 );

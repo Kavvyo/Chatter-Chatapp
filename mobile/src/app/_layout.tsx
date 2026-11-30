@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
-import { View, StyleSheet, Platform, NativeEventEmitter, NativeModules } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { AppState, View, StyleSheet, Platform, NativeEventEmitter, NativeModules } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { StatusBar } from 'expo-status-bar';
 import { Stack, useRouter, useSegments } from 'expo-router';
@@ -18,17 +19,34 @@ import { usePrivacyStore } from '../store/usePrivacyStore';
 import { useToastStore } from '../store/useToastStore';
 import { setScreenshotProtection } from '../lib/callAudio';
 import { setupCallNotificationListeners } from '../lib/notifications';
+import { consumePendingCallActions, subscribeNativeCallActions } from '../lib/callPush';
 import { IncomingCallModal } from '../components/call/IncomingCallModal';
 import { ActiveCallView } from '../components/call/ActiveCallView';
 import { ThemedToast } from '../components/ui/ThemedToast';
 import { ThemedAlertModal } from '../components/ui/ThemedAlertModal';
 import { StickerImportModal } from '../components/ui/StickerImportModal';
+import { BiometricLockOverlay } from '../components/ui/BiometricLockOverlay';
+import { AppUpdateModal } from '../components/ui/AppUpdateModal';
+import { useUpdateStore } from '../store/useUpdateStore';
 
 export default function RootLayout() {
   const { authUser, isCheckingAuth, checkAuth, socket } = useAuthStore();
   const { theme, loadTheme } = useThemeStore();
-  const { protectScreenshots, loadPrivacy } = usePrivacyStore();
+  const {
+    protectScreenshots,
+    biometricsEnabled,
+    isLoaded: isPrivacyLoaded,
+    peerScreenshotPrivacy,
+    loadPrivacy,
+  } = usePrivacyStore();
+  const [isAppLocked, setIsAppLocked] = useState(false);
+  const didInitBiometricRef = useRef(false);
+  const backgroundedAtRef = useRef<number | null>(null);
+  const biometricPromptActiveRef = useRef(false);
   const isCallActiveOrRinging = useCallStore((s) => s.callActive || s.receivingCall);
+  const callPeerUser = useCallStore((s) => s.targetUser);
+  const callPeerId = useCallStore((s) => s.targetUser?._id || s.caller);
+  const chatPeerUser = useChatStore((s) => s.selectedUser);
   const {
     initializeSocketListeners,
     uninitializeSocketListeners,
@@ -42,19 +60,91 @@ export default function RootLayout() {
 
   // Load theme, privacy, stickers, and check authentication, immediately dismissing native splash screen
   useEffect(() => {
-    loadTheme();
-    loadPrivacy();
+    Promise.all([loadTheme(), loadPrivacy()]).finally(() => {
+      SplashScreen.hideAsync().catch(() => {});
+    });
     useStickerStore.getState().hydrateStickers();
+    useUpdateStore.getState().loadInstalledInfo();
+    useUpdateStore.getState().checkForUpdates();
     checkAuth();
-    SplashScreen.hideAsync().catch(() => {});
   }, []);
 
-  // Enforce Android FLAG_SECURE only on Chat and Voice/Video Call screens when enabled in Settings -> Privacy
   useEffect(() => {
-    const inChatScreen = (segments as string[])[0] === 'chat';
-    const shouldProtect = protectScreenshots && (inChatScreen || isCallActiveOrRinging);
+    if (!isPrivacyLoaded) return;
+    if (!didInitBiometricRef.current) {
+      didInitBiometricRef.current = true;
+      if (Platform.OS === 'android' && biometricsEnabled) {
+        setIsAppLocked(true);
+      }
+      return;
+    }
+    if (!biometricsEnabled) {
+      setIsAppLocked(false);
+    }
+  }, [isPrivacyLoaded, biometricsEnabled]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return undefined;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background') {
+        if (!biometricPromptActiveRef.current) {
+          backgroundedAtRef.current = Date.now();
+        }
+        return;
+      }
+      if (nextState === 'active') {
+        const bgAt = backgroundedAtRef.current;
+        backgroundedAtRef.current = null;
+        if (
+          !biometricsEnabled ||
+          !authUser ||
+          biometricPromptActiveRef.current ||
+          isCallActiveOrRinging ||
+          !bgAt ||
+          Date.now() - bgAt < 1800
+        ) {
+          return;
+        }
+        AsyncStorage.getItem('chatter_pending_image_chat_id')
+          .then((pendingChat) => {
+            if (!pendingChat) {
+              setIsAppLocked(true);
+            }
+          })
+          .catch(() => {
+            setIsAppLocked(true);
+          });
+      }
+    });
+    return () => sub.remove();
+  }, [biometricsEnabled, authUser, isCallActiveOrRinging]);
+
+  // Enforce Android FLAG_SECURE on Chat and Voice/Video Call screens if either user enables Screenshot Privacy
+  useEffect(() => {
+    const segs = segments as string[];
+    const inChatScreen = segs[0] === 'chat';
+    const routeChatPeerId = inChatScreen && segs[1] ? String(segs[1]) : null;
+    const chatPeerId = chatPeerUser?._id ? String(chatPeerUser._id) : routeChatPeerId;
+    const chatPeerProtected = chatPeerId
+      ? peerScreenshotPrivacy[chatPeerId] ?? chatPeerUser?.screenshotPrivacy ?? false
+      : false;
+    const callPeerProtected = callPeerId
+      ? peerScreenshotPrivacy[String(callPeerId)] ?? callPeerUser?.screenshotPrivacy ?? true
+      : false;
+
+    const shouldProtect =
+      (inChatScreen && (protectScreenshots || Boolean(chatPeerProtected))) ||
+      (isCallActiveOrRinging && (protectScreenshots || Boolean(callPeerProtected)));
     setScreenshotProtection(shouldProtect);
-  }, [protectScreenshots, segments, isCallActiveOrRinging]);
+  }, [
+    protectScreenshots,
+    peerScreenshotPrivacy,
+    segments,
+    isCallActiveOrRinging,
+    chatPeerUser,
+    callPeerId,
+    callPeerUser,
+  ]);
 
   // Import WhatsApp sticker packs opened, shared (EXTRA_STREAM), or pushed via ENABLE_STICKER_PACK
   useEffect(() => {
@@ -113,14 +203,57 @@ export default function RootLayout() {
   // Listen to incoming call push notifications (foreground, background, & cold-start launches)
   useEffect(() => {
     if (!authUser) return;
-    return setupCallNotificationListeners({
+    const unsubNotif = setupCallNotificationListeners({
       onIncomingCallAction: (data, autoAccept) => {
         receivePushCall(data, autoAccept);
       },
       onDeclineCallAction: (callerId) => {
         rejectCall(callerId);
       },
+      onNewMessageNotificationTap: (senderId) => {
+        if (senderId) {
+          router.push(`/chat/${senderId}` as any);
+        }
+      },
     });
+
+    const handleNativeCallAction = (payload: any) => {
+      if (!payload?.callerId) return;
+      if (payload.action === 'accept') {
+        receivePushCall(
+          {
+            from: payload.callerId,
+            name: payload.callerName,
+            avatar: payload.callerAvatar,
+            callType: payload.callType === 'audio' ? 'voice' : 'video',
+            roomName: payload.callId,
+            sentAt: payload.timestampMs,
+          },
+          true
+        );
+      } else if (payload.action === 'decline') {
+        rejectCall(payload.callerId);
+      }
+    };
+
+    const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
+    consumePendingCallActions().then((pending) => {
+      pending.forEach(handleNativeCallAction);
+    });
+
+    return () => {
+      unsubNotif?.();
+      unsubNative();
+    };
+  }, [authUser?._id]);
+
+  // Periodically prune expired disappearing messages from memory & local storage
+  useEffect(() => {
+    if (!authUser?._id) return undefined;
+    const timer = setInterval(() => {
+      useChatStore.getState().purgeExpiredLocalMessages();
+    }, 25000);
+    return () => clearInterval(timer);
   }, [authUser?._id]);
 
   // Synchronize native Android window background with DaisyUI theme
@@ -165,6 +298,14 @@ export default function RootLayout() {
       }
     } else if (inAuthGroup) {
       router.replace('/(tabs)' as any);
+    } else if (currentSegments[0] === '(tabs)') {
+      AsyncStorage.getItem('chatter_pending_image_chat_id')
+        .then((pendingId) => {
+          if (pendingId) {
+            router.push({ pathname: '/chat/[id]' as any, params: { id: pendingId } });
+          }
+        })
+        .catch(() => {});
     }
   }, [authUser, isCheckingAuth, segments]);
 
@@ -181,9 +322,17 @@ export default function RootLayout() {
         </Stack>
         <IncomingCallModal />
         <ActiveCallView />
+        <BiometricLockOverlay
+          visible={Boolean(Platform.OS === 'android' && authUser && biometricsEnabled && isAppLocked)}
+          onUnlock={() => setIsAppLocked(false)}
+          onPromptStateChange={(active) => {
+            biometricPromptActiveRef.current = active;
+          }}
+        />
         <ThemedToast />
         <ThemedAlertModal />
         <StickerImportModal />
+        <AppUpdateModal />
       </View>
     </SafeAreaProvider>
   );

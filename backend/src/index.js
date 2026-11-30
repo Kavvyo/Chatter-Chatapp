@@ -11,6 +11,7 @@ import authRoutes from './routes/auth.route.js';
 import messageRoutes from './routes/message.route.js';
 import friendsRoute from './routes/friends.route.js';
 import livekitRoutes from './routes/livekit.route.js';
+import appRoutes from './routes/app.route.js';
 import { app, server } from './lib/socket.js';
 
 
@@ -53,6 +54,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/messages', messageRoutes);
 app.use('/api/friends', friendsRoute);
 app.use('/api/livekit', livekitRoutes);
+app.use('/api/app', appRoutes);
 
 if (process.env.NODE_ENV === "production") {
   app.use(express.static(path.join(__dirname, "../frontend/dist")));

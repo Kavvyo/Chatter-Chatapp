@@ -1,0 +1,37 @@
+package com.kavindu.chatter
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+class CallActionReceiver : BroadcastReceiver() {
+  companion object {
+    const val ACTION_DECLINE_CALL = "com.kavindu.chatter.ACTION_DECLINE_CALL"
+  }
+
+  override fun onReceive(context: Context, intent: Intent?) {
+    if (intent == null) return
+    if (intent.action != ACTION_DECLINE_CALL) return
+
+    val callerId = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_ID)?.trim().orEmpty()
+    val callerName = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_NAME)?.trim().orEmpty()
+    val callerAvatar = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_AVATAR)?.trim().orEmpty()
+    val callType = intent.getStringExtra(CallPushBridge.EXTRA_CALL_TYPE)?.trim().orEmpty().ifEmpty { "video" }
+    val callId = intent.getStringExtra(CallPushBridge.EXTRA_CALL_ID)?.trim().orEmpty()
+
+    CallPushBridge.dismissIncomingCall(context, callId.ifEmpty { null })
+
+    if (callerId.isNotEmpty()) {
+      CallPushBridge.dispatchAction(
+        NativeCallActionPayload(
+          action = "decline",
+          callerId = callerId,
+          callerName = callerName,
+          callerAvatar = callerAvatar,
+          callType = callType,
+          callId = callId,
+        )
+      )
+    }
+  }
+}

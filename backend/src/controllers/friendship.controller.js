@@ -1,6 +1,8 @@
 import { getReciverSocketId, io } from "../lib/socket.js";
 import Friendship from "../models/friendships.model.js"
 import { setFriendshipCache, invalidateFriendshipCache } from "../lib/friendshipCache.js";
+import { sanitizeUserForPeer } from "../lib/privacy.js";
+import { cleanupPendingStickersForPair } from "../lib/stickerRelay.js";
 
 export const getFriends = async (req, res) => {
     try {
@@ -20,7 +22,7 @@ export const getFriends = async (req, res) => {
               ? friendship.recipient
               : friendship.requester;
       
-            return friend;
+            return sanitizeUserForPeer(friend);
           });
         
         res.status(200).json(friends);
@@ -111,7 +113,12 @@ export const getIncomingRequests = async (req, res) => {
             recipient: myId,
             status: "pending"
         }).populate("requester", "-password");
-        res.status(200).json(requests);
+        const sanitized = requests.map((r) => {
+            const obj = r.toObject();
+            obj.requester = sanitizeUserForPeer(obj.requester);
+            return obj;
+        });
+        res.status(200).json(sanitized);
         
     } catch (error) {
         console.log('Error in getIncomingFriendRequests:', error.message);
@@ -158,6 +165,7 @@ export const unfriendUser = async (req, res) => {
             return res.status(404).json({ message: "User is already unfriended" });
         }
         invalidateFriendshipCache(requesterId, recipientId);
+        cleanupPendingStickersForPair(requesterId, recipientId);
 
         const requesterSocketId = getReciverSocketId(requesterId);
         if(requesterSocketId){

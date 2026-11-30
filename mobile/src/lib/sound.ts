@@ -1,5 +1,6 @@
 import { Vibration } from 'react-native';
 import {
+  playNativeEndCallTone,
   playNativeIncomingRingtone,
   playNativeOutgoingRingback,
   stopNativeRinging,
@@ -29,6 +30,14 @@ export async function playRingtone() {
 export async function playOutgoingRingback() {
   await stopCallSounds();
   playNativeOutgoingRingback();
+}
+
+/**
+ * Play crisp hangup tone when an active/ringing call disconnects.
+ */
+export async function playEndCallTone() {
+  await stopCallSounds();
+  playNativeEndCallTone();
 }
 
 /**

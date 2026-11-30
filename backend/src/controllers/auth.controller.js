@@ -2,7 +2,9 @@ import bcrypt from 'bcryptjs';
 import User from '../models/user.model.js';
 import cloudinary from '../lib/cloudinary.js'
 import { genrateToken } from '../lib/utils.js';
-import {sendEmail} from '../lib/sendEmail.js'
+import { sendEmail } from '../lib/sendEmail.js'
+import { cacheUserPrivacy } from '../lib/privacy.js';
+import { io, broadcastOnlineUsers } from '../lib/socket.js';
 
 export const signup = async (req, res) => {
     const {fullName, email, password} = req.body;
@@ -71,7 +73,11 @@ export const login = async (req, res) => {
             fullName: user.fullName,
             email: user.email,
             isVerified: user.isVerified,
-            profilePic: user.profilePic
+            profilePic: user.profilePic,
+            screenshotPrivacy: user.screenshotPrivacy !== false,
+            hideActiveStatus: Boolean(user.hideActiveStatus),
+            hideLastSeen: Boolean(user.hideLastSeen),
+            isPublic: user.isPublic !== false,
         })
     } catch (error) {
         console.log('Error login controller', error.message);
@@ -206,6 +212,56 @@ export const savePushToken = async (req, res) => {
         res.status(200).json({ ok: true });
     } catch (error) {
         console.log("Error in savePushToken", error.message);
+        res.status(500).json({ message: "Internal Server Error" });
+    }
+};
+
+export const updatePrivacy = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const {
+            screenshotPrivacy,
+            hideActiveStatus,
+            hideLastSeen,
+            isPublic,
+        } = req.body || {};
+
+        const update = {};
+        if (typeof screenshotPrivacy === "boolean") update.screenshotPrivacy = screenshotPrivacy;
+        if (typeof hideActiveStatus === "boolean") update.hideActiveStatus = hideActiveStatus;
+        if (typeof hideLastSeen === "boolean") update.hideLastSeen = hideLastSeen;
+        if (typeof isPublic === "boolean") update.isPublic = isPublic;
+
+        if (Object.keys(update).length === 0) {
+            return res.status(400).json({ message: "No valid privacy settings provided" });
+        }
+
+        const updatedUser = await User.findByIdAndUpdate(
+            userId,
+            { $set: update },
+            { new: true }
+        ).select("-password");
+
+        if (!updatedUser) {
+            return res.status(404).json({ message: "User not found" });
+        }
+
+        cacheUserPrivacy(updatedUser);
+
+        io.emit("userPrivacyUpdated", {
+            userId: updatedUser._id.toString(),
+            screenshotPrivacy: updatedUser.screenshotPrivacy !== false,
+            hideActiveStatus: Boolean(updatedUser.hideActiveStatus),
+            hideLastSeen: Boolean(updatedUser.hideLastSeen),
+            isPublic: updatedUser.isPublic !== false,
+            lastSeen: updatedUser.hideLastSeen ? null : updatedUser.lastSeen,
+        });
+
+        broadcastOnlineUsers();
+
+        res.status(200).json({ updatedUser });
+    } catch (error) {
+        console.log("Error in updatePrivacy", error.message);
         res.status(500).json({ message: "Internal Server Error" });
     }
 };

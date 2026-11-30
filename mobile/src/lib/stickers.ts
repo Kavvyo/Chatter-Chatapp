@@ -248,6 +248,19 @@ export async function saveReceivedSticker(
   return target.uri;
 }
 
+export async function downloadStickerAsBase64(url: string): Promise<string | null> {
+  if (!url || typeof url !== 'string') return null;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength === 0) return null;
+    return uint8ArrayToBase64(new Uint8Array(buf));
+  } catch {
+    return null;
+  }
+}
+
 export async function cacheSentStickerBytes(
   stickerHash: string,
   bytes: Uint8Array,

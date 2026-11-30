@@ -12,6 +12,7 @@ import OtpVerypage from './pages/OtpVerifyPage'
 import { useAuthStore } from './store/useAuthStore'
 import { useThemeStore } from './store/useThemeStore';
 import { useCallStore } from './store/useCallStore';
+import { useChatStore } from './store/useChatStore';
 import MobileNav from './components/MobileNav';
 import IncomingCallModal from './components/IncomingCallModal';
 import VideoCall from './components/VideoCall';
@@ -35,6 +36,14 @@ const App = () => {
       uninitializeSocketListeners();
     };
   }, [socket, initializeSocketListeners, uninitializeSocketListeners]);
+
+  useEffect(() => {
+    if (!authUser?._id) return undefined;
+    const timer = setInterval(() => {
+      useChatStore.getState().purgeExpiredLocalMessages();
+    }, 25000);
+    return () => clearInterval(timer);
+  }, [authUser?._id]);
 
   if(isCheckingAuth && !authUser){
     return(

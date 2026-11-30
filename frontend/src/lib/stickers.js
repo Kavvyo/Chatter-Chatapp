@@ -564,6 +564,44 @@ export async function pruneLocalStickerMessagesBefore(myId, peerId, cutoffMs) {
   }
 }
 
+export async function removeExpiredLocalStickerMessages(myId) {
+  if (!myId) return;
+  const now = Date.now();
+  try {
+    const db = await openStickerDb();
+    const tx = db.transaction(STORE_MESSAGES, "readwrite");
+    const store = tx.objectStore(STORE_MESSAGES);
+    const all = (await idbRequest(store.getAll())) || [];
+    const prefix = `${myId}:`;
+    for (const rec of all) {
+      if (
+        typeof rec?.chatKey === "string" &&
+        rec.chatKey.startsWith(prefix) &&
+        rec.expiresAt &&
+        new Date(rec.expiresAt).getTime() <= now
+      ) {
+        store.delete(rec.key);
+      }
+    }
+    await idbTxComplete(tx);
+  } catch {
+    // Ignore
+  }
+}
+
+export async function downloadStickerAsBase64(url) {
+  if (!url || typeof url !== "string") return null;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const buffer = await res.arrayBuffer();
+    if (!buffer || buffer.byteLength === 0) return null;
+    return uint8ArrayToBase64(new Uint8Array(buffer));
+  } catch {
+    return null;
+  }
+}
+
 export async function getStickerOutbox(myId) {
   if (!myId) return [];
   try {

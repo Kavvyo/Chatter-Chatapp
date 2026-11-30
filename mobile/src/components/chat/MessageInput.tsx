@@ -9,6 +9,8 @@ import {
   Animated,
   BackHandler,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { File } from 'expo-file-system';
 import { Image } from 'expo-image';
 import { Camera, Image as ImageIcon, Send, Smile, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -16,7 +18,10 @@ import * as ImagePicker from 'expo-image-picker';
 import { useChatStore } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useThemeStore } from '../../store/useThemeStore';
+import { useToastStore } from '../../store/useToastStore';
 import { StickerPicker } from './StickerPicker';
+
+export const PENDING_PICKER_CHAT_KEY = 'chatter_pending_image_chat_id';
 
 export const MessageInput: React.FC = () => {
   const insets = useSafeAreaInsets();
@@ -27,8 +32,33 @@ export const MessageInput: React.FC = () => {
   const { sendMessage, sendSticker, selectedUser } = useChatStore();
   const { socket } = useAuthStore();
   const { theme } = useThemeStore();
+  const { showToast } = useToastStore();
   const typingTimeoutRef = useRef<any>(null);
   const sendScale = useRef(new Animated.Value(1)).current;
+
+  // Recover Android ImagePicker result if OS recreated Activity while external gallery/camera ran
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        await AsyncStorage.removeItem(PENDING_PICKER_CHAT_KEY).catch(() => {});
+        const pending = await ImagePicker.getPendingResultAsync();
+        if (!active || !pending) return;
+        const result = Array.isArray(pending) ? pending[0] : pending;
+        if (result && !('canceled' in result && result.canceled)) {
+          const uri = 'assets' in result ? result.assets?.[0]?.uri : null;
+          if (uri) {
+            setImagePreview(uri);
+          }
+        }
+      } catch {
+        // Ignore if no pending picker result
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const showSub = Keyboard.addListener(
@@ -83,13 +113,26 @@ export const MessageInput: React.FC = () => {
         source === 'camera'
           ? await ImagePicker.requestCameraPermissionsAsync()
           : await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) return;
+      if (!permission.granted) {
+        showToast(
+          source === 'camera'
+            ? 'Camera permission is required to take a photo'
+            : 'Photo library permission is required to pick an image',
+          'error'
+        );
+        return;
+      }
+
+      if (selectedUser?._id) {
+        await AsyncStorage.setItem(PENDING_PICKER_CHAT_KEY, selectedUser._id).catch(() => {});
+      }
 
       const options: ImagePicker.ImagePickerOptions = {
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        allowsEditing: true,
-        quality: 0.6,
-        base64: true,
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.7,
+        base64: false,
+        exif: false,
       };
 
       const result =
@@ -97,24 +140,26 @@ export const MessageInput: React.FC = () => {
           ? await ImagePicker.launchCameraAsync(options)
           : await ImagePicker.launchImageLibraryAsync(options);
 
-      if (!result.canceled && result.assets[0]?.base64) {
-        setImagePreview(`data:image/jpeg;base64,${result.assets[0].base64}`);
+      await AsyncStorage.removeItem(PENDING_PICKER_CHAT_KEY).catch(() => {});
+
+      if (!result.canceled && result.assets?.[0]?.uri) {
+        setImagePreview(result.assets[0].uri);
       }
     } catch {
-      // ignore
+      await AsyncStorage.removeItem(PENDING_PICKER_CHAT_KEY).catch(() => {});
+      showToast('Could not attach that image. Please try again.', 'error');
     }
   };
 
-  const handleSend = () => {
+  const handleSend = async () => {
     if (!text.trim() && !imagePreview) return;
 
     if (socket && selectedUser) {
       socket.emit('stopTyping', { to: selectedUser._id });
     }
 
-    const messagePayload: { text?: string; image?: string } = {};
-    if (text.trim()) messagePayload.text = text.trim();
-    if (imagePreview) messagePayload.image = imagePreview;
+    const pendingText = text.trim();
+    const pendingImageUri = imagePreview;
 
     // Tactile spring pulse on Send tap
     sendScale.setValue(0.84);
@@ -129,6 +174,31 @@ export const MessageInput: React.FC = () => {
     // Instant reset for immediate 0ms UI feedback
     setText('');
     setImagePreview(null);
+
+    const messagePayload: { text?: string; image?: string } = {};
+    if (pendingText) messagePayload.text = pendingText;
+
+    if (pendingImageUri) {
+      if (pendingImageUri.startsWith('data:')) {
+        messagePayload.image = pendingImageUri;
+      } else {
+        try {
+          const base64 = await new File(pendingImageUri).base64();
+          if (base64) {
+            const lower = pendingImageUri.toLowerCase();
+            const mime = lower.endsWith('.png')
+              ? 'image/png'
+              : lower.endsWith('.webp')
+              ? 'image/webp'
+              : 'image/jpeg';
+            messagePayload.image = `data:${mime};base64,${base64}`;
+          }
+        } catch {
+          showToast('Failed to read selected image file', 'error');
+          if (!pendingText) return;
+        }
+      }
+    }
 
     // Non-blocking optimistic dispatch
     sendMessage(messagePayload);

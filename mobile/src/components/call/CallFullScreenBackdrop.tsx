@@ -1,6 +1,7 @@
 import React from 'react';
 import { View, Text, StyleSheet, Animated } from 'react-native';
 import { Image } from 'expo-image';
+import { SignalBars, type ConnectionQualityLevel } from './SignalBars';
 
 const DEFAULT_AVATAR = require('../../../assets/images/avatar.png');
 
@@ -11,6 +12,7 @@ interface CallFullScreenBackdropProps {
   showPhoto?: boolean;
   mutedBadge?: boolean;
   headerOpacity?: Animated.Value;
+  connectionQuality?: ConnectionQualityLevel;
 }
 
 /**
@@ -24,6 +26,7 @@ export const CallFullScreenBackdrop: React.FC<CallFullScreenBackdropProps> = ({
   showPhoto = true,
   mutedBadge = false,
   headerOpacity,
+  connectionQuality = 'unknown',
 }) => {
   const validUri =
     typeof avatarUri === 'string' && avatarUri.trim().length > 0
@@ -50,9 +53,12 @@ export const CallFullScreenBackdrop: React.FC<CallFullScreenBackdropProps> = ({
         style={[styles.topHeader, headerOpacity ? { opacity: headerOpacity } : null]}
         pointerEvents="none"
       >
-        <Text style={styles.subtitle} numberOfLines={1}>
-          {subtitle}
-        </Text>
+        <View style={styles.subtitleRow}>
+          <SignalBars quality={connectionQuality} size="sm" />
+          <Text style={styles.subtitle} numberOfLines={1}>
+            {subtitle}
+          </Text>
+        </View>
         <Text style={styles.name} numberOfLines={1}>
           {name}
         </Text>
@@ -82,6 +88,12 @@ const styles = StyleSheet.create({
     right: 28,
     alignItems: 'center',
     zIndex: 12,
+  },
+  subtitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
   },
   subtitle: {
     color: 'rgba(255, 255, 255, 0.82)',

@@ -27,14 +27,20 @@ function formatLastSeen(iso?: string | null): string {
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
   const router = useRouter();
-  const { selectedUser, isTyping } = useChatStore();
+  const { selectedUser, isTyping, disappearAfterMsByUser } = useChatStore();
   const { onlineUsers, lastSeenMap, isSocketConnected } = useAuthStore();
   const { callUser } = useCallStore();
   const { theme } = useThemeStore();
 
   const isOnline = Boolean(selectedUser && onlineUsers.includes(selectedUser._id));
-  const lastSeenIso = selectedUser ? lastSeenMap[selectedUser._id] || selectedUser.lastSeen : null;
+  const lastSeenIso = selectedUser?.hideLastSeen
+    ? null
+    : selectedUser
+    ? lastSeenMap[selectedUser._id] || selectedUser.lastSeen
+    : null;
   const offlineLabel = !isSocketConnected ? 'Connecting...' : formatLastSeen(lastSeenIso);
+  const activeDisappearMs = selectedUser ? disappearAfterMsByUser[selectedUser._id] || 0 : 0;
+  const disappearSuffix = activeDisappearMs > 0 ? ` • ${Math.round(activeDisappearMs / 3600000)}h timer` : '';
   const surfaceBtnBg = theme.isDark ? 'rgba(255,255,255,0.07)' : theme.base200;
   const dividerColor = theme.isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.06)';
 
@@ -79,8 +85,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
               ? 'typing...'
               : selectedUser
               ? isOnline
-                ? 'Active now'
-                : offlineLabel
+                ? `Active now${disappearSuffix}`
+                : `${offlineLabel}${disappearSuffix}`
               : 'Connecting...'}
           </Text>
         </View>

@@ -3,6 +3,7 @@ import {create} from 'zustand';
 import {axiosInstanace} from '../lib/axios.js';
 import { useAuthStore } from './useAuthStore.js';
 import { useChatStore } from './useChatStore.js';
+import { usePrivacyStore } from './usePrivacyStore.js';
 
 export const useFriendsStore = create((set, get) => ({
     friends: [],
@@ -14,6 +15,7 @@ export const useFriendsStore = create((set, get) => ({
         try {
             const res = await axiosInstanace.get('/friends/getfriends');
             set({ friends: res.data });  // Store only verified users
+            usePrivacyStore.getState().setPeerPrivacyBatch(res.data);
 
         } catch (error) {
             toast.error(error.response.data.message);

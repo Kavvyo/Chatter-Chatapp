@@ -3,14 +3,17 @@ import toast from "react-hot-toast";
 import { axiosInstanace } from "../lib/axios";
 import { useAuthStore } from "./useAuthStore";
 import { useStickerStore } from "./useStickerStore";
+import { usePrivacyStore } from "./usePrivacyStore";
 import {
   clearLocalStickerMessages,
+  downloadStickerAsBase64,
   getCachedStickerUrlSync,
   getLocalStickerMessages,
   getStickerOutbox,
   markLocalStickersRead,
   pruneLocalStickerMessagesBefore,
   readStickerBase64,
+  removeExpiredLocalStickerMessages,
   resolveLocalStickerUri,
   saveLocalStickerMessage,
   saveReceivedSticker,
@@ -131,6 +134,7 @@ export const useChatStore = create((set, get) => ({
     messages: [],
     users: [],
     selectedUser: null,
+    disappearAfterMsByUser: {},
     isUsersLoading: false,
     isMessagesLoading: false,
     unreadCounts: {},
@@ -143,6 +147,7 @@ export const useChatStore = create((set, get) => ({
             const res = await axiosInstanace.get('/messages/users');
             const verifiedUsers = res.data.filter(user => user.isVerified);  // Filter only verified users
             set({ users: verifiedUsers });  // Store only verified users
+            usePrivacyStore.getState().setPeerPrivacyBatch(verifiedUsers);
         } catch (error) {
             toast.error(error.response?.data?.message || "Failed to load users");
         }
@@ -164,6 +169,18 @@ export const useChatStore = create((set, get) => ({
             const serverMsgs = Array.isArray(payload) ? payload : payload?.messages || [];
             const clearedAt = Array.isArray(payload) ? null : payload?.clearedAt || null;
             const serverNow = Array.isArray(payload) ? null : payload?.serverNow || null;
+            const disappearMs = !Array.isArray(payload) && typeof payload?.disappearAfterMs === "number"
+                ? payload.disappearAfterMs
+                : undefined;
+
+            if (disappearMs !== undefined) {
+                set((state) => ({
+                    disappearAfterMsByUser: {
+                        ...state.disappearAfterMsByUser,
+                        [userId]: disappearMs,
+                    },
+                }));
+            }
 
             let validStickers = localStickers;
             if (clearedAt) {
@@ -191,9 +208,14 @@ export const useChatStore = create((set, get) => ({
                 }
             }
             merged.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+            const nowMs = Date.now();
+            const nonExpired = merged.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > nowMs);
 
             if (get().selectedUser?._id === userId) {
-                set({messages: merged});
+                set({messages: nonExpired});
+            }
+            if (myId) {
+                removeExpiredLocalStickerMessages(myId);
             }
 
             // Mark unread incoming local stickers as read now that the chat is open
@@ -489,6 +511,8 @@ export const useChatStore = create((set, get) => ({
         socket.off("newSticker");
         socket.off("stickerRequested");
         socket.off("stickerDelivered");
+        socket.off("messageDelivered");
+        socket.off("disappearingUpdated");
         socket.off("messageRead");
         socket.off("conversationCleared");
         socket.off("typing");
@@ -639,9 +663,26 @@ export const useChatStore = create((set, get) => ({
                 stickerStatus: alreadyOnDevice ? "sent" : "downloading",
                 localOnly: true,
                 read: Boolean(isViewingChat && !isFromMe),
+                delivered: Boolean(incoming.delivered),
+                expiresAt: incoming.expiresAt || null,
                 createdAt: incoming.createdAt || new Date().toISOString(),
                 clientCreatedAt: receivedAt,
             };
+
+            const ackStickerReceipt = () => {
+                if (isFromMe) return;
+                socket.emit("stickerDelivered", {
+                    to: senderId,
+                    messageId: incoming._id,
+                    stickerHash: incoming.stickerHash,
+                });
+                if (get().selectedUser?._id?.toString() === peerId) {
+                    socket.emit("stickerRead", { to: senderId, messageIds: [incoming._id] });
+                }
+            };
+
+            const needsCloudFetchFirst =
+                !isFromMe && !alreadyOnDevice && !incoming.dataBase64 && Boolean(incoming.stickerUrl);
 
             if (isViewingChat) {
                 set((state) => {
@@ -668,20 +709,17 @@ export const useChatStore = create((set, get) => ({
                     return { messages: nextMsgs };
                 });
 
-                if (!isFromMe) {
+                if (!isFromMe && !needsCloudFetchFirst) {
+                    ackStickerReceipt();
+                }
+            } else if (!isFromMe) {
+                if (!needsCloudFetchFirst) {
                     socket.emit("stickerDelivered", {
                         to: senderId,
                         messageId: incoming._id,
                         stickerHash: incoming.stickerHash,
                     });
-                    socket.emit("stickerRead", { to: senderId, messageIds: [incoming._id] });
                 }
-            } else if (!isFromMe) {
-                socket.emit("stickerDelivered", {
-                    to: senderId,
-                    messageId: incoming._id,
-                    stickerHash: incoming.stickerHash,
-                });
                 set((state) => ({
                     unreadCounts: {
                         ...state.unreadCounts,
@@ -695,17 +733,22 @@ export const useChatStore = create((set, get) => ({
                 return;
             }
 
-            if (incoming.dataBase64) {
+            let resolvedBase64 = incoming.dataBase64 || null;
+            if (!resolvedBase64 && incoming.stickerUrl) {
+                resolvedBase64 = await downloadStickerAsBase64(incoming.stickerUrl);
+            }
+
+            if (resolvedBase64) {
                 let finalUri = null;
                 try {
                     const saved = await saveReceivedSticker({
                         stickerHash: incoming.stickerHash,
-                        dataBase64: incoming.dataBase64,
+                        dataBase64: resolvedBase64,
                         isAnimated: incoming.isAnimated,
                     });
                     finalUri = saved?.uri || null;
                 } catch {
-                    finalUri = `data:image/webp;base64,${incoming.dataBase64}`;
+                    finalUri = `data:image/webp;base64,${resolvedBase64}`;
                 }
 
                 const minSpin = Math.max(0, 360 - (Date.now() - receivedAt));
@@ -731,6 +774,10 @@ export const useChatStore = create((set, get) => ({
                         ),
                     };
                 });
+
+                if (needsCloudFetchFirst) {
+                    ackStickerReceipt();
+                }
             } else {
                 if (myId) saveLocalStickerMessage(myId, peerId, stickerMsg);
                 if (!isFromMe) {
@@ -743,9 +790,16 @@ export const useChatStore = create((set, get) => ({
             }
         });
 
-        socket.on("stickerDelivered", ({ peerId, stickerHash }) => {
+        socket.on("stickerDelivered", ({ peerId, messageId, stickerHash }) => {
             if (peerId && stickerHash) {
                 markStickerHashKnownByPeer(peerId.toString(), stickerHash);
+            }
+            if (messageId) {
+                set((state) => ({
+                    messages: state.messages.map((m) =>
+                        m._id === messageId ? { ...m, delivered: true } : m
+                    ),
+                }));
             }
         });
 
@@ -779,10 +833,41 @@ export const useChatStore = create((set, get) => ({
         socket.off("newSticker");
         socket.off("stickerRequested");
         socket.off("stickerDelivered");
+        socket.off("messageDelivered");
+        socket.off("disappearingUpdated");
         socket.off("messageRead");
         socket.off("conversationCleared");
         socket.off("typing");
         socket.off("stopTyping");
+    },
+
+    setDisappearingTimer: async (userId, durationMs) => {
+        if (!userId) return;
+        set((state) => ({
+            disappearAfterMsByUser: {
+                ...state.disappearAfterMsByUser,
+                [userId]: durationMs,
+            },
+        }));
+        try {
+            await axiosInstanace.put(`/messages/disappearing/${userId}`, { durationMs });
+        } catch (error) {
+            toast.error(error?.response?.data?.message || "Failed to update disappearing timer");
+        }
+    },
+
+    purgeExpiredLocalMessages: () => {
+        const now = Date.now();
+        set((state) => {
+            const filtered = state.messages.filter(
+                (m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now
+            );
+            return filtered.length === state.messages.length ? state : { messages: filtered };
+        });
+        const myId = useAuthStore.getState().authUser?._id;
+        if (myId) {
+            removeExpiredLocalStickerMessages(myId);
+        }
     },
 
     setSelectedUser: (selectedUser) => {

@@ -73,6 +73,12 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
       const res = await axiosInstance.get('/friends/getfriends');
       const freshFriends = res.data as ChatUser[];
       set({ friends: freshFriends });
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().setPeerPrivacyBatch(freshFriends);
+      } catch {
+        // ignore
+      }
       if (userId) {
         setCachedFriends(userId, freshFriends);
       }

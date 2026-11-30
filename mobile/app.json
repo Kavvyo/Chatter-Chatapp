@@ -16,6 +16,7 @@
     },
     "android": {
       "package": "com.kavindu.chatter",
+      "versionCode": 1,
       "googleServicesFile": "./google-services.json",
       "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "resize",
@@ -30,7 +31,8 @@
         "BLUETOOTH",
         "BLUETOOTH_CONNECT",
         "POST_NOTIFICATIONS",
-        "USE_FULL_SCREEN_INTENT"
+        "USE_FULL_SCREEN_INTENT",
+        "REQUEST_INSTALL_PACKAGES"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#000000",
@@ -64,13 +66,21 @@
             "gifEnabled": false,
             "webpEnabled": false,
             "networkInspector": false,
-            "extraProguardRules": "-dontwarn **\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }"
+            "extraProguardRules": "-dontwarn **\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }"
           }
         }
       ],
       "expo-notifications",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Chatter needs photo library access to share images in chats.",
+          "cameraPermission": "Chatter needs camera access to take photos and video calls."
+        }
+      ],
+      "./plugins/withStickerSupport",
       "./plugins/withCallSupport",
-      "./plugins/withStickerSupport"
+      "./plugins/withAppLauncherAliases"
     ],
     "experiments": {
       "typedRoutes": true,

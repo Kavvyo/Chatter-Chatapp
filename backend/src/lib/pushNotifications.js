@@ -97,3 +97,57 @@ export async function sendMissedCallPush({
     return false;
   }
 }
+
+export async function sendNewMessagePush({
+  expoPushToken,
+  senderId,
+  senderName,
+  senderAvatar,
+  messageId,
+  text,
+  hasImage,
+  isSticker,
+}) {
+  if (!isValidExpoToken(expoPushToken)) return false;
+
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  const previewBody = isSticker
+    ? "Sent you a sticker"
+    : hasImage
+    ? trimmed
+      ? `Photo: ${trimmed.slice(0, 90)}`
+      : "Sent you a photo"
+    : trimmed.slice(0, 120) || "Sent a message";
+
+  const payload = {
+    to: expoPushToken,
+    sound: "default",
+    priority: "high",
+    channelId: "chat_messages",
+    title: senderName || "New message",
+    body: previewBody,
+    data: {
+      type: "new_message",
+      senderId: senderId?.toString() || "",
+      senderName: senderName || "Chatter User",
+      senderAvatar: senderAvatar || "",
+      messageId: messageId?.toString() || "",
+      sentAt: Date.now(),
+    },
+  };
+
+  try {
+    await axios.post(EXPO_PUSH_URL, payload, {
+      headers: {
+        Accept: "application/json",
+        "Accept-Encoding": "gzip, deflate",
+        "Content-Type": "application/json",
+      },
+      timeout: 5000,
+    });
+    return true;
+  } catch (error) {
+    console.warn("Failed to dispatch message push notification:", error?.message || error);
+    return false;
+  }
+}

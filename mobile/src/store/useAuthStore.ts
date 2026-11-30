@@ -128,6 +128,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const freshUser = res.data as AuthUser;
       set({ authUser: freshUser, isCheckingAuth: false });
       await setCachedAuthUser(freshUser);
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().syncFromAuthUser(freshUser);
+      } catch {
+        // ignore
+      }
 
       if (!hydratedFromCache && freshUser?._id) {
         hydrateDataStores(freshUser._id);
@@ -296,11 +302,108 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
     });
 
-    socket.on('userLastSeen', ({ userId, lastSeen }: { userId?: string; lastSeen?: string }) => {
-      if (!userId || !lastSeen) return;
-      set((state) => ({
-        lastSeenMap: { ...state.lastSeenMap, [userId.toString()]: lastSeen },
-      }));
+    socket.on('userLastSeen', ({ userId, lastSeen }: { userId?: string; lastSeen?: string | null }) => {
+      if (!userId) return;
+      const uid = userId.toString();
+      set((state) => {
+        const nextMap = { ...state.lastSeenMap };
+        if (lastSeen) {
+          nextMap[uid] = lastSeen;
+        } else {
+          delete nextMap[uid];
+        }
+        return { lastSeenMap: nextMap };
+      });
+    });
+
+    socket.on('userPrivacyUpdated', (payload: any) => {
+      if (!payload?.userId) return;
+      const uid = String(payload.userId);
+      const currentAuth = get().authUser;
+      if (currentAuth && String(currentAuth._id) === uid) {
+        const updatedAuth = {
+          ...currentAuth,
+          ...(typeof payload.screenshotPrivacy === 'boolean'
+            ? { screenshotPrivacy: payload.screenshotPrivacy }
+            : {}),
+          ...(typeof payload.hideActiveStatus === 'boolean'
+            ? { hideActiveStatus: payload.hideActiveStatus }
+            : {}),
+          ...(typeof payload.hideLastSeen === 'boolean'
+            ? { hideLastSeen: payload.hideLastSeen }
+            : {}),
+          ...(typeof payload.isPublic === 'boolean' ? { isPublic: payload.isPublic } : {}),
+        };
+        set({ authUser: updatedAuth });
+        try {
+          const { usePrivacyStore } = require('./usePrivacyStore');
+          usePrivacyStore.getState().syncFromAuthUser(updatedAuth);
+        } catch {
+          // ignore
+        }
+      }
+
+      if (payload.hideLastSeen === true || payload.lastSeen === null) {
+        set((state) => {
+          const nextMap = { ...state.lastSeenMap };
+          delete nextMap[uid];
+          return { lastSeenMap: nextMap };
+        });
+      }
+
+      if (typeof payload.screenshotPrivacy === 'boolean') {
+        try {
+          const { usePrivacyStore } = require('./usePrivacyStore');
+          usePrivacyStore.getState().setPeerScreenshotPrivacy(uid, payload.screenshotPrivacy);
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        const patchUser = (u: any) => {
+          if (!u || String(u._id) !== uid) return u;
+          return {
+            ...u,
+            ...(typeof payload.screenshotPrivacy === 'boolean'
+              ? { screenshotPrivacy: payload.screenshotPrivacy }
+              : {}),
+            ...(typeof payload.hideActiveStatus === 'boolean'
+              ? { hideActiveStatus: payload.hideActiveStatus }
+              : {}),
+            ...(typeof payload.hideLastSeen === 'boolean'
+              ? { hideLastSeen: payload.hideLastSeen }
+              : {}),
+            ...(payload.hideLastSeen ? { lastSeen: null } : {}),
+            ...(typeof payload.isPublic === 'boolean' ? { isPublic: payload.isPublic } : {}),
+          };
+        };
+
+        const { useChatStore } = require('./useChatStore');
+        useChatStore.setState((s: any) => {
+          const updatedUsers = Array.isArray(s.users) ? s.users.map(patchUser) : s.users;
+          const filteredUsers =
+            payload.isPublic === false && Array.isArray(updatedUsers)
+              ? updatedUsers.filter((u: any) => String(u._id) !== uid)
+              : updatedUsers;
+          return {
+            users: filteredUsers,
+            selectedUser: patchUser(s.selectedUser),
+          };
+        });
+
+        const { useFriendsStore } = require('./useFriendsStore');
+        useFriendsStore.setState((s: any) => ({
+          friends: Array.isArray(s.friends) ? s.friends.map(patchUser) : s.friends,
+        }));
+
+        const { useCallStore } = require('./useCallStore');
+        useCallStore.setState((s: any) => ({
+          targetUser: patchUser(s.targetUser),
+        }));
+      } catch {
+        // ignore store patch error
+      }
     });
 
     socket.on('connect', () => {
