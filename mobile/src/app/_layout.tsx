@@ -33,6 +33,7 @@ import { ThemedAlertModal } from '../components/ui/ThemedAlertModal';
 import { StickerImportModal } from '../components/ui/StickerImportModal';
 import { BiometricLockOverlay } from '../components/ui/BiometricLockOverlay';
 import { AppUpdateModal } from '../components/ui/AppUpdateModal';
+import { GoogleKeepNotesApp } from '../components/notes/GoogleKeepNotesApp';
 import { useUpdateStore } from '../store/useUpdateStore';
 
 export default function RootLayout() {
@@ -40,15 +41,23 @@ export default function RootLayout() {
   const { theme, loadTheme } = useThemeStore();
   const {
     biometricsEnabled,
+    appPreset,
+    notesVaultUnlocked,
     isLoaded: isPrivacyLoaded,
     peerScreenshotPrivacy,
     loadPrivacy,
+    unlockNotesToChatter,
+    lockToNotesDisguise,
   } = usePrivacyStore();
   const [isAppLocked, setIsAppLocked] = useState(false);
   const didInitBiometricRef = useRef(false);
   const backgroundedAtRef = useRef<number | null>(null);
   const biometricPromptActiveRef = useRef(false);
   const isCallActiveOrRinging = useCallStore((s) => s.callActive || s.receivingCall);
+  const isNotesModeActive = Platform.OS === 'android' && appPreset === 'notes';
+  const showNotesDisguise = Boolean(
+    isNotesModeActive && isPrivacyLoaded && !notesVaultUnlocked && !isCallActiveOrRinging
+  );
   const callPeerUser = useCallStore((s) => s.targetUser);
   const callPeerId = useCallStore((s) => s.targetUser?._id || s.caller);
   const chatPeerUser = useChatStore((s) => s.selectedUser);
@@ -78,7 +87,7 @@ export default function RootLayout() {
     if (!isPrivacyLoaded) return;
     if (!didInitBiometricRef.current) {
       didInitBiometricRef.current = true;
-      if (Platform.OS === 'android' && biometricsEnabled) {
+      if (Platform.OS === 'android' && biometricsEnabled && appPreset !== 'notes') {
         shouldBypassInitialBiometricLock()
           .then((bypass) => {
             const callState = useCallStore.getState();
@@ -95,10 +104,10 @@ export default function RootLayout() {
       }
       return;
     }
-    if (!biometricsEnabled) {
+    if (!biometricsEnabled || appPreset === 'notes') {
       setIsAppLocked(false);
     }
-  }, [isPrivacyLoaded, biometricsEnabled]);
+  }, [isPrivacyLoaded, biometricsEnabled, appPreset]);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return undefined;
@@ -145,8 +154,6 @@ export default function RootLayout() {
         }
 
         if (
-          !biometricsEnabled ||
-          !authUser ||
           biometricPromptActiveRef.current ||
           isCallActiveOrRinging ||
           !bgAt ||
@@ -160,17 +167,28 @@ export default function RootLayout() {
         ])
           .then(([pendingChat, bypassCall]) => {
             const liveCall = useCallStore.getState();
-            if (!pendingChat && !bypassCall && !liveCall.callActive && !liveCall.receivingCall) {
+            if (pendingChat || bypassCall || liveCall.callActive || liveCall.receivingCall) {
+              return;
+            }
+            if (isNotesModeActive) {
+              setIsAppLocked(false);
+              lockToNotesDisguise();
+            } else if (biometricsEnabled && authUser) {
               setIsAppLocked(true);
             }
           })
           .catch(() => {
-            setIsAppLocked(true);
+            if (isNotesModeActive) {
+              setIsAppLocked(false);
+              lockToNotesDisguise();
+            } else if (biometricsEnabled && authUser) {
+              setIsAppLocked(true);
+            }
           });
       }
     });
     return () => sub.remove();
-  }, [biometricsEnabled, authUser, isCallActiveOrRinging]);
+  }, [biometricsEnabled, authUser, isCallActiveOrRinging, isNotesModeActive, lockToNotesDisguise]);
 
   // Enforce Android FLAG_SECURE on Chat and Voice/Video Call screens when the peer enables Screenshot Privacy
   useEffect(() => {
@@ -341,16 +359,16 @@ export default function RootLayout() {
     return () => clearInterval(timer);
   }, [authUser?._id]);
 
-  // Synchronize native Android window background with DaisyUI theme
+  // Synchronize native Android window background with DaisyUI theme (or Notes disguise)
   useEffect(() => {
     if (Platform.OS === 'android') {
       try {
-        SystemUI.setBackgroundColorAsync(theme.base100).catch(() => {});
+        SystemUI.setBackgroundColorAsync(showNotesDisguise ? '#ffffff' : theme.base100).catch(() => {});
       } catch {
         // Safe fallback
       }
     }
-  }, [theme]);
+  }, [theme, showNotesDisguise]);
 
   // Globally bind real-time socket listeners for calls, messages, and friend requests
   useEffect(() => {
@@ -394,17 +412,32 @@ export default function RootLayout() {
     }
   }, [authUser, isCheckingAuth, segments]);
 
+  const handleUnlockFromNotes = () => {
+    setIsAppLocked(false);
+    unlockNotesToChatter();
+  };
+
   return (
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
-      <View style={[styles.root, { backgroundColor: theme.base100 }]}>
-        <StatusBar style={theme.isDark ? 'light' : 'dark'} />
-        <NavigationBar style={theme.isDark ? 'light' : 'dark'} />
+      <View style={[styles.root, { backgroundColor: showNotesDisguise ? '#ffffff' : theme.base100 }]}>
+        <StatusBar style={showNotesDisguise ? 'dark' : theme.isDark ? 'light' : 'dark'} />
+        <NavigationBar style={showNotesDisguise ? 'dark' : theme.isDark ? 'light' : 'dark'} />
         <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: theme.base100 } }}>
           <Stack.Screen name="index" options={{ headerShown: false }} />
           <Stack.Screen name="(auth)" options={{ headerShown: false }} />
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           <Stack.Screen name="chat/[id]" options={{ headerShown: false }} />
         </Stack>
+        {showNotesDisguise && (
+          <View style={styles.notesDisguiseOverlay}>
+            <GoogleKeepNotesApp
+              onUnlockToChatter={handleUnlockFromNotes}
+              onPromptStateChange={(active) => {
+                biometricPromptActiveRef.current = active;
+              }}
+            />
+          </View>
+        )}
         <IncomingCallModal />
         <ActiveCallView />
         <BiometricLockOverlay
@@ -413,7 +446,8 @@ export default function RootLayout() {
               authUser &&
               biometricsEnabled &&
               isAppLocked &&
-              !isCallActiveOrRinging
+              !isCallActiveOrRinging &&
+              !showNotesDisguise
           )}
           onUnlock={() => setIsAppLocked(false)}
           onPromptStateChange={(active) => {
@@ -422,8 +456,8 @@ export default function RootLayout() {
         />
         <ThemedToast />
         <ThemedAlertModal />
-        <StickerImportModal />
-        <AppUpdateModal />
+        {!showNotesDisguise && <StickerImportModal />}
+        {!showNotesDisguise && <AppUpdateModal />}
       </View>
     </SafeAreaProvider>
   );
@@ -432,5 +466,15 @@ export default function RootLayout() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+  },
+  notesDisguiseOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 900,
+    elevation: 900,
+    backgroundColor: '#ffffff',
   },
 });

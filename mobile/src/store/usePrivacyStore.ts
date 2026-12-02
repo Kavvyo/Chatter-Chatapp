@@ -45,6 +45,7 @@ interface PrivacyState {
   autoClearChatsOnClose: boolean;
   muteAllNotifications: boolean;
   appPreset: AppLauncherPresetId;
+  notesVaultUnlocked: boolean;
   peerScreenshotPrivacy: Record<string, boolean>;
   isLoaded: boolean;
   isSyncingServer: boolean;
@@ -62,6 +63,8 @@ interface PrivacyState {
   setAutoClearChatsOnClose: (enabled: boolean) => Promise<void>;
   setMuteAllNotifications: (enabled: boolean) => Promise<void>;
   setAppPreset: (preset: AppLauncherPresetId) => boolean;
+  unlockNotesToChatter: () => void;
+  lockToNotesDisguise: () => void;
   setPeerScreenshotPrivacy: (userId: string, enabled?: boolean) => void;
   setPeerPrivacyBatch: (users: Array<{ _id?: string; screenshotPrivacy?: boolean }>) => void;
 }
@@ -98,6 +101,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   autoClearChatsOnClose: false,
   muteAllNotifications: false,
   appPreset: 'chatter',
+  notesVaultUnlocked: false,
   peerScreenshotPrivacy: {},
   isLoaded: false,
   isSyncingServer: false,
@@ -291,9 +295,20 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   setAppPreset: (preset: AppLauncherPresetId) => {
     const ok = setAppLauncherPreset(preset);
     if (ok) {
-      set({ appPreset: preset });
+      set({
+        appPreset: preset,
+        notesVaultUnlocked: false,
+      });
     }
     return ok;
+  },
+
+  unlockNotesToChatter: () => {
+    set({ notesVaultUnlocked: true });
+  },
+
+  lockToNotesDisguise: () => {
+    set({ notesVaultUnlocked: false });
   },
 
   setPeerScreenshotPrivacy: (userId: string, enabled?: boolean) => {

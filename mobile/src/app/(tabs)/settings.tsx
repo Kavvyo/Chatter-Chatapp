@@ -132,6 +132,7 @@ export default function SettingsTab() {
     setMuteAllNotifications,
     appPreset,
     setAppPreset,
+    lockToNotesDisguise,
   } = usePrivacyStore();
   const { showToast } = useToastStore();
   const {
@@ -283,9 +284,13 @@ export default function SettingsTab() {
 
   const handleSelectAppPreset = (presetId: AppLauncherPresetId, label: string) => {
     if (presetId === appPreset) return;
+    const body =
+      presetId === 'notes'
+        ? 'Switch launcher appearance to "Notes"? The whole app will turn into a local Google Keep-style Notes app. Tap the three-dot menu (⋮) → About inside Notes to unlock Chatter.'
+        : `Switch launcher appearance to "${label}"? Your launcher may take a few seconds to update the home screen icon.`;
     Alert.alert(
       'Change App Icon & Name',
-      `Switch launcher appearance to "${label}"? Your launcher may take a few seconds to update the home screen icon.`,
+      body,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -293,7 +298,9 @@ export default function SettingsTab() {
           onPress: () => {
             const ok = setAppPreset(presetId);
             if (ok) {
-              showToast(`Launcher set to ${label}`, 'success');
+              if (presetId !== 'notes') {
+                showToast(`Launcher set to ${label}`, 'success');
+              }
             } else {
               showToast('Could not switch launcher icon preset', 'error');
             }
@@ -543,6 +550,26 @@ export default function SettingsTab() {
                 );
               })}
             </View>
+
+            {appPreset === 'notes' && (
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={lockToNotesDisguise}
+                style={[
+                  styles.permissionBanner,
+                  {
+                    backgroundColor: theme.primary + '16',
+                    borderColor: theme.primary + '44',
+                    marginTop: 10,
+                    marginBottom: 4,
+                  },
+                ]}
+              >
+                <Text style={[styles.permissionBannerText, { color: theme.primary }]}>
+                  Notes Disguise Active — Tap here to return to Notes screen now (use ⋮ → About to reopen Chatter).
+                </Text>
+              </TouchableOpacity>
+            )}
           </>
         )}
 
