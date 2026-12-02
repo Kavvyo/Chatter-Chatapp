@@ -10,7 +10,8 @@ import {
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { UserCheck, X, UserPlus, UserMinus, Search, Users } from 'lucide-react-native';
+import { useRouter } from 'expo-router';
+import { UserCheck, X, UserPlus, UserMinus, Search, Users, MessageSquare } from 'lucide-react-native';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useChatStore, ChatUser } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -21,6 +22,7 @@ import Avatar from '../../components/ui/Avatar';
 type TabSection = 'requests' | 'find' | 'friends';
 
 export default function FriendsTab() {
+  const router = useRouter();
   const { theme } = useThemeStore();
   const { authUser } = useAuthStore();
   const {
@@ -33,7 +35,7 @@ export default function FriendsTab() {
     unfriendUser,
     sendRequest,
   } = useFriendsStore();
-  const { users, getUsers } = useChatStore();
+  const { users, getUsers, setSelectedUser } = useChatStore();
   const { showToast, showAlert } = useToastStore();
 
   const [activeTab, setActiveTab] = useState<TabSection>('requests');
@@ -77,6 +79,14 @@ export default function FriendsTab() {
     } else {
       showToast(res.message || 'Failed to send request', 'error');
     }
+  };
+
+  const handleOpenChat = (user: ChatUser) => {
+    setSelectedUser(user);
+    router.push({
+      pathname: '/chat/[id]' as any,
+      params: { id: user._id },
+    });
   };
 
   const handleUnfriend = (user: ChatUser) => {
@@ -350,7 +360,7 @@ export default function FriendsTab() {
           maxToRenderPerBatch={10}
           windowSize={7}
           removeClippedSubviews={Platform.OS === 'android'}
-          contentContainerStyle={{ paddingBottom: 24 }}
+          contentContainerStyle={{ paddingBottom: 96 }}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -366,27 +376,41 @@ export default function FriendsTab() {
                 { backgroundColor: theme.base100, borderBottomColor: theme.base300 },
               ]}
             >
-              <Avatar uri={item.profilePic} size={46} style={styles.avatarMargin} />
-
-              <View style={styles.userInfo}>
-                <Text style={[styles.name, { color: theme.baseContent }]} numberOfLines={1}>
-                  {item.fullName}
-                </Text>
-                {!item.hideEmail && Boolean(item.email) && (
-                  <Text style={[styles.subtext, { color: theme.baseContentMuted }]} numberOfLines={1}>
-                    {item.email}
-                  </Text>
-                )}
-              </View>
-
               <TouchableOpacity
-                onPress={() => handleUnfriend(item)}
-                style={[styles.unfriendBtn, { borderColor: theme.error }]}
+                style={styles.friendTapArea}
                 activeOpacity={0.7}
+                onPress={() => handleOpenChat(item)}
               >
-                <UserMinus size={15} color={theme.error} />
-                <Text style={[styles.unfriendBtnText, { color: theme.error }]}>Unfriend</Text>
+                <Avatar uri={item.profilePic} size={46} style={styles.avatarMargin} />
+
+                <View style={styles.userInfo}>
+                  <Text style={[styles.name, { color: theme.baseContent }]} numberOfLines={1}>
+                    {item.fullName}
+                  </Text>
+                  <Text style={[styles.subtext, { color: theme.baseContentMuted }]} numberOfLines={1}>
+                    {!item.hideEmail && Boolean(item.email) ? item.email : 'Tap to message'}
+                  </Text>
+                </View>
               </TouchableOpacity>
+
+              <View style={styles.actionButtons}>
+                <TouchableOpacity
+                  onPress={() => handleOpenChat(item)}
+                  style={[styles.chatIconBtn, { backgroundColor: theme.primary + '18' }]}
+                  activeOpacity={0.7}
+                >
+                  <MessageSquare size={16} color={theme.primary} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => handleUnfriend(item)}
+                  style={[styles.unfriendBtn, { borderColor: theme.error }]}
+                  activeOpacity={0.7}
+                >
+                  <UserMinus size={15} color={theme.error} />
+                  <Text style={[styles.unfriendBtnText, { color: theme.error }]}>Unfriend</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           )}
           ListEmptyComponent={
@@ -486,6 +510,18 @@ const styles = StyleSheet.create({
   userInfo: {
     flex: 1,
     marginRight: 8,
+  },
+  friendTapArea: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  chatIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   name: {
     fontSize: 15,

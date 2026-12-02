@@ -322,22 +322,39 @@ module.exports = function withCallSupport(config) {
         'import android.content.Intent\nimport android.os.Build'
       );
     }
+    if (!contents.includes('import android.content.res.Configuration')) {
+      contents = contents.replace(
+        'import android.os.Build',
+        'import android.content.res.Configuration\nimport android.os.Build'
+      );
+    }
     if (!contents.includes('CallPushBridge.registerLifecycle(application)')) {
       if (contents.includes('StickerIntentHandler.handleIntent(this, intent)')) {
         contents = contents.replace(
           /(super\.onCreate\(null\)\s*\n\s*StickerIntentHandler\.handleIntent\(this, intent\))/,
-          '$1\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
+          '$1\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       } else {
         contents = contents.replace(
           'super.onCreate(null)',
-          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
+          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       }
+    } else if (!contents.includes('CallPushBridge.attachMainActivity(this)')) {
+      contents = contents.replace(
+        'CallPushBridge.registerLifecycle(application)',
+        'CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)'
+      );
     } else if (!contents.includes('CallPushBridge.markUiProcessCreated(this)')) {
       contents = contents.replace(
         'CallPushBridge.registerLifecycle(application)',
         'CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)'
+      );
+    }
+    if (!contents.includes('onPictureInPictureModeChanged')) {
+      contents = contents.replace(
+        'override fun getMainComponentName(): String = "main"',
+        'override fun onResume() {\n    super.onResume()\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.refreshMainActivityPipParams(this)\n  }\n\n  override fun onUserLeaveHint() {\n    super.onUserLeaveHint()\n    CallPushBridge.onMainActivityUserLeaveHint(this)\n  }\n\n  override fun onPictureInPictureModeChanged(\n    isInPictureInPictureMode: Boolean,\n    newConfig: Configuration\n  ) {\n    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)\n    CallPushBridge.onPictureInPictureModeChanged(this, isInPictureInPictureMode)\n  }\n\n  override fun getMainComponentName(): String = "main"'
       );
     }
     if (!contents.includes('CallPushBridge.handleAppCloseCleanup(')) {

@@ -253,3 +253,61 @@ export async function flushPendingStickersForUser(userId, io) {
     console.warn("Failed to flush pending stickers for user:", err?.message || err);
   }
 }
+
+/**
+ * Returns the latest non-expired pending sticker summary per peer without transferring binary data.
+ */
+export async function getLatestPendingStickersForUser(userId, now = new Date()) {
+  if (!userId) return {};
+  const uid = userId.toString();
+  try {
+    const docs = await PendingSticker.find({
+      $and: [
+        { $or: [{ to: userId }, { from: userId }] },
+        {
+          $or: [
+            { expiresAt: null },
+            { expiresAt: { $exists: false } },
+            { expiresAt: { $gt: now } },
+          ],
+        },
+      ],
+    })
+      .select("to from messageId stickerHash isAnimated expiresAt clientCreatedAt createdAt")
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const byPeer = {};
+    for (const doc of docs) {
+      const fromId = doc.from?.toString();
+      const toId = doc.to?.toString();
+      if (!fromId || !toId) continue;
+      const peerId = fromId === uid ? toId : fromId;
+      if (!peerId || peerId === uid) continue;
+
+      const createdIso = doc.clientCreatedAt || doc.createdAt?.toISOString() || now.toISOString();
+      const msgTs = new Date(createdIso).getTime() || 0;
+      const prev = byPeer[peerId];
+      const prevTs = prev ? new Date(prev.createdAt).getTime() || 0 : -1;
+      if (msgTs < prevTs) continue;
+
+      byPeer[peerId] = {
+        _id: doc.messageId?.toString() || doc._id?.toString(),
+        senderId: fromId,
+        receiverId: toId,
+        isSticker: true,
+        stickerHash: doc.stickerHash,
+        isAnimated: Boolean(doc.isAnimated),
+        read: false,
+        delivered: false,
+        expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,
+        createdAt: createdIso,
+      };
+    }
+
+    return byPeer;
+  } catch (err) {
+    console.warn("Failed getting latest pending stickers:", err?.message || err);
+    return {};
+  }
+}

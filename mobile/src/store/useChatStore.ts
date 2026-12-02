@@ -3,12 +3,17 @@ import { axiosInstance } from '../lib/axios';
 import { useAuthStore } from './useAuthStore';
 import {
   clearAllChatDataCaches,
+  getAllCachedMessagesByPeer,
+  getCachedConversationPeers,
+  getCachedLastMessages,
   getCachedMessages,
   getCachedUnreadCounts,
   getCachedUsers,
   getKnownStickerHashesMap,
   getPendingStickerOutbox,
   prefetchImageUrls,
+  setCachedConversationPeers,
+  setCachedLastMessages,
   setCachedMessages,
   setCachedUnreadCounts,
   setCachedUsers,
@@ -91,6 +96,65 @@ function filterExpiredMessages<T extends { expiresAt?: string | null }>(list: T[
   return list.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now);
 }
 
+function getLatestValidMessage(list?: Message[] | null): Message | null {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const valid = filterExpiredMessages(list);
+  return valid.length > 0 ? valid[valid.length - 1] : null;
+}
+
+function getMessageTimeMs(msg?: { createdAt?: string; clientCreatedAt?: number } | null): number {
+  if (!msg) return 0;
+  const isoTs = msg.createdAt ? new Date(msg.createdAt).getTime() : NaN;
+  if (!Number.isNaN(isoTs) && isoTs > 0) return isoTs;
+  return typeof msg.clientCreatedAt === 'number' && !Number.isNaN(msg.clientCreatedAt)
+    ? msg.clientCreatedAt
+    : 0;
+}
+
+function withUpdatedLastMessage(
+  prevMap: Record<string, Message>,
+  peerId: string,
+  latest: Message | null | undefined,
+  myId?: string,
+  persistToDisk = true
+): Record<string, Message> {
+  if (!latest) {
+    if (!prevMap[peerId]) return prevMap;
+    const next = { ...prevMap };
+    delete next[peerId];
+    if (persistToDisk && myId) setCachedLastMessages(myId, next);
+    return next;
+  }
+
+  const next = { ...prevMap, [peerId]: latest };
+  if (persistToDisk && myId && !latest._id.startsWith('temp_')) {
+    setCachedLastMessages(myId, next);
+  }
+  return next;
+}
+
+const chatMutationEpochByPeer = new Map<string, number>();
+let globalChatMutationEpoch = 0;
+const typingTimeoutsByPeer = new Map<string, ReturnType<typeof setTimeout>>();
+
+function bumpPeerMutationEpoch(peerId: string): number {
+  const next = (chatMutationEpochByPeer.get(peerId) || 0) + 1;
+  chatMutationEpochByPeer.set(peerId, next);
+  return next;
+}
+
+function getPeerMutationEpoch(peerId: string): number {
+  return (chatMutationEpochByPeer.get(peerId) || 0) + globalChatMutationEpoch;
+}
+
+function clearTypingTimeout(peerId: string) {
+  const existing = typingTimeoutsByPeer.get(peerId);
+  if (existing) {
+    clearTimeout(existing);
+    typingTimeoutsByPeer.delete(peerId);
+  }
+}
+
 function pruneMessagesBefore(
   list: Message[],
   clearedAtIso?: string | null,
@@ -119,6 +183,7 @@ async function applyConversationClear(
   set: (fn: (state: ChatState) => Partial<ChatState>) => void,
   clearUnread = false
 ) {
+  bumpPeerMutationEpoch(peerId);
   const myId = useAuthStore.getState().authUser?._id;
   let existing = get().messagesByUser[peerId];
   if ((!existing || existing.length === 0) && myId) {
@@ -129,7 +194,15 @@ async function applyConversationClear(
   const pruned = pruneMessagesBefore(base, clearedAtIso);
   const listChanged = pruned.length !== base.length;
   const shouldClearUnread = clearUnread && (get().unreadCounts[peerId] || 0) > 0;
-  if (!listChanged && !shouldClearUnread) return;
+  const existingLast = get().lastMessageByUser[peerId];
+  const cutoffMs = clearedAtIso ? new Date(clearedAtIso).getTime() : NaN;
+  const lastShouldClear = Boolean(
+    existingLast &&
+      (!clearedAtIso ||
+        (!Number.isNaN(cutoffMs) && getMessageTimeMs(existingLast) <= cutoffMs))
+  );
+
+  if (!listChanged && !shouldClearUnread && !lastShouldClear) return;
 
   if (listChanged && myId) {
     await setCachedMessages(myId, peerId, pruned);
@@ -144,8 +217,19 @@ async function applyConversationClear(
       setCachedUnreadCounts(myId, nextUnread);
     }
 
+    const latestAfterClear = listChanged
+      ? getLatestValidMessage(pruned)
+      : lastShouldClear
+      ? null
+      : state.lastMessageByUser[peerId];
+    const nextLastMessages =
+      listChanged || lastShouldClear
+        ? withUpdatedLastMessage(state.lastMessageByUser, peerId, latestAfterClear, myId)
+        : state.lastMessageByUser;
+
     return {
       unreadCounts: nextUnread,
+      lastMessageByUser: nextLastMessages,
       ...(listChanged
         ? {
             messagesByUser: { ...state.messagesByUser, [peerId]: pruned },
@@ -397,15 +481,29 @@ async function patchPeerMessages(
   if (myId) {
     setCachedMessages(myId, peerId, next);
   }
-  set((state) => ({
-    messagesByUser: { ...state.messagesByUser, [peerId]: next },
-    messages: state.selectedUser?._id === peerId ? next : state.messages,
-  }));
+  set((state) => {
+    const latest = getLatestValidMessage(next);
+    const currentLast = state.lastMessageByUser[peerId];
+    const shouldSyncLast =
+      Boolean(latest) && (!currentLast || currentLast._id === latest?._id || getMessageTimeMs(latest) >= getMessageTimeMs(currentLast));
+
+    return {
+      messagesByUser: { ...state.messagesByUser, [peerId]: next },
+      messages: state.selectedUser?._id === peerId ? next : state.messages,
+      ...(shouldSyncLast
+        ? {
+            lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latest, myId),
+          }
+        : {}),
+    };
+  });
 }
 
 interface ChatState {
   messages: Message[];
   messagesByUser: Record<string, Message[]>;
+  lastMessageByUser: Record<string, Message>;
+  conversationPeers: Record<string, ChatUser>;
   hasMoreOlderByUser: Record<string, boolean>;
   disappearAfterMsByUser: Record<string, number>;
   users: ChatUser[];
@@ -414,6 +512,7 @@ interface ChatState {
   isMessagesLoading: boolean;
   isLoadingOlder: boolean;
   unreadCounts: Record<string, number>;
+  typingUsers: Record<string, boolean>;
   isTyping: boolean;
 
   hydrateFromCache: (userId: string) => Promise<void>;
@@ -439,6 +538,8 @@ interface ChatState {
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   messagesByUser: {},
+  lastMessageByUser: {},
+  conversationPeers: {},
   hasMoreOlderByUser: {},
   disappearAfterMsByUser: {},
   users: [],
@@ -447,15 +548,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
   isMessagesLoading: false,
   isLoadingOlder: false,
   unreadCounts: {},
+  typingUsers: {},
   isTyping: false,
 
   hydrateFromCache: async (userId: string) => {
     if (!userId) return;
     loadKnownStickerHashesForUser(userId);
-    const [cachedUnread, cachedUsers] = await Promise.all([
-      getCachedUnreadCounts(userId),
-      getCachedUsers<ChatUser>(userId),
-    ]);
+    const [cachedUnread, cachedUsers, cachedLastMsgs, cachedPeers, cachedChatsByPeer] =
+      await Promise.all([
+        getCachedUnreadCounts(userId),
+        getCachedUsers<ChatUser>(userId),
+        getCachedLastMessages<Message>(userId),
+        getCachedConversationPeers<ChatUser>(userId),
+        getAllCachedMessagesByPeer<Message>(userId),
+      ]);
 
     const updates: Partial<ChatState> = {};
     if (cachedUnread && Object.keys(get().unreadCounts).length === 0) {
@@ -470,6 +576,56 @@ export const useChatStore = create<ChatState>((set, get) => ({
       } catch {
         // ignore
       }
+    }
+
+    if (cachedPeers && Object.keys(cachedPeers).length > 0) {
+      const mergedPeers = { ...cachedPeers, ...get().conversationPeers };
+      updates.conversationPeers = mergedPeers;
+      const peerList = Object.values(mergedPeers);
+      prefetchImageUrls(peerList.map((u) => u.profilePic));
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().setPeerPrivacyBatch(peerList);
+      } catch {
+        // ignore
+      }
+    }
+
+    const hydratedMessagesByUser: Record<string, Message[]> = {};
+    const hydratedLastMessages: Record<string, Message> = {};
+
+    if (cachedLastMsgs) {
+      for (const [peerId, msg] of Object.entries(cachedLastMsgs)) {
+        if (!msg) continue;
+        const valid = filterExpiredMessages([msg]);
+        if (valid.length > 0) {
+          hydratedLastMessages[peerId] = valid[0];
+        }
+      }
+    }
+
+    for (const [peerId, rawList] of Object.entries(cachedChatsByPeer)) {
+      const validList = filterExpiredMessages(rawList);
+      if (validList.length !== rawList.length) {
+        setCachedMessages(userId, peerId, validList);
+      }
+      if (validList.length > 0) {
+        hydratedMessagesByUser[peerId] = validList;
+        const latestFromList = validList[validList.length - 1];
+        const prev = hydratedLastMessages[peerId];
+        if (!prev || getMessageTimeMs(latestFromList) >= getMessageTimeMs(prev)) {
+          hydratedLastMessages[peerId] = latestFromList;
+        }
+      } else if (rawList.length > 0 && !hydratedLastMessages[peerId]) {
+        delete hydratedLastMessages[peerId];
+      }
+    }
+
+    if (Object.keys(hydratedMessagesByUser).length > 0) {
+      updates.messagesByUser = { ...hydratedMessagesByUser, ...get().messagesByUser };
+    }
+    if (Object.keys(hydratedLastMessages).length > 0) {
+      updates.lastMessageByUser = { ...hydratedLastMessages, ...get().lastMessageByUser };
     }
 
     if (Object.keys(updates).length > 0) {
@@ -522,6 +678,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((state) => ({
         messagesByUser: { ...state.messagesByUser, [peerId]: validCached },
         messages: state.selectedUser?._id === peerId || !state.selectedUser ? validCached : state.messages,
+        ...(hadExpiredCached
+          ? {
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                peerId,
+                getLatestValidMessage(validCached),
+                myId
+              ),
+            }
+          : {}),
       }));
       if (hadExpiredCached && myId) {
         setCachedMessages(myId, peerId, validCached);
@@ -609,6 +775,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
             return {
               messagesByUser: { ...state.messagesByUser, [peerId]: merged },
               messages: state.selectedUser?._id === peerId ? merged : state.messages,
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                peerId,
+                getLatestValidMessage(merged),
+                myId
+              ),
               hasMoreOlderByUser: {
                 ...state.hasMoreOlderByUser,
                 [peerId]:
@@ -670,6 +842,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         set((state) => ({
           messagesByUser: { ...state.messagesByUser, [peerId]: fetched },
+          lastMessageByUser: withUpdatedLastMessage(
+            state.lastMessageByUser,
+            peerId,
+            getLatestValidMessage(fetched),
+            myId
+          ),
           hasMoreOlderByUser: {
             ...state.hasMoreOlderByUser,
             [peerId]: fetched.length >= INITIAL_PAGE_LIMIT,
@@ -762,6 +940,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: new Date(now).toISOString(),
     };
 
+    bumpPeerMutationEpoch(peerId);
+
     set((state) => {
       const currentList = state.messagesByUser[peerId] || state.messages;
       const updated = [...currentList, optimisticMessage];
@@ -771,6 +951,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return {
         messages: state.selectedUser?._id === peerId ? updated : state.messages,
         messagesByUser: { ...state.messagesByUser, [peerId]: updated },
+        lastMessageByUser: withUpdatedLastMessage(
+          state.lastMessageByUser,
+          peerId,
+          optimisticMessage,
+          myId !== 'temp_me' ? myId : undefined,
+          false
+        ),
         unreadCounts: nextUnread,
       };
     });
@@ -835,6 +1022,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return {
           messages: state.selectedUser?._id === peerId ? replaced : state.messages,
           messagesByUser: { ...state.messagesByUser, [peerId]: replaced },
+          lastMessageByUser: withUpdatedLastMessage(
+            state.lastMessageByUser,
+            peerId,
+            getLatestValidMessage(replaced) || confirmedWithRead,
+            myId !== 'temp_me' ? myId : undefined
+          ),
         };
       });
 
@@ -849,6 +1042,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return {
           messages: state.selectedUser?._id === peerId ? rolledBack : state.messages,
           messagesByUser: { ...state.messagesByUser, [peerId]: rolledBack },
+          lastMessageByUser: withUpdatedLastMessage(
+            state.lastMessageByUser,
+            peerId,
+            getLatestValidMessage(rolledBack),
+            myId !== 'temp_me' ? myId : undefined
+          ),
         };
       });
       const message = error.response?.data?.message || 'Failed to send message';
@@ -897,6 +1096,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     let updatedMessages: Message[] = [];
     let nextUnreadSnapshot: Record<string, number> = {};
 
+    bumpPeerMutationEpoch(peerId);
+
     set((state) => {
       const currentList = state.messagesByUser[peerId] || state.messages;
       updatedMessages = [...currentList, localStickerMsg];
@@ -905,6 +1106,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return {
         messages: state.selectedUser?._id === peerId ? updatedMessages : state.messages,
         messagesByUser: { ...state.messagesByUser, [peerId]: updatedMessages },
+        lastMessageByUser: withUpdatedLastMessage(
+          state.lastMessageByUser,
+          peerId,
+          localStickerMsg,
+          myId
+        ),
         unreadCounts: nextUnreadSnapshot,
       };
     });
@@ -1088,6 +1295,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const peerId = isFromMe ? receiverId : senderId;
       if (!peerId) return;
 
+      bumpPeerMutationEpoch(peerId);
+      clearTypingTimeout(peerId);
       const { selectedUser, unreadCounts } = get();
 
       if (newMessage.image) {
@@ -1129,12 +1338,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (myId) {
         setCachedMessages(myId, peerId, updatedList);
       }
+      const latestValid = getLatestValidMessage(updatedList);
 
       if (selectedUser && selectedUser._id.toString() === peerId) {
         set((state) => ({
           messages: updatedList,
           messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
-          ...(isFromMe ? {} : { isTyping: false }),
+          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
+          ...(isFromMe
+            ? {}
+            : {
+                isTyping: false,
+                typingUsers: { ...state.typingUsers, [peerId]: false },
+              }),
         }));
         if (!isFromMe && newMessage._id) {
           get().markMessageAsRead(selectedUser._id, [newMessage._id]);
@@ -1147,12 +1363,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (myId) setCachedUnreadCounts(myId, nextUnread);
         set((state) => ({
           messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
           unreadCounts: nextUnread,
+          typingUsers: { ...state.typingUsers, [peerId]: false },
         }));
       } else {
         set((state) => ({
           messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
         }));
+      }
+
+      try {
+        const { useFriendsStore } = require('./useFriendsStore');
+        const known =
+          Boolean(get().conversationPeers[peerId]) ||
+          get().users.some((u) => u._id === peerId) ||
+          useFriendsStore.getState().friends.some((f: ChatUser) => f._id === peerId);
+        if (!known) {
+          useFriendsStore.getState().getFriends(true);
+          get().fetchUnreadCounts();
+        }
+      } catch {
+        // ignore
       }
     });
 
@@ -1177,6 +1410,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         if (collectedIds.length === 0) return;
         rememberReadIds(collectedIds);
+        const readSet = new Set(collectedIds);
 
         const myId = useAuthStore.getState().authUser?._id;
         const { messagesByUser, selectedUser } = get();
@@ -1187,32 +1421,68 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
 
         if (peerMessages && peerMessages.length > 0) {
-          const readSet = new Set(collectedIds);
           const updated = peerMessages.map((msg) =>
             readSet.has(msg._id?.toString()) ? { ...msg, read: true } : msg
           );
 
           if (myId) setCachedMessages(myId, rId, updated);
-          set((state) => ({
-            messagesByUser: { ...state.messagesByUser, [rId]: updated },
-            messages: selectedUser?._id?.toString() === rId ? updated : state.messages,
-          }));
+          set((state) => {
+            const latest = getLatestValidMessage(updated);
+            const curLast = state.lastMessageByUser[rId];
+            const patchedLast =
+              latest ||
+              (curLast && readSet.has(curLast._id?.toString()) ? { ...curLast, read: true } : curLast);
+            return {
+              messagesByUser: { ...state.messagesByUser, [rId]: updated },
+              messages: selectedUser?._id?.toString() === rId ? updated : state.messages,
+              ...(patchedLast
+                ? { lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, rId, patchedLast, myId) }
+                : {}),
+            };
+          });
+        } else {
+          const curLast = get().lastMessageByUser[rId];
+          if (curLast && readSet.has(curLast._id?.toString()) && !curLast.read) {
+            set((state) => ({
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                rId,
+                { ...curLast, read: true },
+                myId
+              ),
+            }));
+          }
         }
       }
     );
 
     socket.on('typing', ({ from }: { from: string }) => {
-      const { selectedUser } = get();
-      if (selectedUser && selectedUser._id === from) {
-        set({ isTyping: true });
-      }
+      if (!from) return;
+      const fromId = from.toString();
+      clearTypingTimeout(fromId);
+      const timer = setTimeout(() => {
+        typingTimeoutsByPeer.delete(fromId);
+        set((state) => ({
+          typingUsers: { ...state.typingUsers, [fromId]: false },
+          ...(state.selectedUser?._id === fromId ? { isTyping: false } : {}),
+        }));
+      }, 6000);
+      typingTimeoutsByPeer.set(fromId, timer);
+
+      set((state) => ({
+        typingUsers: { ...state.typingUsers, [fromId]: true },
+        ...(state.selectedUser?._id === fromId ? { isTyping: true } : {}),
+      }));
     });
 
     socket.on('stopTyping', ({ from }: { from: string }) => {
-      const { selectedUser } = get();
-      if (selectedUser && selectedUser._id === from) {
-        set({ isTyping: false });
-      }
+      if (!from) return;
+      const fromId = from.toString();
+      clearTypingTimeout(fromId);
+      set((state) => ({
+        typingUsers: { ...state.typingUsers, [fromId]: false },
+        ...(state.selectedUser?._id === fromId ? { isTyping: false } : {}),
+      }));
     });
 
     socket.on('messageDelivered', async ({ messageIds = [] }: { messageIds?: string[] }) => {
@@ -1222,9 +1492,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (idSet.size === 0) return;
 
       const myId = useAuthStore.getState().authUser?._id;
-      const { messagesByUser, selectedUser } = get();
+      const { messagesByUser, lastMessageByUser, selectedUser } = get();
       const nextByUser: Record<string, Message[]> = {};
+      let nextLastByUser = lastMessageByUser;
       let anyChanged = false;
+      let lastMapChanged = false;
 
       for (const [peerId, list] of Object.entries(messagesByUser)) {
         if (!Array.isArray(list)) continue;
@@ -1243,11 +1515,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
 
-      if (!anyChanged) return;
+      for (const [peerId, lastMsg] of Object.entries(lastMessageByUser)) {
+        if (lastMsg && idSet.has(lastMsg._id?.toString()) && !lastMsg.delivered) {
+          if (!lastMapChanged) {
+            nextLastByUser = { ...lastMessageByUser };
+            lastMapChanged = true;
+          }
+          nextLastByUser[peerId] = { ...lastMsg, delivered: true };
+        }
+      }
+
+      if (!anyChanged && !lastMapChanged) return;
+      if (lastMapChanged && myId) {
+        setCachedLastMessages(myId, nextLastByUser);
+      }
       set((state) => ({
-        messagesByUser: nextByUser,
+        messagesByUser: anyChanged ? nextByUser : state.messagesByUser,
+        lastMessageByUser: lastMapChanged ? nextLastByUser : state.lastMessageByUser,
         messages:
-          selectedUser && nextByUser[selectedUser._id]
+          anyChanged && selectedUser && nextByUser[selectedUser._id]
             ? nextByUser[selectedUser._id]
             : state.messages.map((m) =>
                 idSet.has(m._id?.toString()) ? { ...m, delivered: true } : m
@@ -1322,6 +1608,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const peerId = isFromMe ? receiverId : senderId;
         if (!peerId || !incoming.stickerHash) return;
 
+        bumpPeerMutationEpoch(peerId);
+        clearTypingTimeout(peerId);
+
         const existingLocalUri = resolveLocalStickerUri(incoming.stickerHash);
         const alreadyOnDevice = Boolean(existingLocalUri);
         const isRetryPayload = incoming._id?.startsWith('stk_retry_');
@@ -1389,10 +1678,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         };
 
+        const latestValidSticker = getLatestValidMessage(updatedList);
+
         if (isViewing) {
           set((state) => ({
             messages: updatedList,
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+            lastMessageByUser: withUpdatedLastMessage(
+              state.lastMessageByUser,
+              peerId,
+              latestValidSticker,
+              myId
+            ),
+            ...(isFromMe ? {} : { typingUsers: { ...state.typingUsers, [peerId]: false } }),
           }));
           if (!isFromMe && !needsCloudFetchFirst) {
             ackStickerReceipt();
@@ -1412,12 +1710,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
           if (myId) setCachedUnreadCounts(myId, nextUnread);
           set((state) => ({
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+            lastMessageByUser: withUpdatedLastMessage(
+              state.lastMessageByUser,
+              peerId,
+              latestValidSticker,
+              myId
+            ),
             unreadCounts: nextUnread,
+            typingUsers: { ...state.typingUsers, [peerId]: false },
           }));
         } else {
           set((state) => ({
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+            lastMessageByUser: withUpdatedLastMessage(
+              state.lastMessageByUser,
+              peerId,
+              latestValidSticker,
+              myId
+            ),
           }));
+        }
+
+        try {
+          const { useFriendsStore } = require('./useFriendsStore');
+          const known =
+            Boolean(get().conversationPeers[peerId]) ||
+            get().users.some((u) => u._id === peerId) ||
+            useFriendsStore.getState().friends.some((f: ChatUser) => f._id === peerId);
+          if (!known) {
+            useFriendsStore.getState().getFriends(true);
+            get().fetchUnreadCounts();
+          }
+        } catch {
+          // ignore
         }
 
         if (alreadyOnDevice) {
@@ -1547,18 +1872,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   setSelectedUser: (selectedUser) => {
-    const peerMessages = selectedUser ? get().messagesByUser[selectedUser._id] || [] : [];
-    set({ selectedUser, isTyping: false, messages: peerMessages });
+    const peerId = selectedUser?._id;
+    const peerMessages = peerId ? get().messagesByUser[peerId] || [] : [];
+    const peerTyping = peerId ? Boolean(get().typingUsers[peerId]) : false;
+    set({ selectedUser, isTyping: peerTyping, messages: peerMessages });
   },
 
   deleteAllMessages: async (userId: string) => {
     const myId = useAuthStore.getState().authUser?._id;
+    bumpPeerMutationEpoch(userId);
     set((state) => {
       const nextUnread = { ...state.unreadCounts, [userId]: 0 };
       if (myId) setCachedUnreadCounts(myId, nextUnread);
       return {
         messages: state.selectedUser?._id === userId ? [] : state.messages,
         messagesByUser: { ...state.messagesByUser, [userId]: [] },
+        lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, userId, null, myId),
         hasMoreOlderByUser: { ...state.hasMoreOlderByUser, [userId]: false },
         unreadCounts: nextUnread,
       };
@@ -1581,52 +1910,152 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   fetchUnreadCounts: async () => {
     const myId = useAuthStore.getState().authUser?._id;
+    const globalEpochAtStart = globalChatMutationEpoch;
+    const peerEpochAtStart = new Map(chatMutationEpochByPeer);
+
     try {
       const res = await axiosInstance.get('/messages/unreadcounts', {
-        params: { includeClears: '1' },
+        params: { includeClears: '1', includeLastMessages: '1' },
       });
+      if (globalChatMutationEpoch !== globalEpochAtStart) return;
+
       const payload = res.data as
         | Array<{ _id: string; count: number }>
         | {
             counts: Array<{ _id: string; count: number }>;
             clears?: Record<string, string>;
             disappears?: Record<string, number>;
+            lastMessages?: Record<string, Message>;
+            peers?: Record<string, ChatUser>;
             serverNow?: string;
           };
 
       const countsList = Array.isArray(payload) ? payload : payload.counts || [];
       const clears = Array.isArray(payload) ? {} : payload.clears || {};
       const disappears = Array.isArray(payload) ? {} : payload.disappears || {};
+      const serverLastMessages = !Array.isArray(payload) ? payload.lastMessages : undefined;
+      const serverPeers = !Array.isArray(payload) ? payload.peers : undefined;
       const serverNow = Array.isArray(payload) ? null : payload.serverNow || null;
       syncServerClock(serverNow);
+
+      // Record peers mutated locally while this HTTP call was in flight
+      const mutatedDuringRequest = new Set<string>();
+      for (const [pid, epochNow] of chatMutationEpochByPeer.entries()) {
+        if (epochNow !== (peerEpochAtStart.get(pid) || 0)) {
+          mutatedDuringRequest.add(pid);
+        }
+      }
+
+      const localCutoffMsByPeer: Record<string, number> = {};
+      if (clears) {
+        for (const [peerId, clearedAt] of Object.entries(clears)) {
+          if (clearedAt && !mutatedDuringRequest.has(peerId)) {
+            const localCutoff = toLocalCutoffIso(clearedAt, serverNow) || clearedAt;
+            const ms = new Date(localCutoff).getTime();
+            if (!Number.isNaN(ms)) localCutoffMsByPeer[peerId] = ms;
+            await applyConversationClear(peerId, localCutoff, get, set);
+          }
+        }
+      }
 
       const countMap: Record<string, number> = {};
       countsList.forEach((item) => {
         countMap[item._id] = item.count;
       });
-      set((state) => ({
-        unreadCounts: countMap,
-        ...(Object.keys(disappears).length > 0
-          ? {
-              disappearAfterMsByUser: {
-                ...state.disappearAfterMsByUser,
-                ...disappears,
-              },
-            }
-          : {}),
-      }));
-      if (myId) setCachedUnreadCounts(myId, countMap);
+      for (const pid of mutatedDuringRequest) {
+        if ((get().unreadCounts[pid] || 0) === 0) {
+          delete countMap[pid];
+        } else {
+          countMap[pid] = get().unreadCounts[pid];
+        }
+      }
 
-      if (clears) {
-        for (const [peerId, clearedAt] of Object.entries(clears)) {
-          if (clearedAt) {
-            const localCutoff = toLocalCutoffIso(clearedAt, serverNow) || clearedAt;
-            await applyConversationClear(peerId, localCutoff, get, set);
+      if (serverPeers && typeof serverPeers === 'object') {
+        const peerList = Object.values(serverPeers);
+        if (peerList.length > 0) {
+          prefetchImageUrls(peerList.map((u) => u.profilePic));
+          try {
+            const { usePrivacyStore } = require('./usePrivacyStore');
+            usePrivacyStore.getState().setPeerPrivacyBatch(peerList);
+          } catch {
+            // ignore
           }
         }
       }
+
+      const now = getEffectiveNowMs();
+      const currentStateLast = get().lastMessageByUser;
+      const nextLastMessages: Record<string, Message> = {};
+
+      for (const [peerId, localMsg] of Object.entries(currentStateLast)) {
+        if (!localMsg) continue;
+        if (localMsg.expiresAt && new Date(localMsg.expiresAt).getTime() <= now) continue;
+        const clearCutoffMs = localCutoffMsByPeer[peerId];
+        if (
+          clearCutoffMs &&
+          !localMsg._id.startsWith('temp_') &&
+          getMessageTimeMs(localMsg) <= clearCutoffMs
+        ) {
+          continue;
+        }
+        if (serverLastMessages && !mutatedDuringRequest.has(peerId)) {
+          const serverMsg = serverLastMessages[peerId];
+          if (!serverMsg && !localMsg._id.startsWith('temp_') && !localMsg.localOnly) {
+            continue;
+          }
+        }
+        nextLastMessages[peerId] = localMsg;
+      }
+
+      if (serverLastMessages && typeof serverLastMessages === 'object') {
+        for (const [peerId, rawServerMsg] of Object.entries(serverLastMessages)) {
+          if (!rawServerMsg || mutatedDuringRequest.has(peerId)) continue;
+          if (rawServerMsg.expiresAt && new Date(rawServerMsg.expiresAt).getTime() <= now) continue;
+
+          const existing = nextLastMessages[peerId];
+          if (!existing) {
+            nextLastMessages[peerId] = rawServerMsg;
+          } else if (existing._id === rawServerMsg._id) {
+            nextLastMessages[peerId] = { ...existing, ...rawServerMsg };
+          } else if (!existing._id.startsWith('temp_')) {
+            if (getMessageTimeMs(rawServerMsg) >= getMessageTimeMs(existing)) {
+              nextLastMessages[peerId] = rawServerMsg;
+            }
+          }
+        }
+      } else {
+        for (const [pid, count] of Object.entries(countMap)) {
+          if (count > 0 && !nextLastMessages[pid]) {
+            get().getMessages(pid);
+          }
+        }
+      }
+
+      set((state) => {
+        const mergedPeers = serverPeers
+          ? { ...state.conversationPeers, ...serverPeers }
+          : state.conversationPeers;
+        if (myId) {
+          setCachedLastMessages(myId, nextLastMessages);
+          if (serverPeers) setCachedConversationPeers(myId, mergedPeers);
+        }
+        return {
+          unreadCounts: countMap,
+          lastMessageByUser: nextLastMessages,
+          conversationPeers: mergedPeers,
+          ...(Object.keys(disappears).length > 0
+            ? {
+                disappearAfterMsByUser: {
+                  ...state.disappearAfterMsByUser,
+                  ...disappears,
+                },
+              }
+            : {}),
+        };
+      });
+      if (myId) setCachedUnreadCounts(myId, countMap);
     } catch {
-      // Keep cached unread counts if offline
+      // Keep cached unread counts & last messages if offline
     }
   },
 
@@ -1670,6 +2099,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...(changed
           ? {
               messagesByUser: { ...state.messagesByUser, [userId]: updated },
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                userId,
+                getLatestValidMessage(updated),
+                myId
+              ),
               messages: state.selectedUser?._id === userId ? updated : state.messages,
             }
           : {}),
@@ -1732,10 +2167,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   purgeExpiredLocalMessages: async () => {
     const myId = useAuthStore.getState().authUser?._id;
-    const { messagesByUser, messages: activeMessages, selectedUser } = get();
+    const { messagesByUser, lastMessageByUser, messages: activeMessages, selectedUser } = get();
     const now = getEffectiveNowMs();
     const nextByUser: Record<string, Message[]> = {};
+    const nextLastByUser: Record<string, Message> = { ...lastMessageByUser };
     let changedAny = false;
+    let lastMapChanged = false;
 
     for (const [peerId, list] of Object.entries(messagesByUser)) {
       if (!Array.isArray(list)) continue;
@@ -1746,15 +2183,38 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (myId) {
           setCachedMessages(myId, peerId, filtered);
         }
+        const newLast = filtered.length > 0 ? filtered[filtered.length - 1] : null;
+        if (newLast) {
+          nextLastByUser[peerId] = newLast;
+        } else {
+          delete nextLastByUser[peerId];
+        }
+        lastMapChanged = true;
       } else {
         nextByUser[peerId] = list;
+      }
+    }
+
+    for (const [peerId, msg] of Object.entries(nextLastByUser)) {
+      if (msg?.expiresAt && new Date(msg.expiresAt).getTime() <= now) {
+        const listFallback = getLatestValidMessage(nextByUser[peerId]);
+        if (listFallback) {
+          nextLastByUser[peerId] = listFallback;
+        } else {
+          delete nextLastByUser[peerId];
+        }
+        lastMapChanged = true;
       }
     }
 
     const filteredActive = activeMessages.filter(
       (m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now
     );
-    if (!changedAny && filteredActive.length === activeMessages.length) return;
+    if (!changedAny && !lastMapChanged && filteredActive.length === activeMessages.length) return;
+
+    if (lastMapChanged && myId) {
+      setCachedLastMessages(myId, nextLastByUser);
+    }
 
     set((state) => {
       const activeId = selectedUser?._id?.toString();
@@ -1764,12 +2224,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
           : state.messages.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now);
       return {
         messagesByUser: changedAny ? nextByUser : state.messagesByUser,
+        lastMessageByUser: lastMapChanged ? nextLastByUser : state.lastMessageByUser,
         messages: nextActive,
       };
     });
   },
 
   clearAllChatsLocal: async (beforeIso?: string | null) => {
+    globalChatMutationEpoch += 1;
     const myId = useAuthStore.getState().authUser?._id;
     if (myId) {
       await clearAllChatDataCaches(myId, beforeIso);
@@ -1781,6 +2243,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({
         messages: [],
         messagesByUser: {},
+        lastMessageByUser: {},
         hasMoreOlderByUser: {},
         unreadCounts: {},
       });
@@ -1789,16 +2252,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     set((state) => {
       const nextByUser: Record<string, Message[]> = {};
+      const nextLastByUser: Record<string, Message> = {};
       for (const [pid, list] of Object.entries(state.messagesByUser)) {
         if (!Array.isArray(list)) continue;
-        nextByUser[pid] = list.filter((m) => {
+        const kept = list.filter((m) => {
           const t = m.clientCreatedAt || new Date(m.createdAt).getTime();
           return !Number.isNaN(t) && t > cutoffMs;
         });
+        nextByUser[pid] = kept;
+        const latest = getLatestValidMessage(kept);
+        if (latest) nextLastByUser[pid] = latest;
       }
+      for (const [pid, msg] of Object.entries(state.lastMessageByUser)) {
+        if (!msg || nextLastByUser[pid]) continue;
+        const t = msg.clientCreatedAt || new Date(msg.createdAt).getTime();
+        if (!Number.isNaN(t) && t > cutoffMs) {
+          nextLastByUser[pid] = msg;
+        }
+      }
+      if (myId) setCachedLastMessages(myId, nextLastByUser);
       const activePid = state.selectedUser?._id?.toString();
       return {
         messagesByUser: nextByUser,
+        lastMessageByUser: nextLastByUser,
         messages: activePid && nextByUser[activePid] ? nextByUser[activePid] : [],
         unreadCounts: {},
       };
@@ -1809,9 +2285,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     sentStickerHashesByPeer.clear();
     knownStickersLoadedForUser = null;
     recentReadIds.clear();
+    chatMutationEpochByPeer.clear();
+    globalChatMutationEpoch = 0;
+    for (const t of typingTimeoutsByPeer.values()) {
+      clearTimeout(t);
+    }
+    typingTimeoutsByPeer.clear();
     set({
       messages: [],
       messagesByUser: {},
+      lastMessageByUser: {},
+      conversationPeers: {},
       hasMoreOlderByUser: {},
       disappearAfterMsByUser: {},
       users: [],
@@ -1820,6 +2304,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isMessagesLoading: false,
       isLoadingOlder: false,
       unreadCounts: {},
+      typingUsers: {},
       isTyping: false,
     });
   },

@@ -143,15 +143,19 @@ class CallAudioModule : Module() {
         return@Function false
       }
 
-      val w = if (widthRatio > 0) widthRatio else 9
-      val h = if (heightRatio > 0) heightRatio else 16
+      val rawW = if (widthRatio > 0) widthRatio else 9
+      val rawH = if (heightRatio > 0) heightRatio else 16
+      val clampedAspect = (rawW.toFloat() / rawH.toFloat()).coerceIn(0.45f, 2.35f)
+      val safeRatio = Rational((clampedAspect * 100).toInt(), 100)
 
       activity.runOnUiThread {
         try {
-          val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(w, h))
-            .build()
-          activity.enterPictureInPictureMode(params)
+          val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(safeRatio)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setSeamlessResizeEnabled(true)
+          }
+          activity.enterPictureInPictureMode(builder.build())
         } catch (_: Exception) {
           // Safe fallback if activity is finishing or backgrounded without permission
         }

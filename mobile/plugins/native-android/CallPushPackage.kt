@@ -124,6 +124,34 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun updateCallPipState(data: ReadableMap) {
+    try {
+      val active = data.hasKey("active") && !data.isNull("active") && data.getBoolean("active")
+      val callType = if (data.hasKey("callType") && !data.isNull("callType")) data.getString("callType").orEmpty() else "video"
+      val isMicMuted = data.hasKey("isMicMuted") && !data.isNull("isMicMuted") && data.getBoolean("isMicMuted")
+      val isCameraOff = data.hasKey("isCameraOff") && !data.isNull("isCameraOff") && data.getBoolean("isCameraOff")
+      CallPushBridge.updateCallPipState(
+        active = active,
+        callType = callType,
+        isMicMuted = isMicMuted,
+        isCameraOff = isCameraOff,
+      )
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun enterSystemPip(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.enterSystemPipFromJs())
+    } catch (_: Throwable) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun addListener(eventName: String) {
     if (eventName == "onNativeCallAction" || eventName == "onNativeIncomingCall") {
       CallPushBridge.onJsListenerAdded()

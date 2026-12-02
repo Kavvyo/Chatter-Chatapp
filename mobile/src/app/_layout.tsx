@@ -23,6 +23,7 @@ import {
   consumePendingCallActions,
   shouldBypassInitialBiometricLock,
   subscribeNativeCallActions,
+  subscribeNativeCallControls,
   subscribeNativeIncomingCalls,
 } from '../lib/callPush';
 import { IncomingCallModal } from '../components/call/IncomingCallModal';
@@ -311,6 +312,14 @@ export default function RootLayout() {
 
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
     const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
+    const unsubControls = subscribeNativeCallControls((control) => {
+      const callStore = useCallStore.getState();
+      if (control === 'toggle_mic') {
+        callStore.toggleMic();
+      } else if (control === 'end_call') {
+        callStore.leaveCall(true);
+      }
+    });
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
     });
@@ -319,6 +328,7 @@ export default function RootLayout() {
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
+      unsubControls();
     };
   }, [authUser?._id]);
 

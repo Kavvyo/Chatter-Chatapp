@@ -83,6 +83,63 @@ export async function setCachedUnreadCounts(
   await writeJson(`${userPrefix(userId)}unread`, counts);
 }
 
+export async function getCachedLastMessages<T>(userId: string): Promise<Record<string, T> | null> {
+  return readJson<Record<string, T>>(`${userPrefix(userId)}last_messages`);
+}
+
+export async function setCachedLastMessages<T extends { _id?: string; localId?: string }>(
+  userId: string,
+  lastMessages: Record<string, T>
+): Promise<void> {
+  const cleanMap: Record<string, Omit<T, 'localId'>> = {};
+  for (const [peerId, msg] of Object.entries(lastMessages || {})) {
+    if (!msg || (msg._id && msg._id.startsWith('temp_'))) continue;
+    const { localId: _l, ...rest } = msg;
+    cleanMap[peerId] = rest;
+  }
+  await writeJson(`${userPrefix(userId)}last_messages`, cleanMap);
+}
+
+export async function getCachedConversationPeers<T>(userId: string): Promise<Record<string, T> | null> {
+  return readJson<Record<string, T>>(`${userPrefix(userId)}conversation_peers`);
+}
+
+export async function setCachedConversationPeers<T>(
+  userId: string,
+  peers: Record<string, T>
+): Promise<void> {
+  await writeJson(`${userPrefix(userId)}conversation_peers`, peers);
+}
+
+export async function getAllCachedMessagesByPeer<T>(userId: string): Promise<Record<string, T[]>> {
+  if (isSSR || !userId) return {};
+  try {
+    const keys = await AsyncStorage.getAllKeys();
+    const chatPrefix = `${userPrefix(userId)}chat_`;
+    const chatKeys = keys.filter((k) => k.startsWith(chatPrefix));
+    if (chatKeys.length === 0) return {};
+
+    const pairs = await AsyncStorage.multiGet(chatKeys);
+    const result: Record<string, T[]> = {};
+    for (const [key, raw] of pairs) {
+      if (!raw) continue;
+      const peerId = key.slice(chatPrefix.length);
+      if (!peerId) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          result[peerId] = parsed as T[];
+        }
+      } catch {
+        // Ignore malformed cache entry
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
 export interface PendingStickerOutboxItem {
   messageId: string;
   peerId: string;
@@ -152,6 +209,8 @@ export async function clearAllChatDataCaches(
       (k) =>
         k === `${prefix}unread` ||
         k === `${prefix}sticker_outbox` ||
+        (!hasCutoff && k === `${prefix}last_messages`) ||
+        (!hasCutoff && k === `${prefix}conversation_peers`) ||
         (!hasCutoff && k.startsWith(chatPrefix))
     );
 
@@ -160,6 +219,30 @@ export async function clearAllChatDataCaches(
     }
 
     if (hasCutoff) {
+      const lastMsgKey = `${prefix}last_messages`;
+      try {
+        const rawLast = await AsyncStorage.getItem(lastMsgKey);
+        if (rawLast) {
+          const parsed = JSON.parse(rawLast) as Record<string, { createdAt?: string; clientCreatedAt?: number }>;
+          if (parsed && typeof parsed === 'object') {
+            const keptMap: Record<string, unknown> = {};
+            for (const [pid, msg] of Object.entries(parsed)) {
+              const t = msg?.clientCreatedAt || new Date(msg?.createdAt || 0).getTime();
+              if (!Number.isNaN(t) && t > beforeMs) {
+                keptMap[pid] = msg;
+              }
+            }
+            if (Object.keys(keptMap).length === 0) {
+              await AsyncStorage.removeItem(lastMsgKey);
+            } else {
+              await AsyncStorage.setItem(lastMsgKey, JSON.stringify(keptMap));
+            }
+          }
+        }
+      } catch {
+        await AsyncStorage.removeItem(lastMsgKey).catch(() => {});
+      }
+
       const chatKeys = keys.filter((k) => k.startsWith(chatPrefix));
       for (const ck of chatKeys) {
         try {

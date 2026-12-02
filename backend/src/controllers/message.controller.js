@@ -15,12 +15,14 @@ import {
     setDisappearCache,
     cancelPendingForConversation,
     cancelPendingForUser,
+    getPendingMessagesForUser,
 } from "../lib/messageService.js";
 import ConversationClear, { getConversationPairKey } from "../models/conversationClear.model.js";
 import ConversationSetting, { ALLOWED_DISAPPEAR_DURATIONS_MS } from "../models/conversationSetting.model.js";
 import {
     cleanupPendingStickersForPair,
     cleanupPendingStickersForUser,
+    getLatestPendingStickersForUser,
     relayOrQueueSticker,
 } from "../lib/stickerRelay.js";
 import { sendNewMessagePush } from "../lib/pushNotifications.js";
@@ -449,6 +451,146 @@ export const deleteAllUserConversations = async (req, res) => {
     }
 };
 
+function toSummaryMessage(doc) {
+    if (!doc) return null;
+    const senderId = doc.senderId?.toString();
+    const receiverId = doc.receiverId?.toString();
+    if (!senderId || !receiverId) return null;
+    return {
+        _id: doc._id?.toString(),
+        senderId,
+        receiverId,
+        ...(doc.text !== undefined ? { text: doc.text } : {}),
+        ...(doc.image !== undefined ? { image: doc.image } : {}),
+        ...(doc.isSticker ? { isSticker: true } : {}),
+        ...(doc.stickerHash ? { stickerHash: doc.stickerHash } : {}),
+        ...(doc.isAnimated !== undefined ? { isAnimated: Boolean(doc.isAnimated) } : {}),
+        delivered: Boolean(doc.delivered),
+        read: Boolean(doc.read),
+        expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,
+        createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
+    };
+}
+
+async function buildConversationSummaries(userId, clearDocs, now = new Date()) {
+    const myIdStr = userId.toString();
+    const clearCutoffByPeer = {};
+    for (const doc of clearDocs || []) {
+        const peer = doc.participants?.find((p) => p.toString() !== myIdStr);
+        if (peer && doc.clearedAt) {
+            clearCutoffByPeer[peer.toString()] = new Date(doc.clearedAt).getTime() || 0;
+        }
+    }
+
+    const notExpiredFilter = {
+        $or: [
+            { expiresAt: null },
+            { expiresAt: { $exists: false } },
+            { expiresAt: { $gt: now } },
+        ],
+    };
+
+    const [latestDbPerPeer, pendingStickersByPeer] = await Promise.all([
+        Message.aggregate([
+            {
+                $match: {
+                    $and: [
+                        { $or: [{ senderId: userId }, { receiverId: userId }] },
+                        notExpiredFilter,
+                    ],
+                },
+            },
+            { $sort: { createdAt: -1, _id: -1 } },
+            {
+                $group: {
+                    _id: {
+                        $cond: [{ $eq: ["$senderId", userId] }, "$receiverId", "$senderId"],
+                    },
+                    lastMessage: { $first: "$$ROOT" },
+                },
+            },
+        ]),
+        getLatestPendingStickersForUser(userId, now),
+    ]);
+
+    const lastMessages = {};
+    const considerCandidate = (peerId, rawMsg) => {
+        if (!peerId || peerId === myIdStr) return;
+        const formatted = toSummaryMessage(rawMsg);
+        if (!formatted) return;
+
+        const msgTs = new Date(formatted.createdAt).getTime() || 0;
+        const clearCutoff = clearCutoffByPeer[peerId] || 0;
+        if (clearCutoff > 0 && msgTs <= clearCutoff) return;
+
+        const prev = lastMessages[peerId];
+        const prevTs = prev ? new Date(prev.createdAt).getTime() || 0 : -1;
+        if (msgTs >= prevTs) {
+            lastMessages[peerId] = formatted;
+        }
+    };
+
+    for (const entry of latestDbPerPeer) {
+        const peerId = entry._id?.toString();
+        considerCandidate(peerId, entry.lastMessage);
+    }
+
+    for (const [peerId, stickerMsg] of Object.entries(pendingStickersByPeer || {})) {
+        considerCandidate(peerId, stickerMsg);
+    }
+
+    for (const pendingMsg of getPendingMessagesForUser(userId, now)) {
+        const peerId = pendingMsg.senderId === myIdStr ? pendingMsg.receiverId : pendingMsg.senderId;
+        considerCandidate(peerId, pendingMsg);
+    }
+
+    const validPeerIds = Object.keys(lastMessages).filter((id) => mongoose.Types.ObjectId.isValid(id));
+    const peerDocs =
+        validPeerIds.length > 0
+            ? await User.find({ _id: { $in: validPeerIds } }).select("-password").lean()
+            : [];
+
+    const peers = {};
+    for (const doc of peerDocs) {
+        const sanitized = sanitizeUserForPeer(doc);
+        if (sanitized?._id) {
+            peers[sanitized._id.toString()] = sanitized;
+        }
+    }
+
+    for (const pid of Object.keys(lastMessages)) {
+        if (!peers[pid]) {
+            delete lastMessages[pid];
+        }
+    }
+
+    return { lastMessages, peers };
+}
+
+export const getConversations = async (req, res) => {
+    const userId = new mongoose.Types.ObjectId(req.user.id);
+    const now = new Date();
+
+    try {
+        markMessagesDelivered(req.user._id, io);
+        purgeExpiredMessagesNow();
+
+        const clearDocs = await ConversationClear.find({ participants: userId })
+            .select("participants clearedAt")
+            .lean();
+        const { lastMessages, peers } = await buildConversationSummaries(userId, clearDocs, now);
+
+        res.status(200).json({
+            lastMessages,
+            peers,
+            serverNow: new Date().toISOString(),
+        });
+    } catch (error) {
+        console.log("Error in getConversations:", error.message);
+        res.status(500).json({ message: "Internal Server Error" });
+    }
+};
+
 export const unreadCounts = async (req, res) => {
 
     const userId = new mongoose.Types.ObjectId(req.user.id);
@@ -470,6 +612,7 @@ export const unreadCounts = async (req, res) => {
 
         if (req.query.includeClears === "1") {
             const myIdStr = req.user.id.toString();
+            const includeLastMessages = req.query.includeLastMessages === "1";
             const [counts, clearDocs, settingDocs] = await Promise.all([
                 Message.aggregate([
                     { $match: unreadFilter },
@@ -499,7 +642,18 @@ export const unreadCounts = async (req, res) => {
                 }
             }
 
-            return res.json({ counts, clears, disappears, serverNow: new Date().toISOString() });
+            let summaryPayload = {};
+            if (includeLastMessages) {
+                summaryPayload = await buildConversationSummaries(userId, clearDocs, now);
+            }
+
+            return res.json({
+                counts,
+                clears,
+                disappears,
+                ...summaryPayload,
+                serverNow: new Date().toISOString(),
+            });
         }
 
         const unreadCounts = await Message.aggregate([

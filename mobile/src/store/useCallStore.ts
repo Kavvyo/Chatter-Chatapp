@@ -17,7 +17,7 @@ import {
   presentIncomingCallLocalNotification,
   dismissIncomingCallNotifications,
 } from '../lib/notifications';
-import { showNativeIncomingCallUi } from '../lib/callPush';
+import { showNativeIncomingCallUi, updateNativeCallPipState } from '../lib/callPush';
 import type { BridgeOutgoingMessage } from '../lib/callBridgeHtml';
 import type { ConnectionQualityLevel } from '../components/call/SignalBars';
 
@@ -80,6 +80,7 @@ interface CallState {
   isCameraOff: boolean;
   isSpeakerOn: boolean;
   isMinimized: boolean;
+  isSystemPip: boolean;
   isSwapped: boolean;
   controlsVisible: boolean;
   facingMode: 'user' | 'environment';
@@ -110,6 +111,7 @@ interface CallState {
   toggleSpeaker: () => void;
   toggleSwap: () => void;
   setMinimized: (minimized: boolean) => void;
+  setSystemPip: (inPip: boolean) => void;
   setControlsVisible: (visible: boolean) => void;
   switchCamera: () => Promise<void>;
 }
@@ -138,6 +140,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   isCameraOff: false,
   isSpeakerOn: true,
   isMinimized: false,
+  isSystemPip: false,
   isSwapped: false,
   controlsVisible: true,
   facingMode: 'user',
@@ -157,10 +160,10 @@ export const useCallStore = create<CallState>((set, get) => ({
       case 'PARTICIPANT_CONNECTED': {
         if (!get().callActive) return;
         stopCallSounds();
-        const { callTimeoutId, isSpeakerOn, callType, isMinimized } = get();
+        const { callTimeoutId, isSpeakerOn, callType, isMinimized, isSystemPip } = get();
         if (callTimeoutId) clearTimeout(callTimeoutId);
         // Only update ear proximity sensor here; avoid re-calling setSpeakerphoneOn which resets Android AudioHAL
-        setProximityEnabled(callType === 'voice' && !isSpeakerOn && !isMinimized);
+        setProximityEnabled(callType === 'voice' && !isSpeakerOn && !isMinimized && !isSystemPip);
         set({
           callStatus: 'connected',
           callAccepted: true,
@@ -777,6 +780,12 @@ export const useCallStore = create<CallState>((set, get) => ({
     }
 
     stopCallAudio();
+    updateNativeCallPipState({
+      active: false,
+      callType: 'video',
+      isMicMuted: false,
+      isCameraOff: false,
+    });
 
     const socket = useAuthStore.getState().socket;
 
@@ -818,6 +827,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       isCameraOff: false,
       isSpeakerOn: true,
       isMinimized: false,
+      isSystemPip: false,
       isSwapped: false,
       controlsVisible: true,
       facingMode: 'user',
@@ -881,11 +891,11 @@ export const useCallStore = create<CallState>((set, get) => ({
   },
 
   toggleSpeaker: () => {
-    const { isSpeakerOn, callActive, callType, isMinimized } = get();
+    const { isSpeakerOn, callActive, callType, isMinimized, isSystemPip } = get();
     const nextSpeaker = !isSpeakerOn;
     setSpeakerphoneOn(nextSpeaker);
     if (callActive) {
-      setProximityEnabled(callType === 'voice' && !nextSpeaker && !isMinimized);
+      setProximityEnabled(callType === 'voice' && !nextSpeaker && !isMinimized && !isSystemPip);
     }
     set({ isSpeakerOn: nextSpeaker });
   },
@@ -898,16 +908,24 @@ export const useCallStore = create<CallState>((set, get) => ({
   },
 
   setMinimized: (minimized) => {
-    const { callActive, callType, isSpeakerOn, bridgeCommandHandler } = get();
+    const { callActive, callType, isSpeakerOn, isSystemPip, bridgeCommandHandler } = get();
     if (callActive) {
       // Disable ear proximity sensor while minimized so user can text freely in chat!
-      setProximityEnabled(callType === 'voice' && !isSpeakerOn && !minimized);
+      setProximityEnabled(callType === 'voice' && !isSpeakerOn && !minimized && !isSystemPip);
     }
     set({
       isMinimized: minimized,
       controlsVisible: true,
     });
     bridgeCommandHandler?.({ type: 'SET_MINIMIZED', minimized });
+  },
+
+  setSystemPip: (inPip) => {
+    const { callActive, callType, isSpeakerOn, isMinimized } = get();
+    if (callActive) {
+      setProximityEnabled(callType === 'voice' && !isSpeakerOn && !isMinimized && !inPip);
+    }
+    set({ isSystemPip: inPip });
   },
 
   setControlsVisible: (visible) => {

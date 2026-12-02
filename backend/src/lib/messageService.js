@@ -109,6 +109,35 @@ export function cancelPendingForUser(userId) {
   return cancelledIds;
 }
 
+export function getPendingMessagesForUser(userId, now = new Date()) {
+  if (!userId) return [];
+  const uid = userId.toString();
+  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  const results = [];
+
+  for (const doc of pendingDocs.values()) {
+    if (doc._cancelled) continue;
+    if (doc.expiresAt && new Date(doc.expiresAt).getTime() <= nowMs) continue;
+    const sId = doc.senderId?.toString();
+    const rId = doc.receiverId?.toString();
+    if (sId !== uid && rId !== uid) continue;
+
+    results.push({
+      _id: doc._id.toString(),
+      senderId: sId,
+      receiverId: rId,
+      ...(doc.text !== undefined ? { text: doc.text } : {}),
+      ...(doc.image !== undefined ? { image: doc.image } : {}),
+      delivered: Boolean(doc.delivered),
+      read: Boolean(doc.read),
+      expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,
+      createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date(nowMs).toISOString(),
+    });
+  }
+
+  return results;
+}
+
 export function persistMessageInBackground(doc) {
   if (doc._cancelled) return;
   const docKey = doc._id.toString();

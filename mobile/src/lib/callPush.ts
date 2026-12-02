@@ -144,3 +144,60 @@ export function dismissIncomingCallUi(callId?: string | null): void {
     // ignore
   }
 }
+
+export function updateNativeCallPipState(state: {
+  active: boolean;
+  callType: 'voice' | 'video';
+  isMicMuted: boolean;
+  isCameraOff: boolean;
+}): void {
+  if (!nativeModule?.updateCallPipState) return;
+  try {
+    nativeModule.updateCallPipState(state);
+  } catch {
+    // ignore
+  }
+}
+
+export async function enterNativeSystemPip(): Promise<boolean> {
+  if (!nativeModule?.enterSystemPip) return false;
+  try {
+    return Boolean(await nativeModule.enterSystemPip());
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeNativePipChanged(
+  listener: (isInPictureInPicture: boolean) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onPictureInPictureChanged', (payload: any) => {
+    listener(Boolean(payload?.isInPictureInPicture));
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export function subscribeNativeCallControls(
+  listener: (control: 'toggle_mic' | 'end_call') => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onNativeCallControl', (payload: any) => {
+    if (payload?.control === 'toggle_mic' || payload?.control === 'end_call') {
+      listener(payload.control);
+    }
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}

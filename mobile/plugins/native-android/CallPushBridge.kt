@@ -6,14 +6,25 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Rational
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.bridge.Arguments
@@ -100,6 +111,24 @@ object CallPushBridge {
 
   @Volatile
   private var reactContextRef: ReactApplicationContext? = null
+
+  @Volatile
+  private var mainActivityRef: WeakReference<MainActivity>? = null
+
+  @Volatile
+  private var isCallActiveForPip: Boolean = false
+
+  @Volatile
+  private var activeCallType: String = "video"
+
+  @Volatile
+  private var activeCallIsMicMuted: Boolean = false
+
+  @Volatile
+  private var activeCallIsCameraOff: Boolean = false
+
+  @Volatile
+  private var isSystemPipActive: Boolean = false
 
   @Volatile
   private var lifecycleRegistered: Boolean = false
@@ -373,6 +402,233 @@ object CallPushBridge {
 
   fun attachReactContext(context: ReactApplicationContext) {
     reactContextRef = context
+  }
+
+  fun attachMainActivity(activity: MainActivity?) {
+    mainActivityRef = activity?.let { WeakReference(it) }
+  }
+
+  fun updateCallPipState(
+    active: Boolean,
+    callType: String,
+    isMicMuted: Boolean,
+    isCameraOff: Boolean,
+  ) {
+    val normalizedType = if (callType == "voice" || callType == "audio") "voice" else "video"
+    isCallActiveForPip = active
+    activeCallType = normalizedType
+    activeCallIsMicMuted = isMicMuted
+    activeCallIsCameraOff = isCameraOff
+
+    val activity = mainActivityRef?.get() ?: return
+    if (activity.isFinishing || activity.isDestroyed) return
+
+    activity.runOnUiThread {
+      refreshMainActivityPipParamsInternal(activity)
+      if (!active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode) {
+        try {
+          activity.moveTaskToBack(false)
+        } catch (_: Throwable) {
+        }
+      }
+    }
+  }
+
+  fun refreshMainActivityPipParams(activity: Activity?) {
+    if (activity == null || activity.isFinishing || activity.isDestroyed) return
+    activity.runOnUiThread {
+      refreshMainActivityPipParamsInternal(activity)
+    }
+  }
+
+  private fun refreshMainActivityPipParamsInternal(activity: Activity) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+    try {
+      val params = buildPictureInPictureParams(
+        context = activity,
+        isVoice = activeCallType == "voice",
+        isMicMuted = activeCallIsMicMuted,
+        autoEnter = isCallActiveForPip,
+      )
+      activity.setPictureInPictureParams(params)
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun onMainActivityUserLeaveHint(activity: Activity) {
+    if (!isCallActiveForPip) return
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (activity.isFinishing || activity.isDestroyed) return
+    if (activity.isInPictureInPictureMode) return
+    if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+
+    try {
+      val params = buildPictureInPictureParams(
+        context = activity,
+        isVoice = activeCallType == "voice",
+        isMicMuted = activeCallIsMicMuted,
+        autoEnter = true,
+      )
+      activity.enterPictureInPictureMode(params)
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun enterSystemPipFromJs(): Boolean {
+    val activity = mainActivityRef?.get() ?: return false
+    if (!isCallActiveForPip || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+    if (activity.isFinishing || activity.isDestroyed) return false
+    if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+    activity.runOnUiThread {
+      try {
+        if (!activity.isInPictureInPictureMode) {
+          val params = buildPictureInPictureParams(
+            context = activity,
+            isVoice = activeCallType == "voice",
+            isMicMuted = activeCallIsMicMuted,
+            autoEnter = true,
+          )
+          activity.enterPictureInPictureMode(params)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+    return true
+  }
+
+  fun onPictureInPictureModeChanged(activity: Activity, isInPip: Boolean) {
+    isSystemPipActive = isInPip
+    emitPipModeChangedToJs(isInPip)
+    if (!isInPip) {
+      refreshMainActivityPipParams(activity)
+    }
+  }
+
+  fun emitCallControlEvent(control: String) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putString("control", control)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onNativeCallControl", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun emitPipModeChangedToJs(isInPip: Boolean) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putBoolean("isInPictureInPicture", isInPip)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onPictureInPictureChanged", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.O)
+  private fun createPipActionIcon(kind: String): Icon {
+    val size = 64
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.WHITE
+      style = Paint.Style.STROKE
+      strokeWidth = 5f
+      strokeCap = Paint.Cap.ROUND
+      strokeJoin = Paint.Join.ROUND
+    }
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.WHITE
+      style = Paint.Style.FILL
+    }
+
+    when (kind) {
+      "mic_on", "mic_off" -> {
+        canvas.drawRoundRect(RectF(25f, 12f, 39f, 34f), 7f, 7f, fillPaint)
+        canvas.drawArc(RectF(18f, 22f, 46f, 43f), 0f, 180f, false, strokePaint)
+        canvas.drawLine(32f, 43f, 32f, 52f, strokePaint)
+        canvas.drawLine(24f, 52f, 40f, 52f, strokePaint)
+        if (kind == "mic_off") {
+          canvas.drawLine(14f, 50f, 50f, 14f, strokePaint)
+        }
+      }
+      "end_call" -> {
+        val redPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          color = Color.parseColor("#FF3B30")
+          style = Paint.Style.FILL
+        }
+        canvas.drawCircle(32f, 32f, 28f, redPaint)
+        val handsetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          color = Color.WHITE
+          style = Paint.Style.STROKE
+          strokeWidth = 6f
+          strokeCap = Paint.Cap.ROUND
+        }
+        canvas.drawArc(RectF(16f, 27f, 48f, 49f), 205f, 130f, false, handsetPaint)
+      }
+    }
+    return Icon.createWithBitmap(bmp)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.O)
+  private fun buildPictureInPictureParams(
+    context: Context,
+    isVoice: Boolean,
+    isMicMuted: Boolean,
+    autoEnter: Boolean,
+  ): PictureInPictureParams {
+    val aspect = if (isVoice) Rational(21, 10) else Rational(9, 16)
+    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+    val muteIntent = Intent(context, CallActionReceiver::class.java).apply {
+      action = CallActionReceiver.ACTION_PIP_TOGGLE_MIC
+    }
+    val mutePi = PendingIntent.getBroadcast(context, 9911, muteIntent, piFlags)
+    val muteLabel = if (isMicMuted) "Unmute" else "Mute"
+    val muteAction = RemoteAction(
+      createPipActionIcon(if (isMicMuted) "mic_off" else "mic_on"),
+      muteLabel,
+      muteLabel,
+      mutePi,
+    )
+
+    val endIntent = Intent(context, CallActionReceiver::class.java).apply {
+      action = CallActionReceiver.ACTION_PIP_END_CALL
+    }
+    val endPi = PendingIntent.getBroadcast(context, 9912, endIntent, piFlags)
+    val endAction = RemoteAction(
+      createPipActionIcon("end_call"),
+      "End Call",
+      "End Call",
+      endPi,
+    )
+
+    val builder = PictureInPictureParams.Builder()
+      .setAspectRatio(aspect)
+      .setActions(listOf(muteAction, endAction))
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      builder.setAutoEnterEnabled(autoEnter)
+      builder.setSeamlessResizeEnabled(true)
+    }
+
+    return builder.build()
   }
 
   fun onJsListenerAdded() {

@@ -35,10 +35,11 @@ import {
   getSdkInjectionScripts,
   type BridgeOutgoingMessage,
 } from '../../lib/callBridgeHtml';
+import { isInSystemPictureInPicture } from '../../lib/callAudio';
 import {
-  enterSystemPictureInPicture,
-  isInSystemPictureInPicture,
-} from '../../lib/callAudio';
+  subscribeNativePipChanged,
+  updateNativeCallPipState,
+} from '../../lib/callPush';
 import Avatar from '../ui/Avatar';
 import { CallFullScreenBackdrop } from './CallFullScreenBackdrop';
 
@@ -77,12 +78,14 @@ export const ActiveCallView = () => {
     isCameraOff,
     isSpeakerOn,
     isMinimized,
+    isSystemPip,
     isSwapped,
     controlsVisible,
     toggleMic,
     toggleCamera,
     toggleSpeaker,
     setMinimized,
+    setSystemPip,
     setControlsVisible,
     switchCamera,
     leaveCall,
@@ -96,7 +99,6 @@ export const ActiveCallView = () => {
   const [sdkReady, setSdkReady] = useState(false);
 
   const [windowSize, setWindowSize] = useState(() => Dimensions.get('window'));
-  const [systemPip, setSystemPip] = useState(false);
   const controlsOpacity = useRef(new Animated.Value(1)).current;
 
   const isVoice = callType === 'voice';
@@ -112,10 +114,10 @@ export const ActiveCallView = () => {
   useEffect(() => {
     const sub = Dimensions.addEventListener('change', ({ window }: { window: ScaledSize }) => {
       setWindowSize(window);
-      setSystemPip(isInSystemPictureInPicture() || window.height < 420);
+      setSystemPip(isInSystemPictureInPicture());
     });
     return () => sub.remove();
-  }, []);
+  }, [setSystemPip]);
 
   useEffect(() => {
     const maxX = Math.max(PIP_EDGE, windowSize.width - pipWidth - PIP_EDGE);
@@ -309,26 +311,54 @@ export const ActiveCallView = () => {
     return () => sub.remove();
   }, [callActive, isMinimized, setMinimized]);
 
-  // Enter Android OS System PiP automatically when leaving app during connected video calls
+  // Keep native Android Picture-in-Picture auto-enter, aspect ratio, & RemoteActions synced with active voice/video call
   useEffect(() => {
-    if (!callActive || Platform.OS !== 'android') return;
+    if (Platform.OS !== 'android') return;
+    updateNativeCallPipState({
+      active: callActive,
+      callType,
+      isMicMuted,
+      isCameraOff,
+    });
+    return () => {
+      if (!useCallStore.getState().callActive) {
+        updateNativeCallPipState({
+          active: false,
+          callType: 'video',
+          isMicMuted: false,
+          isCameraOff: false,
+        });
+      }
+    };
+  }, [callActive, callType, isMicMuted, isCameraOff]);
 
-    const sub = AppState.addEventListener('change', (nextState) => {
-      const state = useCallStore.getState();
-      if (
-        (nextState === 'background' || nextState === 'inactive') &&
-        state.callActive &&
-        state.callType === 'video' &&
-        state.callAccepted
-      ) {
-        enterSystemPictureInPicture(9, 16);
-      } else if (nextState === 'active') {
-        setSystemPip(isInSystemPictureInPicture() || Dimensions.get('window').height < 420);
+  // Listen directly to Android MainActivity onPictureInPictureModeChanged + AppState fallback
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    setSystemPip(isInSystemPictureInPicture());
+    const unsubPip = subscribeNativePipChanged((inPip) => {
+      setSystemPip(inPip);
+    });
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        setSystemPip(isInSystemPictureInPicture());
       }
     });
+    return () => {
+      unsubPip();
+      appSub.remove();
+      setSystemPip(false);
+    };
+  }, [setSystemPip]);
 
-    return () => sub.remove();
-  }, [callActive]);
+  // Keep WebView video layout cleanly minimized during both In-App PiP and Android System PiP
+  useEffect(() => {
+    if (!callActive || Platform.OS === 'web') return;
+    const hideSelfCorner = isMinimized || isSystemPip;
+    webViewRef.current?.injectJavaScript(
+      `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setMinimized(${hideSelfCorner ? 'true' : 'false'});true;`
+    );
+  }, [callActive, isMinimized, isSystemPip]);
 
   // Auto-hide controls after 4.5s ONLY when live remote video is visible
   useEffect(() => {
@@ -338,7 +368,7 @@ export const ActiveCallView = () => {
       useNativeDriver: true,
     }).start();
 
-    if (!callActive || isVoice || callStatus !== 'connected' || isMinimized || !controlsVisible) {
+    if (!callActive || isVoice || callStatus !== 'connected' || isMinimized || isSystemPip || !controlsVisible) {
       return;
     }
 
@@ -347,7 +377,7 @@ export const ActiveCallView = () => {
     }, 4500);
 
     return () => clearTimeout(timer);
-  }, [controlsVisible, callActive, isVoice, callStatus, isMinimized, controlsOpacity, setControlsVisible]);
+  }, [controlsVisible, callActive, isVoice, callStatus, isMinimized, isSystemPip, controlsOpacity, setControlsVisible]);
 
   const injectSdkIfNeeded = () => {
     if (sdkInjectedRef.current || !webViewRef.current) return;
@@ -380,12 +410,13 @@ export const ActiveCallView = () => {
 
   if (!shouldKeepBridgeAlive) return null;
 
+  const isInAppMinimized = isMinimized && !isSystemPip;
   const participantName = targetUser?.fullName || callerName || 'User';
   const participantAvatar = targetUser?.profilePic || callerAvatar || '';
   const isConnected = callStatus === 'connected';
   const showRemoteVideo = !isVoice && remoteHasVideo && !remoteVideoMuted;
   const showFullScreenPhoto = !showRemoteVideo && !(isSwapped && !isCameraOff);
-  const showControls = (isVoice || !showRemoteVideo || controlsVisible) && !isMinimized && !systemPip;
+  const showControls = (isVoice || !showRemoteVideo || controlsVisible) && !isInAppMinimized && !isSystemPip;
   const audioOnlyMode = isVoice && isCameraOff && !showRemoteVideo;
 
   const topSubtitle = isConnected
@@ -400,7 +431,7 @@ export const ActiveCallView = () => {
 
   const containerStyle = !callActive
     ? styles.prewarmContainer
-    : isMinimized
+    : isInAppMinimized
     ? [
         styles.minimizedContainer,
         {
@@ -414,10 +445,10 @@ export const ActiveCallView = () => {
 
   return (
     <Animated.View style={containerStyle} pointerEvents={callActive ? 'box-none' : 'none'}>
-      {callActive && !isMinimized && !systemPip && <StatusBar style="light" />}
+      {callActive && !isInAppMinimized && !isSystemPip && <StatusBar style="light" />}
 
       {/* Layer 0: Full-Screen Profile Image Backdrop (shown on audio calls & before video starts) */}
-      {callActive && !isMinimized && !systemPip && (
+      {callActive && !isInAppMinimized && !isSystemPip && (
         <CallFullScreenBackdrop
           avatarUri={participantAvatar}
           name={participantName}
@@ -434,16 +465,16 @@ export const ActiveCallView = () => {
         <View
           style={[
             styles.webviewWrapper,
-            (!callActive || audioOnlyMode) && styles.hiddenAudioWebView,
+            (!callActive || audioOnlyMode || (isSystemPip && isVoice)) && styles.hiddenAudioWebView,
             callActive &&
-              isMinimized &&
+              isInAppMinimized &&
               !audioOnlyMode && {
                 borderRadius: isVoice ? 34 : 18,
                 overflow: 'hidden',
                 backgroundColor: '#0b141a',
               },
           ]}
-          pointerEvents={!callActive || isMinimized || audioOnlyMode ? 'none' : 'auto'}
+          pointerEvents={!callActive || isInAppMinimized || isSystemPip || audioOnlyMode ? 'none' : 'auto'}
         >
           <WebView<{}>
             ref={webViewRef}
@@ -472,8 +503,61 @@ export const ActiveCallView = () => {
         </View>
       )}
 
-      {/* MINIMIZED IN-APP FLOATING PIP OVERLAY */}
-      {!callActive ? null : isMinimized ? (
+      {/* SYSTEM-WIDE ANDROID PIP OR IN-APP FLOATING PIP OVERLAY */}
+      {!callActive ? null : isSystemPip ? (
+        isVoice ? (
+          <View style={styles.systemVoicePipCard}>
+            <Avatar uri={participantAvatar} size={46} />
+            <View style={styles.systemVoicePipInfo}>
+              <Text style={styles.systemVoicePipName} numberOfLines={1}>
+                {participantName}
+              </Text>
+              <View style={styles.voicePipTimerRow}>
+                <View style={styles.liveGreenDot} />
+                <Text style={styles.systemVoicePipTimer} numberOfLines={1}>
+                  {isConnected
+                    ? formatDuration(callDuration)
+                    : callStatus === 'ringing'
+                    ? 'Ringing...'
+                    : 'Calling...'}
+                </Text>
+              </View>
+            </View>
+            {isMicMuted && (
+              <View style={styles.systemPipMutePill}>
+                <MicOff size={13} color="#ffffff" />
+              </View>
+            )}
+          </View>
+        ) : (
+          <View style={styles.systemVideoPipOverlay} pointerEvents="none">
+            {!showRemoteVideo && !(isSwapped && !isCameraOff) && (
+              <View style={styles.videoPipAvatarBg}>
+                <Avatar uri={participantAvatar} size={56} />
+                <Text style={styles.systemVideoPipName} numberOfLines={1}>
+                  {participantName}
+                </Text>
+              </View>
+            )}
+            <View style={styles.systemVideoPipFooter}>
+              <View style={styles.videoPipBottomBar}>
+                <Text style={styles.videoPipTimer} numberOfLines={1}>
+                  {isConnected
+                    ? formatDuration(callDuration)
+                    : callStatus === 'ringing'
+                    ? 'Ringing'
+                    : 'Calling'}
+                </Text>
+              </View>
+              {isMicMuted && (
+                <View style={styles.systemPipMutePill}>
+                  <MicOff size={12} color="#ffffff" />
+                </View>
+              )}
+            </View>
+          </View>
+        )
+      ) : isInAppMinimized ? (
         <View style={styles.pipTouchLayer} {...panResponder.panHandlers}>
           {isVoice ? (
             <View style={styles.voicePipCard}>
@@ -517,7 +601,7 @@ export const ActiveCallView = () => {
             </View>
           )}
         </View>
-      ) : systemPip ? null : (
+      ) : (
         /* FULLSCREEN REFERENCE-INSPIRED CALL OVERLAY */
         <>
           {/* Minimal Top Corner Utilities */}
@@ -793,7 +877,61 @@ const styles = StyleSheet.create({
     color: '#00a884',
     fontSize: 11,
     fontWeight: '600',
-    fontFamily: 'monospace',
+  },
+  systemVoicePipCard: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    gap: 10,
+    backgroundColor: '#182229',
+    zIndex: 12,
+  },
+  systemVoicePipInfo: {
+    flex: 1,
+    minWidth: 0,
+  },
+  systemVoicePipName: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  systemVoicePipTimer: {
+    color: '#00a884',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  systemPipMutePill: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(239, 68, 68, 0.9)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  systemVideoPipOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    justifyContent: 'flex-end',
+    padding: 8,
+    zIndex: 12,
+  },
+  systemVideoPipName: {
+    color: '#e9edef',
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 6,
+    paddingHorizontal: 8,
+    textAlign: 'center',
+  },
+  systemVideoPipFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
   },
   miniEndBtn: {
     width: 30,
@@ -839,9 +977,8 @@ const styles = StyleSheet.create({
   },
   videoPipTimer: {
     color: '#ffffff',
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: '600',
-    fontFamily: 'monospace',
   },
   topCornerRow: {
     position: 'absolute',

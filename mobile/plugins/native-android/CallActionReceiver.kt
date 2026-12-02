@@ -7,11 +7,24 @@ import android.content.Intent
 class CallActionReceiver : BroadcastReceiver() {
   companion object {
     const val ACTION_DECLINE_CALL = "com.kavindu.chatter.ACTION_DECLINE_CALL"
+    const val ACTION_PIP_TOGGLE_MIC = "com.kavindu.chatter.ACTION_PIP_TOGGLE_MIC"
+    const val ACTION_PIP_END_CALL = "com.kavindu.chatter.ACTION_PIP_END_CALL"
   }
 
   override fun onReceive(context: Context, intent: Intent?) {
     if (intent == null) return
-    if (intent.action != ACTION_DECLINE_CALL) return
+    when (intent.action) {
+      ACTION_PIP_TOGGLE_MIC -> {
+        CallPushBridge.emitCallControlEvent("toggle_mic")
+        return
+      }
+      ACTION_PIP_END_CALL -> {
+        CallPushBridge.emitCallControlEvent("end_call")
+        return
+      }
+      ACTION_DECLINE_CALL -> Unit
+      else -> return
+    }
 
     val callerId = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_ID)?.trim().orEmpty()
     val callerName = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_NAME)?.trim().orEmpty()

@@ -426,8 +426,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             payload.isPublic === false && Array.isArray(updatedUsers)
               ? updatedUsers.filter((u: any) => String(u._id) !== uid)
               : updatedUsers;
+          const nextPeers =
+            s.conversationPeers && s.conversationPeers[uid]
+              ? { ...s.conversationPeers, [uid]: patchUser(s.conversationPeers[uid]) }
+              : s.conversationPeers;
           return {
             users: filteredUsers,
+            conversationPeers: nextPeers,
             selectedUser: patchUser(s.selectedUser),
           };
         });
@@ -475,6 +480,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     socket.on('disconnect', () => {
       set({ isSocketConnected: false });
+      try {
+        const { useChatStore } = require('./useChatStore');
+        useChatStore.setState({ typingUsers: {}, isTyping: false });
+      } catch {
+        // ignore
+      }
       if (disconnectGraceTimer) clearTimeout(disconnectGraceTimer);
       disconnectGraceTimer = setTimeout(() => {
         if (!get().isSocketConnected) {
