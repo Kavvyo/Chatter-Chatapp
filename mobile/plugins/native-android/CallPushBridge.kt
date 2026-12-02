@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
@@ -20,8 +21,18 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import org.json.JSONObject
+import java.io.OutputStreamWriter
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 data class NativeCallActionPayload(
   val action: String,
@@ -34,6 +45,7 @@ data class NativeCallActionPayload(
   val livekitUrl: String = "",
   val sentAtMs: Long = 0L,
   val callerScreenshotPrivacy: Boolean = true,
+  val signalToken: String = "",
   val timestampMs: Long = System.currentTimeMillis(),
 ) {
   fun toWritableMap(): WritableMap {
@@ -48,6 +60,7 @@ data class NativeCallActionPayload(
     map.putString("url", livekitUrl)
     map.putDouble("sentAt", sentAtMs.toDouble())
     map.putBoolean("callerScreenshotPrivacy", callerScreenshotPrivacy)
+    map.putString("signalToken", signalToken)
     map.putDouble("timestampMs", timestampMs.toDouble())
     return map
   }
@@ -57,6 +70,18 @@ data class NativeCallActionPayload(
 object CallPushBridge {
   const val CALL_NOTIFICATION_ID = 9901
   const val CALL_CHANNEL_ID = "incoming_calls_native"
+  const val PREFS_NAME = "chatter_call_prefs"
+  const val DEFAULT_API_URL = "https://chatter-chatapp-production.up.railway.app/api"
+
+  const val KEY_FULL_SCREEN_CALLS = "full_screen_calls_enabled"
+  const val KEY_MUTE_ALL_NOTIFICATIONS = "mute_all_notifications"
+  const val KEY_AUTO_CLEAR_ON_CLOSE = "auto_clear_on_close"
+  const val KEY_SERVER_API_URL = "server_api_url"
+  const val KEY_AUTH_COOKIE = "auth_cookie"
+  const val KEY_PENDING_CLEAR_BEFORE_ISO = "pending_clear_before_iso"
+  const val KEY_LAST_BACKGROUNDED_AT_MS = "last_backgrounded_at_ms"
+  const val KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS = "ignore_external_activity_until_ms"
+
   const val EXTRA_CALL_ACTION = "chatter_call_action"
   const val EXTRA_CALLER_ID = "chatter_caller_id"
   const val EXTRA_CALLER_NAME = "chatter_caller_name"
@@ -67,20 +92,23 @@ object CallPushBridge {
   const val EXTRA_CALL_URL = "chatter_call_url"
   const val EXTRA_CALL_SENT_AT = "chatter_call_sent_at"
   const val EXTRA_CALLER_SCREENSHOT_PRIVACY = "chatter_caller_screenshot_privacy"
+  const val EXTRA_CALL_SIGNAL_TOKEN = "chatter_call_signal_token"
 
   private val pendingActions = ConcurrentLinkedQueue<NativeCallActionPayload>()
+  private val activeListeners = AtomicInteger(0)
+  private val networkExecutor = Executors.newCachedThreadPool()
 
   @Volatile
   private var reactContextRef: ReactApplicationContext? = null
-
-  @Volatile
-  private var jsListenerReady: Boolean = false
 
   @Volatile
   private var lifecycleRegistered: Boolean = false
 
   @Volatile
   private var startedMainActivities: Int = 0
+
+  @Volatile
+  private var uiProcessInitialized: Boolean = false
 
   @Volatile
   var activeIncomingCallId: String? = null
@@ -103,6 +131,18 @@ object CallPushBridge {
   @Volatile
   private var lastHandledAtMs: Long = 0L
 
+  @Volatile
+  private var autoCloseHandledAtMs: Long = 0L
+
+  private fun prefs(context: Context) =
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  private fun toIsoUtc(ms: Long): String {
+    val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+    sdf.timeZone = TimeZone.getTimeZone("UTC")
+    return sdf.format(Date(ms))
+  }
+
   fun registerLifecycle(application: Application?) {
     if (application == null || lifecycleRegistered) return
     synchronized(this) {
@@ -113,13 +153,21 @@ object CallPushBridge {
         override fun onActivityStarted(activity: Activity) {
           if (activity is MainActivity) {
             startedMainActivities += 1
+            onMainActivityEnteredForeground(activity.applicationContext)
           }
         }
-        override fun onActivityResumed(activity: Activity) {}
+        override fun onActivityResumed(activity: Activity) {
+          if (activity is MainActivity) {
+            onMainActivityEnteredForeground(activity.applicationContext)
+          }
+        }
         override fun onActivityPaused(activity: Activity) {}
         override fun onActivityStopped(activity: Activity) {
           if (activity is MainActivity) {
             startedMainActivities = (startedMainActivities - 1).coerceAtLeast(0)
+            if (startedMainActivities == 0) {
+              onMainActivityEnteredBackground(activity.applicationContext)
+            }
           }
         }
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
@@ -128,12 +176,190 @@ object CallPushBridge {
     }
   }
 
+  fun markUiProcessCreated(context: Context) {
+    if (!uiProcessInitialized) {
+      uiProcessInitialized = true
+      val p = prefs(context)
+      if (p.getBoolean(KEY_AUTO_CLEAR_ON_CLOSE, false)) {
+        val lastBgMs = p.getLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
+        val ignoreUntilMs = p.getLong(KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS, 0L)
+        if (lastBgMs > 0L && lastBgMs > ignoreUntilMs) {
+          val existing = p.getString(KEY_PENDING_CLEAR_BEFORE_ISO, "").orEmpty()
+          if (existing.isEmpty()) {
+            p.edit().putString(KEY_PENDING_CLEAR_BEFORE_ISO, toIsoUtc(lastBgMs)).apply()
+          }
+          wipeLocalAsyncStorageChats(context)
+        }
+      }
+      p.edit()
+        .putLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
+        .putLong(KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS, 0L)
+        .apply()
+    }
+    ensureCloseServiceRunningIfEnabled(context)
+  }
+
+  private fun onMainActivityEnteredForeground(context: Context) {
+    prefs(context).edit()
+      .putLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
+      .putLong(KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS, 0L)
+      .apply()
+    ensureCloseServiceRunningIfEnabled(context)
+  }
+
+  private fun onMainActivityEnteredBackground(context: Context) {
+    val p = prefs(context)
+    if (p.getBoolean(KEY_AUTO_CLEAR_ON_CLOSE, false)) {
+      p.edit().putLong(KEY_LAST_BACKGROUNDED_AT_MS, System.currentTimeMillis()).apply()
+    }
+  }
+
+  fun markIgnoringExternalActivityTemporarily(context: Context, durationMs: Long = 120_000L) {
+    prefs(context).edit()
+      .putLong(KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS, System.currentTimeMillis() + durationMs)
+      .apply()
+  }
+
+  fun syncSessionConfig(
+    context: Context,
+    apiUrl: String?,
+    authCookie: String?,
+    autoClearOnClose: Boolean?,
+    muteAllNotifications: Boolean?,
+  ) {
+    val p = prefs(context)
+    val edit = p.edit()
+    if (!apiUrl.isNullOrBlank()) {
+      edit.putString(KEY_SERVER_API_URL, apiUrl.trim().trimEnd('/'))
+    }
+    if (authCookie != null) {
+      edit.putString(KEY_AUTH_COOKIE, authCookie)
+    }
+    if (autoClearOnClose != null) {
+      edit.putBoolean(KEY_AUTO_CLEAR_ON_CLOSE, autoClearOnClose)
+      if (!autoClearOnClose) {
+        edit.putString(KEY_PENDING_CLEAR_BEFORE_ISO, "")
+        edit.putLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
+      }
+    }
+    if (muteAllNotifications != null) {
+      edit.putBoolean(KEY_MUTE_ALL_NOTIFICATIONS, muteAllNotifications)
+    }
+    edit.apply()
+
+    if (muteAllNotifications == true) {
+      try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancelAll()
+      } catch (_: Throwable) {
+      }
+      dismissIncomingCall(context, null)
+    }
+
+    if (autoClearOnClose == true && !authCookie.isNullOrBlank()) {
+      ensureCloseServiceRunningIfEnabled(context)
+    } else if (autoClearOnClose == false) {
+      try {
+        context.stopService(Intent(context, AppCloseCleanupService::class.java))
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun ensureCloseServiceRunningIfEnabled(context: Context) {
+    val p = prefs(context)
+    val enabled = p.getBoolean(KEY_AUTO_CLEAR_ON_CLOSE, false)
+    val hasAuth = !p.getString(KEY_AUTH_COOKIE, "").isNullOrBlank()
+    if (enabled && hasAuth) {
+      try {
+        context.startService(Intent(context, AppCloseCleanupService::class.java))
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun handleAppCloseCleanup(context: Context) {
+    val p = prefs(context)
+    if (!p.getBoolean(KEY_AUTO_CLEAR_ON_CLOSE, false)) return
+
+    val now = System.currentTimeMillis()
+    if (now - autoCloseHandledAtMs < 1500L) return
+    autoCloseHandledAtMs = now
+
+    val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
+      ?: DEFAULT_API_URL
+    val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
+    val cutoffIso = toIsoUtc(now)
+
+    p.edit()
+      .putString(KEY_PENDING_CLEAR_BEFORE_ISO, cutoffIso)
+      .putLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
+      .apply()
+
+    wipeLocalAsyncStorageChats(context)
+
+    if (authCookie.isBlank()) return
+
+    networkExecutor.execute {
+      try {
+        val endpoint = "$apiUrl/messages/clear-all"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          connectTimeout = 6000
+          readTimeout = 6000
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("Cookie", authCookie)
+        }
+        val body = JSONObject().put("before", cutoffIso).toString()
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+          writer.write(body)
+        }
+        val code = conn.responseCode
+        conn.disconnect()
+        if (code in 200..299) {
+          // Keep pending_clear_before_iso so JS also wipes any in-memory/file state cleanly if alive,
+          // JS will clear pending_clear_before_iso once consumed
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun wipeLocalAsyncStorageChats(context: Context) {
+    try {
+      val dbFile = context.applicationContext.getDatabasePath("RKStorage")
+      if (!dbFile.exists()) return
+      val db = SQLiteDatabase.openDatabase(
+        dbFile.absolutePath,
+        null,
+        SQLiteDatabase.OPEN_READWRITE
+      )
+      db.use {
+        it.execSQL(
+          "DELETE FROM catalystLocalStorage WHERE key LIKE 'chatter_cache_%_chat_%' OR key LIKE 'chatter_cache_%_unread' OR key LIKE 'chatter_cache_%_sticker_outbox'"
+        )
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun consumePendingAutoClearBeforeIso(context: Context): String {
+    val p = prefs(context)
+    val value = p.getString(KEY_PENDING_CLEAR_BEFORE_ISO, "").orEmpty()
+    if (value.isNotEmpty()) {
+      p.edit().putString(KEY_PENDING_CLEAR_BEFORE_ISO, "").apply()
+    }
+    return value
+  }
+
+  fun isNotificationsMuted(context: Context): Boolean =
+    prefs(context).getBoolean(KEY_MUTE_ALL_NOTIFICATIONS, false)
+
   fun isMainActivityInForeground(): Boolean = startedMainActivities > 0
 
-  fun isFullScreenCallsEnabled(context: Context): Boolean {
-    val prefs = context.getSharedPreferences("chatter_call_prefs", Context.MODE_PRIVATE)
-    return prefs.getBoolean("full_screen_calls_enabled", true)
-  }
+  fun isFullScreenCallsEnabled(context: Context): Boolean =
+    prefs(context).getBoolean(KEY_FULL_SCREEN_CALLS, true)
 
   fun setActiveIncomingActivity(activity: IncomingCallActivity?) {
     activeIncomingActivityRef = activity?.let { WeakReference(it) }
@@ -149,36 +375,100 @@ object CallPushBridge {
     reactContextRef = context
   }
 
-  fun setListenerReady(ready: Boolean) {
-    jsListenerReady = ready
+  fun onJsListenerAdded() {
+    activeListeners.incrementAndGet()
+  }
+
+  fun onJsListenerRemoved(count: Int) {
+    activeListeners.updateAndGet { cur -> (cur - count).coerceAtLeast(0) }
+  }
+
+  private fun isJsListenerReady(): Boolean = activeListeners.get() > 0
+
+  fun markAcceptInitiated() {
+    lastAcceptActionAtMs = System.currentTimeMillis()
   }
 
   fun shouldBypassInitialBiometricLock(): Boolean {
     val now = System.currentTimeMillis()
-    if (now - lastAcceptActionAtMs in 0..8000L) return true
+    if (now - lastAcceptActionAtMs in 0..12_000L) return true
     return pendingActions.any { it.action == "accept" && now - it.timestampMs <= 75_000L }
   }
 
+  fun stageAcceptedCall(payload: NativeCallActionPayload) {
+    lastAcceptActionAtMs = System.currentTimeMillis()
+    val sig = "${payload.action}:${payload.callerId}:${payload.callId}"
+    pendingActions.removeAll { "${it.action}:${it.callerId}:${it.callId}" == sig }
+    pendingActions.add(payload)
+  }
+
   fun consumePendingCallActions(): WritableArray {
-    jsListenerReady = true
+    if (activeListeners.get() <= 0) {
+      activeListeners.set(1)
+    }
     val arr = Arguments.createArray()
     val now = System.currentTimeMillis()
     while (true) {
       val item = pendingActions.poll() ?: break
-      // Ignore stale call actions older than 75 seconds on cold restart
-      if (now - item.timestampMs <= 75_000L) {
+      val sig = "${item.action}:${item.callerId}:${item.callId}"
+      val alreadyDispatched = sig == lastHandledSignature && now - lastHandledAtMs < 5000L
+      if (!alreadyDispatched && now - item.timestampMs <= 75_000L) {
+        lastHandledSignature = sig
+        lastHandledAtMs = now
         arr.pushMap(item.toWritableMap())
       }
     }
     return arr
   }
 
+  fun sendNativeCallSignal(
+    context: Context,
+    action: String,
+    callerId: String,
+    callId: String,
+    signalToken: String = "",
+  ) {
+    if (callerId.isBlank()) return
+    val p = prefs(context)
+    val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
+      ?: DEFAULT_API_URL
+    val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
+    if (signalToken.isBlank() && authCookie.isBlank()) return
+
+    networkExecutor.execute {
+      try {
+        val conn = (URL("$apiUrl/livekit/signal").openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          connectTimeout = 5000
+          readTimeout = 5000
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
+          if (authCookie.isNotBlank()) {
+            setRequestProperty("Cookie", authCookie)
+          }
+        }
+        val body = JSONObject().apply {
+          put("action", action)
+          put("callerId", callerId)
+          put("roomName", callId)
+          if (signalToken.isNotBlank()) put("signalToken", signalToken)
+        }.toString()
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+          writer.write(body)
+        }
+        conn.responseCode
+        conn.disconnect()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   fun emitIncomingCallToJs(payload: NativeCallActionPayload): Boolean {
     val ctx = reactContextRef ?: return false
-    if (!jsListenerReady || !ctx.hasActiveReactInstance()) return false
+    if (!isJsListenerReady() || !ctx.hasActiveReactInstance()) return false
     ctx.runOnUiQueueThread {
       try {
-        if (jsListenerReady && ctx.hasActiveReactInstance()) {
+        if (isJsListenerReady() && ctx.hasActiveReactInstance()) {
           ctx
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
             .emit("onNativeIncomingCall", payload.toWritableMap())
@@ -200,15 +490,15 @@ object CallPushBridge {
     livekitUrl: String = "",
     sentAtMs: Long = 0L,
     callerScreenshotPrivacy: Boolean = true,
+    signalToken: String = "",
   ) {
-    if (callerId.isEmpty()) return
+    if (callerId.isEmpty() || isNotificationsMuted(context)) return
 
     val resolvedType = if (callType == "audio" || callType == "voice") "voice" else "video"
     val resolvedName = callerName.ifBlank { "Incoming Caller" }
     val resolvedCallId = callId.ifBlank { callerId }
     val now = System.currentTimeMillis()
 
-    // Deduplicate when both Socket.IO and FCM deliver the same room invitation
     if (resolvedCallId == lastShownCallId && now - lastShownAtMs < 15_000L) {
       return
     }
@@ -233,6 +523,7 @@ object CallPushBridge {
       putExtra(EXTRA_CALL_URL, livekitUrl)
       putExtra(EXTRA_CALL_SENT_AT, sentAtMs)
       putExtra(EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
+      putExtra(EXTRA_CALL_SIGNAL_TOKEN, signalToken)
     }
 
     val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -240,6 +531,7 @@ object CallPushBridge {
 
     val acceptIntent = Intent(context, MainActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
         Intent.FLAG_ACTIVITY_SINGLE_TOP or
         Intent.FLAG_ACTIVITY_CLEAR_TOP
       putExtra(EXTRA_CALL_ACTION, "accept")
@@ -252,6 +544,7 @@ object CallPushBridge {
       putExtra(EXTRA_CALL_URL, livekitUrl)
       putExtra(EXTRA_CALL_SENT_AT, sentAtMs)
       putExtra(EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
+      putExtra(EXTRA_CALL_SIGNAL_TOKEN, signalToken)
     }
     val acceptPi = PendingIntent.getActivity(context, 9902, acceptIntent, piFlags)
 
@@ -262,10 +555,11 @@ object CallPushBridge {
       putExtra(EXTRA_CALLER_AVATAR, callerAvatar)
       putExtra(EXTRA_CALL_TYPE, resolvedType)
       putExtra(EXTRA_CALL_ID, callId)
+      putExtra(EXTRA_CALL_SIGNAL_TOKEN, signalToken)
     }
     val declinePi = PendingIntent.getBroadcast(context, 9903, declineIntent, piFlags)
 
-    val subtitle = if (resolvedType == "voice") "Incoming voice call…" else "Incoming video call…"
+    val subtitle = if (resolvedType == "voice") "Chatter Audio..." else "Chatter Video..."
     val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }
       ?: android.R.drawable.sym_call_incoming
 
@@ -293,8 +587,6 @@ object CallPushBridge {
     }
     nm.notify(CALL_NOTIFICATION_ID, notification)
 
-    // Over unlocked third-party apps on Android 10+, OS turns fullScreenIntent into a top banner
-    // unless Display Over Other Apps (SYSTEM_ALERT_WINDOW) is granted and we start the Activity directly.
     val canDirectLaunchOverApps =
       Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
     if (fullScreenEnabled && canDirectLaunchOverApps) {
@@ -331,7 +623,7 @@ object CallPushBridge {
     nm.createNotificationChannel(channel)
   }
 
-  fun dismissIncomingCall(context: Context, callId: String? = null) {
+  fun cancelNotificationOnly(context: Context, callId: String? = null) {
     val activeId = activeIncomingCallId
     if (!callId.isNullOrBlank() && !activeId.isNullOrBlank() && callId != activeId) {
       return
@@ -345,18 +637,19 @@ object CallPushBridge {
       nm.cancel(CALL_NOTIFICATION_ID)
     } catch (_: Throwable) {
     }
+  }
+
+  fun dismissIncomingCall(context: Context, callId: String? = null) {
+    val activeId = activeIncomingCallId
+    if (!callId.isNullOrBlank() && !activeId.isNullOrBlank() && callId != activeId) {
+      return
+    }
+    cancelNotificationOnly(context, callId)
     try {
       val act = activeIncomingActivityRef?.get()
       if (act != null && !act.isFinishing && !act.isDestroyed) {
         act.runOnUiThread {
-          try {
-            act.finishAndRemoveTaskSafely()
-          } catch (_: Throwable) {
-            try {
-              act.finish()
-            } catch (_: Throwable) {
-            }
-          }
+          act.finishAndRemoveTaskSafely()
         }
       }
     } catch (_: Throwable) {
@@ -369,17 +662,18 @@ object CallPushBridge {
     if (sig == lastHandledSignature && now - lastHandledAtMs < 3500L) {
       return
     }
-    lastHandledSignature = sig
-    lastHandledAtMs = now
     if (payload.action == "accept") {
       lastAcceptActionAtMs = now
     }
 
     val ctx = reactContextRef
-    if (jsListenerReady && ctx != null && ctx.hasActiveReactInstance()) {
+    if (isJsListenerReady() && ctx != null && ctx.hasActiveReactInstance()) {
+      lastHandledSignature = sig
+      lastHandledAtMs = now
+      pendingActions.removeAll { "${it.action}:${it.callerId}:${it.callId}" == sig }
       ctx.runOnUiQueueThread {
         try {
-          if (jsListenerReady && ctx.hasActiveReactInstance()) {
+          if (isJsListenerReady() && ctx.hasActiveReactInstance()) {
             ctx
               .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
               .emit("onNativeCallAction", payload.toWritableMap())
@@ -393,8 +687,7 @@ object CallPushBridge {
         }
       }
     } else if (payload.action == "accept") {
-      // Only queue "accept" across cold start so an old "decline" doesn't fire later
-      pendingActions.add(payload)
+      stageAcceptedCall(payload)
     }
   }
 
@@ -406,7 +699,7 @@ object CallPushBridge {
     val callerId = intent.getStringExtra(EXTRA_CALLER_ID)?.trim().orEmpty()
     if (callerId.isEmpty()) return
 
-    val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)?.trim().orEmpty().ifEmpty { "Unknown" }
+    val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)?.trim().orEmpty().ifEmpty { "Incoming Caller" }
     val callerAvatar = intent.getStringExtra(EXTRA_CALLER_AVATAR)?.trim().orEmpty()
     val callType = intent.getStringExtra(EXTRA_CALL_TYPE)?.trim().orEmpty().ifEmpty { "video" }
     val callId = intent.getStringExtra(EXTRA_CALL_ID)?.trim().orEmpty()
@@ -414,6 +707,7 @@ object CallPushBridge {
     val livekitUrl = intent.getStringExtra(EXTRA_CALL_URL)?.trim().orEmpty()
     val sentAtMs = intent.getLongExtra(EXTRA_CALL_SENT_AT, 0L)
     val callerScreenshotPrivacy = intent.getBooleanExtra(EXTRA_CALLER_SCREENSHOT_PRIVACY, true)
+    val signalToken = intent.getStringExtra(EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
 
     intent.removeExtra(EXTRA_CALL_ACTION)
     dismissIncomingCall(context, callId.ifEmpty { null })
@@ -430,6 +724,7 @@ object CallPushBridge {
         livekitUrl = livekitUrl,
         sentAtMs = sentAtMs,
         callerScreenshotPrivacy = callerScreenshotPrivacy,
+        signalToken = signalToken,
       )
     )
   }

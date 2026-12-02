@@ -19,6 +19,7 @@ import { useChatStore } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
+import { markExternalActivityOpen } from '../../lib/callPush';
 import { StickerPicker } from './StickerPicker';
 
 export const PENDING_PICKER_CHAT_KEY = 'chatter_pending_image_chat_id';
@@ -126,6 +127,7 @@ export const MessageInput: React.FC = () => {
       if (selectedUser?._id) {
         await AsyncStorage.setItem(PENDING_PICKER_CHAT_KEY, selectedUser._id).catch(() => {});
       }
+      markExternalActivityOpen(120_000);
 
       const options: ImagePicker.ImagePickerOptions = {
         mediaTypes: ['images'],

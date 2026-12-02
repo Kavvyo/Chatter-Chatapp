@@ -11,6 +11,8 @@ export function cacheUserPrivacy(userDoc) {
     hideActiveStatus: Boolean(userDoc.hideActiveStatus),
     hideLastSeen: Boolean(userDoc.hideLastSeen),
     isPublic: userDoc.isPublic !== false,
+    hideEmail: Boolean(userDoc.hideEmail),
+    muteAllNotifications: Boolean(userDoc.muteAllNotifications),
   };
   privacyCache.set(uid, entry);
   return entry;
@@ -23,6 +25,8 @@ export async function getUserPrivacy(userId) {
       hideActiveStatus: false,
       hideLastSeen: false,
       isPublic: true,
+      hideEmail: false,
+      muteAllNotifications: false,
     };
   }
   const uid = userId.toString();
@@ -31,7 +35,7 @@ export async function getUserPrivacy(userId) {
 
   try {
     const doc = await User.findById(uid)
-      .select("screenshotPrivacy hideActiveStatus hideLastSeen isPublic")
+      .select("screenshotPrivacy hideActiveStatus hideLastSeen isPublic hideEmail muteAllNotifications")
       .lean();
     if (doc) return cacheUserPrivacy(doc);
   } catch {
@@ -43,10 +47,12 @@ export async function getUserPrivacy(userId) {
     hideActiveStatus: false,
     hideLastSeen: false,
     isPublic: true,
+    hideEmail: false,
+    muteAllNotifications: false,
   };
 }
 
-export function sanitizeUserForPeer(userDoc) {
+export function sanitizeUserForPeer(userDoc, { isSelf = false } = {}) {
   if (!userDoc) return null;
   const plain = typeof userDoc.toObject === "function" ? userDoc.toObject() : { ...userDoc };
   cacheUserPrivacy(plain);
@@ -56,13 +62,23 @@ export function sanitizeUserForPeer(userDoc) {
   delete plain.otpExpires;
   delete plain.expoPushToken;
 
-  if (plain.hideLastSeen) {
+  if (!isSelf && plain.hideLastSeen) {
     plain.lastSeen = null;
   }
+  if (!isSelf && plain.hideEmail) {
+    plain.email = "";
+  }
+  if (!isSelf) {
+    delete plain.muteAllNotifications;
+  } else {
+    plain.muteAllNotifications = Boolean(plain.muteAllNotifications);
+  }
+
   plain.screenshotPrivacy = plain.screenshotPrivacy !== false;
   plain.hideActiveStatus = Boolean(plain.hideActiveStatus);
   plain.hideLastSeen = Boolean(plain.hideLastSeen);
   plain.isPublic = plain.isPublic !== false;
+  plain.hideEmail = Boolean(plain.hideEmail);
   return plain;
 }
 

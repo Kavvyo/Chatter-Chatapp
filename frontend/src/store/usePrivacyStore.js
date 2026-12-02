@@ -23,6 +23,12 @@ function loadInitialSettings() {
           typeof parsed?.hideLastSeen === "boolean" ? parsed.hideLastSeen : false,
         isPublic:
           typeof parsed?.isPublic === "boolean" ? parsed.isPublic : true,
+        hideEmail:
+          typeof parsed?.hideEmail === "boolean" ? parsed.hideEmail : false,
+        muteAllNotifications:
+          typeof parsed?.muteAllNotifications === "boolean"
+            ? parsed.muteAllNotifications
+            : false,
         appTitle:
           typeof parsed?.appTitle === "string" && parsed.appTitle.trim()
             ? parsed.appTitle.trim()
@@ -39,6 +45,8 @@ function loadInitialSettings() {
     hideActiveStatus: false,
     hideLastSeen: false,
     isPublic: true,
+    hideEmail: false,
+    muteAllNotifications: false,
     appTitle: "Chatter",
     appIconUrl: "",
   };
@@ -53,6 +61,8 @@ function persistSettings(state) {
         hideActiveStatus: state.hideActiveStatus,
         hideLastSeen: state.hideLastSeen,
         isPublic: state.isPublic,
+        hideEmail: state.hideEmail,
+        muteAllNotifications: state.muteAllNotifications,
         appTitle: state.appTitle,
         appIconUrl: state.appIconUrl,
       })
@@ -86,6 +96,8 @@ export const usePrivacyStore = create((set, get) => ({
   hideActiveStatus: initial.hideActiveStatus,
   hideLastSeen: initial.hideLastSeen,
   isPublic: initial.isPublic,
+  hideEmail: initial.hideEmail,
+  muteAllNotifications: initial.muteAllNotifications,
   appTitle: initial.appTitle,
   appIconUrl: initial.appIconUrl,
   peerScreenshotPrivacy: {},
@@ -105,6 +117,12 @@ export const usePrivacyStore = create((set, get) => ({
     }
     if (typeof user.isPublic === "boolean") {
       patch.isPublic = user.isPublic;
+    }
+    if (typeof user.hideEmail === "boolean") {
+      patch.hideEmail = user.hideEmail;
+    }
+    if (typeof user.muteAllNotifications === "boolean") {
+      patch.muteAllNotifications = user.muteAllNotifications;
     }
     if (Object.keys(patch).length > 0) {
       set(patch);
@@ -155,6 +173,20 @@ export const usePrivacyStore = create((set, get) => ({
     set({ isPublic: value });
     persistSettings(get());
     await get().updateServerPrivacy({ isPublic: value });
+  },
+
+  setHideEmail: async (enabled) => {
+    const value = Boolean(enabled);
+    set({ hideEmail: value });
+    persistSettings(get());
+    await get().updateServerPrivacy({ hideEmail: value });
+  },
+
+  setMuteAllNotifications: async (enabled) => {
+    const value = Boolean(enabled);
+    set({ muteAllNotifications: value });
+    persistSettings(get());
+    await get().updateServerPrivacy({ muteAllNotifications: value });
   },
 
   setWebBranding: ({ appTitle, appIconUrl }) => {

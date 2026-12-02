@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { THEMES } from "../constants";
 import { useThemeStore } from "../store/useThemeStore";
 import { usePrivacyStore } from "../store/usePrivacyStore";
-import { Clock, EyeOff, Send, ShieldCheck, UserX, X } from "lucide-react";
+import { BellOff, Clock, EyeOff, Mail, Send, ShieldCheck, UserX, X } from "lucide-react";
 
 const PREVIEW_MESSAGES = [
   { id: 1, content: "Hey! How's it going?", isSent: false },
@@ -87,6 +87,10 @@ const SettingsPage = () => {
     setHideLastSeen,
     isPublic,
     setIsPublic,
+    hideEmail,
+    setHideEmail,
+    muteAllNotifications,
+    setMuteAllNotifications,
     appTitle,
     appIconUrl,
     setWebBranding,
@@ -117,6 +121,14 @@ const SettingsPage = () => {
 
           <div className="space-y-2.5">
             <PrivacyToggleRow
+              icon={<BellOff className="size-5" />}
+              title="Turn Off All Notifications"
+              badgeText={muteAllNotifications ? "Muted" : "Active"}
+              checked={muteAllNotifications}
+              description="Silence all message and incoming call push notifications & ring alerts across devices."
+              onChange={setMuteAllNotifications}
+            />
+            <PrivacyToggleRow
               icon={<ShieldCheck className="size-5" />}
               title="Screenshot Protection"
               badgeText={protectScreenshots ? "Protected" : "Off"}
@@ -139,6 +151,14 @@ const SettingsPage = () => {
               checked={hideLastSeen}
               description="Hide your last active timestamp from others."
               onChange={setHideLastSeen}
+            />
+            <PrivacyToggleRow
+              icon={<Mail className="size-5" />}
+              title="Hide Email"
+              badgeText={hideEmail ? "Hidden" : "Visible"}
+              checked={hideEmail}
+              description="Hide your email address from other people."
+              onChange={setHideEmail}
             />
             <PrivacyToggleRow
               icon={<UserX className="size-5" />}

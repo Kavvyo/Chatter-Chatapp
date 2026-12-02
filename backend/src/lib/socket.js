@@ -1,6 +1,7 @@
 import { Server } from 'socket.io';
 import http from 'http';
 import express from 'express';
+import jwt from 'jsonwebtoken';
 import { AccessToken } from 'livekit-server-sdk';
 import User from '../models/user.model.js';
 import { sendCallCancelledPush, sendIncomingCallPush, sendMissedCallPush, sendNewMessagePush } from './pushNotifications.js';
@@ -78,6 +79,59 @@ const io = new Server(server, {
 const userSocketsMap = new Map();
 // Track active offline pushed calls so hangup converts notification to "Missed call"
 const pendingPushedCalls = new Map();
+
+function createCallSignalToken(callerId, calleeId, roomName) {
+    try {
+        const secret = process.env.JWT_SECRET;
+        if (!secret) return "";
+        return jwt.sign(
+            {
+                type: "call_signal",
+                callerId: callerId.toString(),
+                calleeId: calleeId.toString(),
+                roomName: roomName.toString(),
+            },
+            secret,
+            { expiresIn: "5m" }
+        );
+    } catch {
+        return "";
+    }
+}
+
+export function dismissPendingCallPush(callerUid, calleeUid) {
+    if (!callerUid || !calleeUid) return null;
+    const pushKey = `${callerUid.toString()}:${calleeUid.toString()}`;
+    const pushedCall = pendingPushedCalls.get(pushKey);
+    if (!pushedCall) return null;
+    pendingPushedCalls.delete(pushKey);
+    sendCallCancelledPush(pushedCall);
+    return pushedCall;
+}
+
+export function handleCallSignalAction({ callerId, calleeId, roomName, action }) {
+    if (!callerId || !calleeId || !action) return false;
+    const cId = callerId.toString();
+    const tId = calleeId.toString();
+
+    dismissPendingCallPush(cId, tId);
+
+    if (action === "accept") {
+        io.to(cId).emit("callAccepted", { roomName: roomName || "" });
+        io.to(tId).emit("callHandledElsewhere");
+        return true;
+    }
+    if (action === "decline") {
+        io.to(cId).emit("callRejected");
+        io.to(tId).emit("callHandledElsewhere");
+        return true;
+    }
+    if (action === "busy") {
+        io.to(cId).emit("userBusy");
+        return true;
+    }
+    return false;
+}
 
 export function getReciverSocketId(userId) {
     if (!userId) return null;
@@ -182,10 +236,10 @@ io.on("connection", (socket) => {
             if (!isTargetOnline) {
                 Promise.all([
                     User.findById(senderId).select("fullName profilePic").lean(),
-                    User.findById(targetId).select("expoPushToken").lean(),
+                    User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
                 ])
                     .then(([sender, target]) => {
-                        if (target?.expoPushToken) {
+                        if (target?.expoPushToken && !target?.muteAllNotifications) {
                             sendNewMessagePush({
                                 expoPushToken: target.expoPushToken,
                                 senderId,
@@ -270,10 +324,10 @@ io.on("connection", (socket) => {
             if (result?.ok && !isTargetOnline && targetId && senderId) {
                 Promise.all([
                     User.findById(senderId).select("fullName profilePic").lean(),
-                    User.findById(targetId).select("expoPushToken").lean(),
+                    User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
                 ])
                     .then(([sender, target]) => {
-                        if (target?.expoPushToken) {
+                        if (target?.expoPushToken && !target?.muteAllNotifications) {
                             sendNewMessagePush({
                                 expoPushToken: target.expoPushToken,
                                 senderId,
@@ -362,11 +416,14 @@ io.on("connection", (socket) => {
         const isOnline = userSocketsMap.has(targetId) && userSocketsMap.get(targetId).size > 0;
         let targetUserDoc = null;
         try {
-            targetUserDoc = await User.findById(targetId).select("expoPushToken screenshotPrivacy").lean();
+            targetUserDoc = await User.findById(targetId)
+                .select("expoPushToken screenshotPrivacy muteAllNotifications")
+                .lean();
         } catch {
             targetUserDoc = null;
         }
-        const targetPushToken = targetUserDoc?.expoPushToken || "";
+        const targetMuted = Boolean(targetUserDoc?.muteAllNotifications);
+        const targetPushToken = targetMuted ? "" : (targetUserDoc?.expoPushToken || "");
         const targetScreenshotPrivacy = targetUserDoc
             ? targetUserDoc.screenshotPrivacy !== false
             : (await getUserPrivacy(targetId)).screenshotPrivacy !== false;
@@ -384,8 +441,9 @@ io.on("connection", (socket) => {
             getUserPrivacy(callerId),
         ]);
         const callerScreenshotPrivacy = callerPrivacy?.screenshotPrivacy !== false;
+        const signalToken = createCallSignalToken(callerId, targetId, roomName);
 
-        // Notify any online devices/tabs immediately via Socket.IO
+        // Notify any online devices/tabs immediately via Socket.IO (unless receiver muted all notifications while not in app)
         if (isOnline) {
             socket.to(targetId).emit("incomingCall", {
                 roomName,
@@ -394,13 +452,13 @@ io.on("connection", (socket) => {
                 avatar,
                 callType: callType || "video",
                 callerScreenshotPrivacy,
+                ...(signalToken ? { signalToken } : {}),
                 token: receiverAuth?.token || null,
                 url: receiverAuth?.url || null,
             });
         }
 
-        // Always dispatch high-priority data-only FCM push when token exists so backgrounded,
-        // locked, or killed devices still launch the full-screen incoming call screen.
+        // Dispatch high-priority data-only FCM push when token exists and notifications are enabled
         if (targetPushToken) {
             const pushKey = `${callerId}:${targetId}`;
             pendingPushedCalls.set(pushKey, {
@@ -423,6 +481,7 @@ io.on("connection", (socket) => {
                 receiverToken: receiverAuth?.token || null,
                 livekitUrl: receiverAuth?.url || null,
                 callerScreenshotPrivacy,
+                signalToken,
             });
         }
 
@@ -436,16 +495,6 @@ io.on("connection", (socket) => {
             });
         }
     });
-
-    const dismissPendingCallPush = (callerUid, calleeUid) => {
-        if (!callerUid || !calleeUid) return null;
-        const pushKey = `${callerUid.toString()}:${calleeUid.toString()}`;
-        const pushedCall = pendingPushedCalls.get(pushKey);
-        if (!pushedCall) return null;
-        pendingPushedCalls.delete(pushKey);
-        sendCallCancelledPush(pushedCall);
-        return pushedCall;
-    };
 
     socket.on("answerCall", ({ to, roomName }) => {
         dismissPendingCallPush(to, socket.userId);

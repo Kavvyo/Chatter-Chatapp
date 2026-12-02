@@ -28,12 +28,16 @@ import {
   BookOpen,
   DownloadCloud,
   RefreshCw,
+  BellOff,
+  Mail,
+  Trash2,
 } from 'lucide-react-native';
 import { THEMES, ThemeColors } from '../../constants/themes';
 import { useThemeStore } from '../../store/useThemeStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useToastStore } from '../../store/useToastStore';
 import { useUpdateStore } from '../../store/useUpdateStore';
+import { markExternalActivityOpen } from '../../lib/callPush';
 import {
   AppLauncherPresetId,
   authenticateBiometricsAsync,
@@ -120,6 +124,12 @@ export default function SettingsTab() {
     setHideLastSeen,
     isPublic,
     setIsPublic,
+    hideEmail,
+    setHideEmail,
+    autoClearChatsOnClose,
+    setAutoClearChatsOnClose,
+    muteAllNotifications,
+    setMuteAllNotifications,
     appPreset,
     setAppPreset,
   } = usePrivacyStore();
@@ -229,6 +239,48 @@ export default function SettingsTab() {
     );
   };
 
+  const handleToggleHideEmail = async (nextValue: boolean) => {
+    await setHideEmail(nextValue);
+    showToast(
+      nextValue ? 'Your email address is now hidden from others' : 'Your email address is visible',
+      'info'
+    );
+  };
+
+  const handleToggleMuteAllNotifications = async (nextValue: boolean) => {
+    await setMuteAllNotifications(nextValue);
+    showToast(
+      nextValue
+        ? 'All message and call notifications are turned off'
+        : 'Message and call notifications enabled',
+      'info'
+    );
+  };
+
+  const handleToggleAutoClearChats = async (nextValue: boolean) => {
+    if (!nextValue) {
+      await setAutoClearChatsOnClose(false);
+      showToast('Auto-clear chats on app close turned off', 'info');
+      return;
+    }
+
+    Alert.alert(
+      'Auto-Clear Chats on Close',
+      'Whenever you close Chatter, all cloud and device chat messages will be automatically deleted. Enable this feature?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Enable',
+          style: 'destructive',
+          onPress: async () => {
+            await setAutoClearChatsOnClose(true);
+            showToast('Chats will auto-clear whenever you close Chatter', 'success');
+          },
+        },
+      ]
+    );
+  };
+
   const handleSelectAppPreset = (presetId: AppLauncherPresetId, label: string) => {
     if (presetId === appPreset) return;
     Alert.alert(
@@ -254,6 +306,59 @@ export default function SettingsTab() {
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+        {/* Notifications Card */}
+        <View style={styles.sectionHeader}>
+          <Text style={[styles.sectionTitle, { color: theme.baseContent }]}>Notifications</Text>
+          <Text style={[styles.subtitle, { color: theme.baseContentMuted }]}>
+            Control message and incoming call alerts across this account
+          </Text>
+        </View>
+
+        <View
+          style={[
+            styles.privacyCard,
+            { backgroundColor: theme.base200, borderColor: theme.base300 },
+          ]}
+        >
+          <View style={styles.privacyRow}>
+            <View
+              style={[
+                styles.privacyIconWrap,
+                { backgroundColor: muteAllNotifications ? theme.error + '1f' : theme.primary + '1f' },
+              ]}
+            >
+              <BellOff size={20} color={muteAllNotifications ? theme.error : theme.primary} />
+            </View>
+            <View style={styles.privacyTextWrap}>
+              <Text style={[styles.privacyTitle, { color: theme.baseContent }]}>
+                Turn Off All Notifications
+              </Text>
+              <Text style={[styles.privacyDesc, { color: theme.baseContentMuted }]}>
+                Silence all message notifications and incoming call alerts & popups.
+              </Text>
+            </View>
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={() => handleToggleMuteAllNotifications(!muteAllNotifications)}
+              style={[
+                styles.updateCheckBtn,
+                {
+                  backgroundColor: muteAllNotifications ? theme.error : theme.base300,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.updateCheckText,
+                  { color: muteAllNotifications ? '#ffffff' : theme.baseContent },
+                ]}
+              >
+                {muteAllNotifications ? 'Muted' : 'Turn Off'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
         {/* Privacy & Calls */}
         <View style={styles.sectionHeader}>
           <Text style={[styles.sectionTitle, { color: theme.baseContent }]}>Privacy & Calls</Text>
@@ -303,7 +408,10 @@ export default function SettingsTab() {
               {fullScreenCallsEnabled && !hasFullScreenPermission && (
                 <TouchableOpacity
                   activeOpacity={0.8}
-                  onPress={() => openFullScreenIntentSettings()}
+                  onPress={() => {
+                    markExternalActivityOpen(120_000);
+                    openFullScreenIntentSettings();
+                  }}
                   style={[
                     styles.permissionBanner,
                     { backgroundColor: '#f59e0b22', borderColor: '#f59e0b66' },
@@ -317,7 +425,10 @@ export default function SettingsTab() {
               {fullScreenCallsEnabled && !hasOverlayPermission && (
                 <TouchableOpacity
                   activeOpacity={0.8}
-                  onPress={() => openOverlaySettings()}
+                  onPress={() => {
+                    markExternalActivityOpen(120_000);
+                    openOverlaySettings();
+                  }}
                   style={[
                     styles.permissionBanner,
                     { backgroundColor: '#f59e0b22', borderColor: '#f59e0b66' },
@@ -352,6 +463,16 @@ export default function SettingsTab() {
           />
 
           <SettingToggleRow
+            icon={<Mail size={20} color={theme.primary} />}
+            title="Hide Email"
+            description="Hide your email address from other users in Find People & Friends."
+            value={hideEmail}
+            onValueChange={handleToggleHideEmail}
+            theme={theme}
+            showDivider
+          />
+
+          <SettingToggleRow
             icon={<UserX size={20} color={theme.primary} />}
             title="Hide from Find People"
             description="Keep yourself hidden from public search & Find People (friends unaffected)."
@@ -360,6 +481,18 @@ export default function SettingsTab() {
             theme={theme}
             showDivider
           />
+
+          {Platform.OS === 'android' && (
+            <SettingToggleRow
+              icon={<Trash2 size={20} color={autoClearChatsOnClose ? theme.error : theme.primary} />}
+              title="Auto-Clear Chats on Close"
+              description="Automatically clear all cloud and device chats when closing Chatter."
+              value={autoClearChatsOnClose}
+              onValueChange={handleToggleAutoClearChats}
+              theme={theme}
+              showDivider
+            />
+          )}
         </View>
 
         {/* Launcher Icon & Name Presets */}

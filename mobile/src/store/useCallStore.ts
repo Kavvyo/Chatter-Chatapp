@@ -1,4 +1,4 @@
-import { AppState, Linking } from 'react-native';
+import { AppState, Linking, Platform } from 'react-native';
 import { create } from 'zustand';
 import { Socket } from 'socket.io-client';
 import { useAuthStore } from './useAuthStore';
@@ -13,6 +13,7 @@ import {
   stopCallAudio,
 } from '../lib/callAudio';
 import {
+  areNotificationsMuted,
   presentIncomingCallLocalNotification,
   dismissIncomingCallNotifications,
 } from '../lib/notifications';
@@ -59,6 +60,7 @@ interface CallState {
   roomName: string | null;
   preparedToken: string | null;
   preparedUrl: string | null;
+  pendingSignalToken: string | null;
   remoteHasVideo: boolean;
   remoteVideoMuted: boolean;
   remoteAudioMuted: boolean;
@@ -116,6 +118,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   roomName: null,
   preparedToken: null,
   preparedUrl: null,
+  pendingSignalToken: null,
   remoteHasVideo: false,
   remoteVideoMuted: false,
   remoteAudioMuted: false,
@@ -299,8 +302,13 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
 
       const isBackgrounded = AppState.currentState !== 'active';
+      const mutedAll = areNotificationsMuted();
+      if (isBackgrounded && mutedAll) {
+        return;
+      }
+
       let showedNativeFullScreen = false;
-      if (isBackgrounded) {
+      if (isBackgrounded && !mutedAll) {
         showedNativeFullScreen = showNativeIncomingCallUi({
           callerId: String(data.from || ''),
           callerName: data.name || 'Incoming Caller',
@@ -309,6 +317,7 @@ export const useCallStore = create<CallState>((set, get) => ({
           callId: data.roomName || '',
           token: data.token || '',
           url: data.url || '',
+          signalToken: data.signalToken || '',
           sentAt: Date.now(),
           callerScreenshotPrivacy:
             typeof data.callerScreenshotPrivacy === 'boolean'
@@ -320,7 +329,7 @@ export const useCallStore = create<CallState>((set, get) => ({
         }
       }
 
-      if (!isBackgrounded || !showedNativeFullScreen) {
+      if (!mutedAll && (!isBackgrounded || !showedNativeFullScreen)) {
         playRingtone();
       }
 
@@ -329,6 +338,7 @@ export const useCallStore = create<CallState>((set, get) => ({
         roomName: data.roomName,
         preparedToken: data.token || null,
         preparedUrl: data.url || null,
+        pendingSignalToken: data.signalToken || null,
         caller: data.from,
         callerName: data.name || 'Incoming Caller',
         callerAvatar: data.avatar || '',
@@ -398,6 +408,7 @@ export const useCallStore = create<CallState>((set, get) => ({
           roomName: null,
           preparedToken: null,
           preparedUrl: null,
+          pendingSignalToken: null,
           caller: null,
           callerName: '',
           callerAvatar: '',
@@ -569,8 +580,8 @@ export const useCallStore = create<CallState>((set, get) => ({
   receivePushCall: async (data, autoAccept = false) => {
     if (!data?.roomName || !data?.from) return;
 
-    // Ignore stale call pushes older than 50s
-    if (data.sentAt && Date.now() - Number(data.sentAt) > 50_000) {
+    // Ignore stale unaccepted call pushes older than 90s; never drop an explicit user accept action
+    if (!autoAccept && data.sentAt && Date.now() - Number(data.sentAt) > 90_000) {
       dismissIncomingCallNotifications();
       useToastStore.getState().showToast('Missed call from ' + (data.name || 'User'), 'info');
       return;
@@ -597,6 +608,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       roomName: data.roomName,
       preparedToken: data.token || null,
       preparedUrl: data.url || null,
+      pendingSignalToken: data.signalToken || null,
       caller: data.from,
       callerName: data.name || 'Incoming Caller',
       callerAvatar: data.avatar || '',
@@ -614,7 +626,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (autoAccept) {
       await get().answerCall();
-    } else {
+    } else if (!areNotificationsMuted()) {
       playRingtone();
     }
   },
@@ -623,10 +635,28 @@ export const useCallStore = create<CallState>((set, get) => ({
     stopCallSounds();
     dismissIncomingCallNotifications();
 
-    const { roomName, caller, callType, preparedToken, preparedUrl } = get();
+    const { roomName, caller, callType, preparedToken, preparedUrl, pendingSignalToken } = get();
     if (!roomName) return;
 
     const socket = useAuthStore.getState().socket;
+
+    // Wait briefly if launched from overlay before MainActivity reaches active state so permission dialog attaches cleanly
+    if (Platform.OS === 'android' && AppState.currentState !== 'active') {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          sub.remove();
+          resolve();
+        };
+        const sub = AppState.addEventListener('change', (s) => {
+          if (s === 'active') finish();
+        });
+        const timer = setTimeout(finish, 750);
+      });
+    }
 
     // 1. Request required system permissions on incoming call accept
     const perm = await requestCallPermissions(callType);
@@ -661,12 +691,24 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (socket?.connected) {
       socket.emit('answerCall', { to: caller, roomName });
-    } else if (socket) {
-      socket.once('connect', () => {
-        if (get().callActive && get().roomName === roomName) {
-          socket.emit('answerCall', { to: caller, roomName });
-        }
-      });
+    } else {
+      if (caller) {
+        axiosInstance
+          .post('/livekit/signal', {
+            action: 'accept',
+            callerId: caller,
+            roomName,
+            ...(pendingSignalToken ? { signalToken: pendingSignalToken } : {}),
+          })
+          .catch(() => {});
+      }
+      if (socket) {
+        socket.once('connect', () => {
+          if (get().callActive && get().roomName === roomName) {
+            socket.emit('answerCall', { to: caller, roomName });
+          }
+        });
+      }
     }
 
     // Ensure LiveKit token & URL are present (duration timer begins once media track connects)
@@ -678,6 +720,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     dismissIncomingCallNotifications();
 
     const targetCaller = callerIdOverride || get().caller;
+    const { roomName, pendingSignalToken } = get();
     const socket = useAuthStore.getState().socket;
 
     if (targetCaller) {
@@ -685,6 +728,19 @@ export const useCallStore = create<CallState>((set, get) => ({
         socket.emit('rejectCall', { to: targetCaller });
       } else {
         set({ pendingDeclineCallerId: targetCaller });
+        axiosInstance
+          .post('/livekit/signal', {
+            action: 'decline',
+            callerId: targetCaller,
+            roomName: roomName || '',
+            ...(pendingSignalToken ? { signalToken: pendingSignalToken } : {}),
+          })
+          .then(() => {
+            if (get().pendingDeclineCallerId === targetCaller) {
+              set({ pendingDeclineCallerId: null });
+            }
+          })
+          .catch(() => {});
       }
     }
 
@@ -693,6 +749,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       roomName: null,
       preparedToken: null,
       preparedUrl: null,
+      pendingSignalToken: null,
       caller: null,
       callerName: '',
       callerAvatar: '',
@@ -742,6 +799,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       roomName: null,
       preparedToken: null,
       preparedUrl: null,
+      pendingSignalToken: null,
       remoteHasVideo: false,
       remoteVideoMuted: false,
       remoteAudioMuted: false,

@@ -42,6 +42,45 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun syncSessionConfig(data: ReadableMap) {
+    try {
+      val apiUrl = if (data.hasKey("apiUrl") && !data.isNull("apiUrl")) data.getString("apiUrl") else null
+      val authCookie = if (data.hasKey("authCookie") && !data.isNull("authCookie")) data.getString("authCookie") else null
+      val autoClearOnClose = if (data.hasKey("autoClearOnClose") && !data.isNull("autoClearOnClose")) data.getBoolean("autoClearOnClose") else null
+      val muteAllNotifications = if (data.hasKey("muteAllNotifications") && !data.isNull("muteAllNotifications")) data.getBoolean("muteAllNotifications") else null
+      CallPushBridge.syncSessionConfig(
+        context = reactContext,
+        apiUrl = apiUrl,
+        authCookie = authCookie,
+        autoClearOnClose = autoClearOnClose,
+        muteAllNotifications = muteAllNotifications,
+      )
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun consumePendingAutoClearBefore(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.consumePendingAutoClearBeforeIso(reactContext))
+    } catch (_: Throwable) {
+      promise.resolve("")
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun markExternalActivityOpen(durationMs: Double) {
+    try {
+      val safeMs = if (durationMs > 0) durationMs.toLong() else 120_000L
+      CallPushBridge.markIgnoringExternalActivityTemporarily(reactContext, safeMs)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun showIncomingCallUi(data: ReadableMap) {
     try {
       val callerId = if (data.hasKey("callerId") && !data.isNull("callerId")) data.getString("callerId").orEmpty() else ""
@@ -52,6 +91,7 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
       val callId = if (data.hasKey("callId") && !data.isNull("callId")) data.getString("callId").orEmpty() else ""
       val token = if (data.hasKey("token") && !data.isNull("token")) data.getString("token").orEmpty() else ""
       val livekitUrl = if (data.hasKey("url") && !data.isNull("url")) data.getString("url").orEmpty() else ""
+      val signalToken = if (data.hasKey("signalToken") && !data.isNull("signalToken")) data.getString("signalToken").orEmpty() else ""
       val sentAtMs = if (data.hasKey("sentAt") && !data.isNull("sentAt")) data.getDouble("sentAt").toLong() else System.currentTimeMillis()
       val callerPrivacy = if (data.hasKey("callerScreenshotPrivacy") && !data.isNull("callerScreenshotPrivacy")) {
         data.getBoolean("callerScreenshotPrivacy")
@@ -70,6 +110,7 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
         livekitUrl = livekitUrl,
         sentAtMs = sentAtMs,
         callerScreenshotPrivacy = callerPrivacy,
+        signalToken = signalToken,
       )
     } catch (_: Throwable) {
     }
@@ -85,7 +126,7 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
   @DoNotStrip
   fun addListener(eventName: String) {
     if (eventName == "onNativeCallAction" || eventName == "onNativeIncomingCall") {
-      CallPushBridge.setListenerReady(true)
+      CallPushBridge.onJsListenerAdded()
     }
   }
 
@@ -93,7 +134,7 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
   @DoNotStrip
   fun removeListeners(count: Int) {
     if (count > 0) {
-      CallPushBridge.setListenerReady(false)
+      CallPushBridge.onJsListenerRemoved(count)
     }
   }
 }

@@ -90,6 +90,7 @@ export default function ChatConversationScreen() {
       unreadEvaluatedRef.current = false;
       lastNewestKeyRef.current = null;
       setFirstUnreadId(null);
+      useChatStore.getState().purgeExpiredLocalMessages();
       getMessages(id);
     }
 
@@ -99,6 +100,24 @@ export default function ChatConversationScreen() {
       }
     };
   }, [id]);
+
+  // Live timer: expire disappearing messages promptly right on schedule while viewing chat
+  useEffect(() => {
+    let earliestMs = Infinity;
+    for (const msg of messages) {
+      if (!msg.expiresAt) continue;
+      const ms = new Date(msg.expiresAt).getTime();
+      if (!Number.isNaN(ms) && ms < earliestMs) {
+        earliestMs = ms;
+      }
+    }
+    if (!Number.isFinite(earliestMs)) return undefined;
+    const delayMs = Math.max(250, Math.min(earliestMs - Date.now() + 300, 60 * 60 * 1000));
+    const timer = setTimeout(() => {
+      useChatStore.getState().purgeExpiredLocalMessages();
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [messages]);
 
   // Capture the first unread message on initial 1st view only, then mark as read
   useEffect(() => {

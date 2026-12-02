@@ -80,3 +80,11 @@ export const hasStoredAuthCookie = async (): Promise<boolean> => {
   }
   return Boolean(storedCookie);
 };
+
+export const getStoredAuthCookie = async (): Promise<string | null> => {
+  if (Platform.OS === 'web') return null;
+  if (!storedCookie) {
+    storedCookie = await safeGetStorage('auth_cookie');
+  }
+  return storedCookie;
+};

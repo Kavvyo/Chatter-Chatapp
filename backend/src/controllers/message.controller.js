@@ -14,10 +14,15 @@ import {
     getDisappearDurationMs,
     setDisappearCache,
     cancelPendingForConversation,
+    cancelPendingForUser,
 } from "../lib/messageService.js";
 import ConversationClear, { getConversationPairKey } from "../models/conversationClear.model.js";
 import ConversationSetting, { ALLOWED_DISAPPEAR_DURATIONS_MS } from "../models/conversationSetting.model.js";
-import { cleanupPendingStickersForPair, relayOrQueueSticker } from "../lib/stickerRelay.js";
+import {
+    cleanupPendingStickersForPair,
+    cleanupPendingStickersForUser,
+    relayOrQueueSticker,
+} from "../lib/stickerRelay.js";
 import { sendNewMessagePush } from "../lib/pushNotifications.js";
 import { getUserPrivacy, sanitizeUserForPeer } from "../lib/privacy.js";
 
@@ -203,10 +208,10 @@ export const sendMessages = async (req, res) => {
             io.to(reciverSocketId).emit("newMessage", wire);
         } else if (req.user) {
             User.findById(receiverId)
-                .select("expoPushToken")
+                .select("expoPushToken muteAllNotifications")
                 .lean()
                 .then((target) => {
-                    if (target?.expoPushToken) {
+                    if (target?.expoPushToken && !target?.muteAllNotifications) {
                         sendNewMessagePush({
                             expoPushToken: target.expoPushToken,
                             senderId,
@@ -265,10 +270,10 @@ export const sendStickerHttp = async (req, res) => {
 
         if (result?.ok && !isTargetOnline && req.user) {
             User.findById(targetId)
-                .select("expoPushToken")
+                .select("expoPushToken muteAllNotifications")
                 .lean()
                 .then((target) => {
-                    if (target?.expoPushToken) {
+                    if (target?.expoPushToken && !target?.muteAllNotifications) {
                         sendNewMessagePush({
                             expoPushToken: target.expoPushToken,
                             senderId,
@@ -349,6 +354,100 @@ export const deleteAllMessages = async (req, res) => {
         res.status(500).json({ message: "Internal Server Error" });
     }
 }
+
+export const deleteAllUserConversations = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const myIdStr = myId.toString();
+        const rawBefore = req.query?.before || req.body?.before;
+        const parsedBefore = rawBefore ? new Date(rawBefore) : null;
+        const beforeDate =
+            parsedBefore && !Number.isNaN(parsedBefore.getTime()) ? parsedBefore : null;
+
+        const now = new Date();
+        const clearedAt =
+            beforeDate && beforeDate.getTime() < now.getTime() ? beforeDate : now;
+        const clearedAtIso = clearedAt.toISOString();
+
+        const msgFilter = {
+            $or: [{ senderId: myId }, { receiverId: myId }],
+            ...(beforeDate ? { createdAt: { $lte: beforeDate } } : {}),
+        };
+
+        const inFlightIds = cancelPendingForUser(myId);
+
+        const [msgPeers, friendships, stickerPeers] = await Promise.all([
+            Message.find(msgFilter).select("senderId receiverId").lean(),
+            Friendship.find({
+                $or: [{ requester: myId }, { recipient: myId }],
+                status: "accepted",
+            })
+                .select("requester recipient")
+                .lean(),
+            cleanupPendingStickersForUser(myId, beforeDate),
+        ]);
+
+        const peerIdSet = new Set();
+        for (const m of msgPeers) {
+            const s = m.senderId?.toString();
+            const r = m.receiverId?.toString();
+            if (s && s !== myIdStr) peerIdSet.add(s);
+            if (r && r !== myIdStr) peerIdSet.add(r);
+        }
+        for (const f of friendships) {
+            const reqId = f.requester?.toString();
+            const recId = f.recipient?.toString();
+            if (reqId && reqId !== myIdStr) peerIdSet.add(reqId);
+            if (recId && recId !== myIdStr) peerIdSet.add(recId);
+        }
+        for (const sp of stickerPeers) {
+            if (sp && sp !== myIdStr) peerIdSet.add(sp);
+        }
+
+        const peerIds = Array.from(peerIdSet);
+
+        await Promise.all([
+            Message.deleteMany(msgFilter),
+            ...peerIds.map((peerId) => {
+                const pairKey = getConversationPairKey(myId, peerId);
+                return ConversationClear.findOneAndUpdate(
+                    { participantsKey: pairKey },
+                    {
+                        $set: {
+                            participants: [myId, peerId],
+                            clearedBy: myId,
+                        },
+                        $max: { clearedAt },
+                    },
+                    { upsert: true, new: true }
+                );
+            }),
+        ]);
+
+        if (inFlightIds.length > 0) {
+            setTimeout(() => {
+                Message.deleteMany({ _id: { $in: inFlightIds } }).catch(() => {});
+            }, 500);
+        }
+
+        for (const peerId of peerIds) {
+            io.to(peerId).emit("conversationCleared", {
+                peerId: myIdStr,
+                clearedBy: myIdStr,
+                clearedAt: clearedAtIso,
+            });
+        }
+        io.to(myIdStr).emit("allConversationsCleared", {
+            clearedAt: clearedAtIso,
+            peerIds,
+        });
+
+        res.status(200).json({ ok: true, clearedAt: clearedAtIso, clearedPeers: peerIds.length });
+    } catch (error) {
+        console.log("Error clearing all user conversations:", error.message);
+        res.status(500).json({ ok: false, message: "Internal Server Error" });
+    }
+};
 
 export const unreadCounts = async (req, res) => {
 

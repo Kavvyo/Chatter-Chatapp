@@ -5,6 +5,7 @@ import {
   playNativeOutgoingRingback,
   stopNativeRinging,
 } from './callAudio';
+import { areNotificationsMuted } from './notifications';
 
 let vibrationActive = false;
 
@@ -13,6 +14,7 @@ let vibrationActive = false;
  */
 export async function playRingtone() {
   await stopCallSounds();
+  if (areNotificationsMuted()) return;
 
   playNativeIncomingRingtone();
   try {

@@ -16,6 +16,7 @@ const NATIVE_KOTLIN_FILES = [
   'ChatterFirebaseMessagingService.kt',
   'CallPushPackage.kt',
   'AppUpdaterModule.kt',
+  'AppCloseCleanupService.kt',
 ];
 
 const FILE_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
@@ -123,6 +124,22 @@ function ensureFcmService(application) {
   }
 }
 
+function ensureAppCloseService(application) {
+  application.service = application.service || [];
+  const name = '.AppCloseCleanupService';
+  let entry = application.service.find((item) => item?.$?.['android:name'] === name);
+  const serviceAttrs = {
+    'android:name': name,
+    'android:exported': 'false',
+    'android:stopWithTask': 'false',
+  };
+  if (!entry) {
+    application.service.push({ $: serviceAttrs });
+  } else {
+    entry.$ = { ...entry.$, ...serviceAttrs };
+  }
+}
+
 /**
  * Finds the matching closing brace '}' for the opening brace at `openIdx`,
  * skipping Groovy/Java comments and quoted strings.
@@ -205,6 +222,7 @@ module.exports = function withCallSupport(config) {
 
     ensureApkFileProvider(application);
     ensureFcmService(application);
+    ensureAppCloseService(application);
 
     return cfg;
   });
@@ -308,12 +326,30 @@ module.exports = function withCallSupport(config) {
       if (contents.includes('StickerIntentHandler.handleIntent(this, intent)')) {
         contents = contents.replace(
           /(super\.onCreate\(null\)\s*\n\s*StickerIntentHandler\.handleIntent\(this, intent\))/,
-          '$1\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.handleCallIntent(this, intent)'
+          '$1\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       } else {
         contents = contents.replace(
           'super.onCreate(null)',
-          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.handleCallIntent(this, intent)'
+          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
+        );
+      }
+    } else if (!contents.includes('CallPushBridge.markUiProcessCreated(this)')) {
+      contents = contents.replace(
+        'CallPushBridge.registerLifecycle(application)',
+        'CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)'
+      );
+    }
+    if (!contents.includes('CallPushBridge.handleAppCloseCleanup(')) {
+      if (contents.includes('override fun onDestroy(')) {
+        contents = contents.replace(
+          /(override fun onDestroy\([^\)]*\)\s*\{)/,
+          '$1\n    if (isFinishing && !isChangingConfigurations) {\n      CallPushBridge.handleAppCloseCleanup(applicationContext)\n    }'
+        );
+      } else {
+        contents = contents.replace(
+          'override fun getMainComponentName(): String = "main"',
+          'override fun onDestroy() {\n    if (isFinishing && !isChangingConfigurations) {\n      CallPushBridge.handleAppCloseCleanup(applicationContext)\n    }\n    super.onDestroy()\n  }\n\n  override fun getMainComponentName(): String = "main"'
         );
       }
     }

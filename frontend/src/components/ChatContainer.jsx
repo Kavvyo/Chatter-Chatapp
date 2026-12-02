@@ -101,8 +101,26 @@ function ChatContainer() {
   useEffect(() => {
     initialLoadDone.current = false;
     mountTimeRef.current = Date.now();
+    useChatStore.getState().purgeExpiredLocalMessages();
     getMessages(selectedUser._id);
   }, [selectedUser._id, getMessages]);
+
+  useEffect(() => {
+    let earliestMs = Infinity;
+    for (const msg of messages) {
+      if (!msg.expiresAt) continue;
+      const ms = new Date(msg.expiresAt).getTime();
+      if (!Number.isNaN(ms) && ms < earliestMs) {
+        earliestMs = ms;
+      }
+    }
+    if (!Number.isFinite(earliestMs)) return undefined;
+    const delayMs = Math.max(250, Math.min(earliestMs - Date.now() + 300, 60 * 60 * 1000));
+    const timer = setTimeout(() => {
+      useChatStore.getState().purgeExpiredLocalMessages();
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [messages]);
 
   useEffect(() => {
     if (messageEndRef.current) {

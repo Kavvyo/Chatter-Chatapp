@@ -7,6 +7,10 @@ import org.json.JSONObject
 class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
 
   override fun onMessageReceived(remoteMessage: RemoteMessage) {
+    if (CallPushBridge.isNotificationsMuted(applicationContext)) {
+      return
+    }
+
     val payload = extractPayloadMap(remoteMessage.data)
     val type = payload["type"].orEmpty()
 
@@ -19,7 +23,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
     if (type == "incoming_call") {
       val callerId = payload["from"]?.ifEmpty { null } ?: payload["callerId"].orEmpty()
       val sentAtMs = payload["sentAt"]?.toLongOrNull() ?: 0L
-      val isStale = sentAtMs > 0L && System.currentTimeMillis() - sentAtMs > 50_000L
+      val isStale = sentAtMs > 0L && System.currentTimeMillis() - sentAtMs > 90_000L
       if (callerId.isNotEmpty() && !isStale) {
         val callerName = (payload["name"]?.ifEmpty { null } ?: payload["callerName"].orEmpty())
           .ifEmpty { "Incoming Caller" }
@@ -28,11 +32,11 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
         val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"].orEmpty()
         val token = payload["token"].orEmpty()
         val livekitUrl = payload["url"].orEmpty()
+        val signalToken = payload["signalToken"].orEmpty()
         val callerPrivacyRaw = payload["callerScreenshotPrivacy"]?.lowercase()
         val callerScreenshotPrivacy = callerPrivacyRaw != "false" && callerPrivacyRaw != "0"
 
         if (CallPushBridge.isMainActivityInForeground()) {
-          // If socket briefly stalled while app is foregrounded, pass directly to JS modal
           CallPushBridge.emitIncomingCallToJs(
             NativeCallActionPayload(
               action = "ring",
@@ -45,6 +49,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
               livekitUrl = livekitUrl,
               sentAtMs = sentAtMs,
               callerScreenshotPrivacy = callerScreenshotPrivacy,
+              signalToken = signalToken,
             )
           )
           return
@@ -61,6 +66,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
           livekitUrl = livekitUrl,
           sentAtMs = sentAtMs,
           callerScreenshotPrivacy = callerScreenshotPrivacy,
+          signalToken = signalToken,
         )
         return
       }

@@ -1,10 +1,12 @@
 import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { io, Socket } from 'socket.io-client';
-import { axiosInstance, clearAuthCookie, hasStoredAuthCookie } from '../lib/axios';
-import { BASE_URL } from '../lib/config';
+import { axiosInstance, clearAuthCookie, getStoredAuthCookie, hasStoredAuthCookie } from '../lib/axios';
+import { API_URL, BASE_URL } from '../lib/config';
+import { consumePendingAutoClearBefore, syncNativeSessionConfig } from '../lib/callPush';
 import { clearSyncedPushToken, registerAndSyncPushToken } from '../lib/notifications';
 import {
+  clearAllChatDataCaches,
   clearCachedAuthUser,
   clearUserDataCaches,
   getCachedAuthUser,
@@ -19,6 +21,12 @@ export interface AuthUser {
   isVerified: boolean;
   lastSeen?: string | null;
   createdAt?: string;
+  screenshotPrivacy?: boolean;
+  hideActiveStatus?: boolean;
+  hideLastSeen?: boolean;
+  isPublic?: boolean;
+  hideEmail?: boolean;
+  muteAllNotifications?: boolean;
 }
 
 interface AuthState {
@@ -106,14 +114,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   checkAuth: async () => {
     let hydratedFromCache = false;
+    let pendingAutoClearBefore = '';
 
     try {
+      pendingAutoClearBefore = await consumePendingAutoClearBefore();
       const [hasCookie, cachedUser] = await Promise.all([
         hasStoredAuthCookie(),
         getCachedAuthUser<AuthUser>(),
       ]);
 
       if (hasCookie && cachedUser?._id) {
+        if (pendingAutoClearBefore) {
+          await clearAllChatDataCaches(cachedUser._id, pendingAutoClearBefore);
+        }
         hydratedFromCache = true;
         set({ authUser: cachedUser, isCheckingAuth: false });
         hydrateDataStores(cachedUser._id);
@@ -126,11 +139,31 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       const res = await axiosInstance.get('/auth/check');
       const freshUser = res.data as AuthUser;
+      if (pendingAutoClearBefore && freshUser?._id) {
+        await clearAllChatDataCaches(freshUser._id, pendingAutoClearBefore);
+        axiosInstance
+          .post('/messages/clear-all', { before: pendingAutoClearBefore })
+          .catch(() => {});
+        try {
+          const { useChatStore } = require('./useChatStore');
+          useChatStore.getState().clearAllChatsLocal(pendingAutoClearBefore);
+        } catch {
+          // ignore
+        }
+      }
       set({ authUser: freshUser, isCheckingAuth: false });
       await setCachedAuthUser(freshUser);
       try {
         const { usePrivacyStore } = require('./usePrivacyStore');
-        usePrivacyStore.getState().syncFromAuthUser(freshUser);
+        const privStore = usePrivacyStore.getState();
+        privStore.syncFromAuthUser(freshUser);
+        const cookie = await getStoredAuthCookie();
+        syncNativeSessionConfig({
+          apiUrl: API_URL,
+          authCookie: cookie || '',
+          autoClearOnClose: usePrivacyStore.getState().autoClearChatsOnClose,
+          muteAllNotifications: usePrivacyStore.getState().muteAllNotifications,
+        });
       } catch {
         // ignore
       }
@@ -197,6 +230,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } finally {
       await clearAuthCookie();
       await clearCachedAuthUser();
+      syncNativeSessionConfig({
+        authCookie: '',
+        autoClearOnClose: false,
+      });
       if (userId) {
         await clearUserDataCaches(userId);
       }
@@ -333,6 +370,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             ? { hideLastSeen: payload.hideLastSeen }
             : {}),
           ...(typeof payload.isPublic === 'boolean' ? { isPublic: payload.isPublic } : {}),
+          ...(typeof payload.hideEmail === 'boolean' ? { hideEmail: payload.hideEmail } : {}),
         };
         set({ authUser: updatedAuth });
         try {
@@ -376,6 +414,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
               : {}),
             ...(payload.hideLastSeen ? { lastSeen: null } : {}),
             ...(typeof payload.isPublic === 'boolean' ? { isPublic: payload.isPublic } : {}),
+            ...(typeof payload.hideEmail === 'boolean' ? { hideEmail: payload.hideEmail } : {}),
+            ...(payload.hideEmail === true ? { email: '' } : {}),
           };
         };
 
@@ -396,6 +436,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         useFriendsStore.setState((s: any) => ({
           friends: Array.isArray(s.friends) ? s.friends.map(patchUser) : s.friends,
         }));
+
+        if (payload.hideEmail === false && (!currentAuth || String(currentAuth._id) !== uid)) {
+          useChatStore.getState().getUsers(true);
+          useFriendsStore.getState().getFriends(true);
+        }
 
         const { useCallStore } = require('./useCallStore');
         useCallStore.setState((s: any) => ({

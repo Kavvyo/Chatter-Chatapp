@@ -5,14 +5,6 @@ import { checkAreFriends } from "./friendshipCache.js";
 // Base64 expansion adds ~33%, so 2.6M chars covers up to ~1.9 MB binary stickers cleanly.
 export const MAX_STICKER_BASE64_CHARS = 2_600_000;
 
-function detectStickerDataUri(base64Str) {
-  if (typeof base64Str !== "string" || !base64Str) return null;
-  if (base64Str.startsWith("data:")) return base64Str;
-  // iVBORw0KGgo = PNG magic bytes in base64; default to WebP otherwise
-  const mime = base64Str.startsWith("iVBORw") ? "image/png" : "image/webp";
-  return `data:${mime};base64,${base64Str}`;
-}
-
 async function destroyCloudinarySticker(publicId) {
   if (!publicId) return;
   try {
@@ -26,7 +18,7 @@ async function destroyCloudinarySticker(publicId) {
 }
 
 /**
- * Deletes one pending sticker record + its temporary Cloudinary asset once delivered or seen.
+ * Deletes one pending sticker record + any legacy Cloudinary asset once delivered or seen.
  */
 export async function acknowledgePendingSticker(messageId) {
   if (!messageId) return;
@@ -41,7 +33,7 @@ export async function acknowledgePendingSticker(messageId) {
 }
 
 /**
- * Deletes any pending stickers and Cloudinary assets for a cleared conversation.
+ * Deletes any pending stickers and legacy Cloudinary assets for a cleared conversation.
  */
 export async function cleanupPendingStickersForPair(userA, userB) {
   if (!userA || !userB) return;
@@ -66,8 +58,42 @@ export async function cleanupPendingStickersForPair(userA, userB) {
 }
 
 /**
- * Relays a sticker immediately over P2P when recipient is connected, or temporarily stores
- * undelivered stickers on Cloudinary (linked in PendingSticker) until delivered/seen.
+ * Deletes all pending stickers involving a user (used for auto-clear on app close).
+ */
+export async function cleanupPendingStickersForUser(userId, beforeDate = null) {
+  if (!userId) return [];
+  const uid = userId.toString();
+  try {
+    const filter = {
+      $or: [{ from: userId }, { to: userId }],
+      ...(beforeDate ? { createdAt: { $lte: beforeDate } } : {}),
+    };
+    const docs = await PendingSticker.find(filter).select("_id from to cloudinaryPublicId").lean();
+    if (docs.length === 0) return [];
+
+    const peerIds = new Set();
+    for (const doc of docs) {
+      const f = doc.from?.toString();
+      const t = doc.to?.toString();
+      if (f && f !== uid) peerIds.add(f);
+      if (t && t !== uid) peerIds.add(t);
+    }
+
+    await PendingSticker.deleteMany({ _id: { $in: docs.map((d) => d._id) } });
+    const withCloud = docs.filter((d) => d.cloudinaryPublicId);
+    if (withCloud.length > 0) {
+      await Promise.all(withCloud.map((d) => destroyCloudinarySticker(d.cloudinaryPublicId)));
+    }
+    return Array.from(peerIds);
+  } catch (err) {
+    console.warn("Failed to clean user pending stickers:", err?.message || err);
+    return [];
+  }
+}
+
+/**
+ * Relays a sticker immediately over P2P when recipient is connected, or queues directly
+ * in MongoDB PendingSticker (zero blocking Cloudinary upload!) until delivered/seen.
  */
 export async function relayOrQueueSticker({
   senderId,
@@ -104,7 +130,8 @@ export async function relayOrQueueSticker({
   const cleanId = messageId.toString();
   const cleanHash = stickerHash.toString();
   const hasBase64 = typeof dataBase64 === "string" && dataBase64.length > 0;
-  const expiresIso = expiresAt ? new Date(expiresAt).toISOString() : null;
+  const expiresDate = expiresAt ? new Date(expiresAt) : null;
+  const expiresIso = expiresDate ? expiresDate.toISOString() : null;
 
   const wireSticker = {
     _id: cleanId,
@@ -139,27 +166,8 @@ export async function relayOrQueueSticker({
     };
   }
 
-  // Recipient offline: upload temporarily to Cloudinary instead of bloating MongoDB
-  let stickerUrl = null;
-  let cloudinaryPublicId = null;
-  let storedBase64 = null;
-
-  if (hasBase64) {
-    const dataUri = detectStickerDataUri(dataBase64);
-    try {
-      const upload = await cloudinary.uploader.upload(dataUri, {
-        folder: "chatter_pending_stickers",
-        resource_type: "image",
-      });
-      stickerUrl = upload.secure_url || null;
-      cloudinaryPublicId = upload.public_id || null;
-    } catch (uploadErr) {
-      console.warn("Cloudinary pending sticker fallback failed, keeping inline payload:", uploadErr?.message || uploadErr);
-      storedBase64 = dataBase64;
-    }
-  }
-
-  await PendingSticker.updateOne(
+  // Queue inline directly in PendingSticker (background persistence avoids Cloudinary upload & download round-trips)
+  PendingSticker.updateOne(
     { messageId: cleanId },
     {
       $setOnInsert: {
@@ -170,14 +178,17 @@ export async function relayOrQueueSticker({
         isAnimated: Boolean(isAnimated),
         width: width || 512,
         height: height || 512,
-        dataBase64: storedBase64,
-        stickerUrl,
-        cloudinaryPublicId,
+        dataBase64: hasBase64 ? dataBase64 : null,
+        stickerUrl: null,
+        cloudinaryPublicId: null,
+        expiresAt: expiresDate,
         clientCreatedAt: createdIso,
       },
     },
     { upsert: true }
-  );
+  ).catch((err) => {
+    console.warn("Failed to queue offline pending sticker:", err?.message || err);
+  });
 
   return {
     status: 200,
@@ -191,8 +202,7 @@ export async function relayOrQueueSticker({
 }
 
 /**
- * Emits queued Cloudinary-backed stickers when recipient reconnects; asset deletion happens
- * cleanly as soon as the recipient confirms download/seen via stickerDelivered or stickerRead.
+ * Emits queued stickers directly when recipient reconnects and prunes expired items.
  */
 export async function flushPendingStickersForUser(userId, io) {
   if (!userId || !io) return;
@@ -201,8 +211,20 @@ export async function flushPendingStickersForUser(userId, io) {
     const queued = await PendingSticker.find({ to: uid }).sort({ createdAt: 1 }).limit(40).lean();
     if (!queued.length) return;
 
-    const legacyIdsWithoutCloudinary = [];
+    const nowMs = Date.now();
+    const expiredIds = [];
+    const idsWithoutCloudinary = [];
+
     for (const item of queued) {
+      if (item.expiresAt && new Date(item.expiresAt).getTime() <= nowMs) {
+        expiredIds.push(item._id);
+        if (item.cloudinaryPublicId) {
+          destroyCloudinarySticker(item.cloudinaryPublicId);
+        }
+        continue;
+      }
+
+      const expIso = item.expiresAt ? new Date(item.expiresAt).toISOString() : null;
       io.to(uid).emit("newSticker", {
         _id: item.messageId,
         senderId: item.from.toString(),
@@ -214,16 +236,18 @@ export async function flushPendingStickersForUser(userId, io) {
         height: item.height || 512,
         ...(item.stickerUrl ? { stickerUrl: item.stickerUrl } : {}),
         ...(item.dataBase64 ? { dataBase64: item.dataBase64 } : {}),
+        ...(expIso ? { expiresAt: expIso } : {}),
         createdAt: item.clientCreatedAt || item.createdAt?.toISOString() || new Date().toISOString(),
       });
 
       if (!item.cloudinaryPublicId) {
-        legacyIdsWithoutCloudinary.push(item._id);
+        idsWithoutCloudinary.push(item._id);
       }
     }
 
-    if (legacyIdsWithoutCloudinary.length > 0) {
-      await PendingSticker.deleteMany({ _id: { $in: legacyIdsWithoutCloudinary } });
+    const toDelete = [...expiredIds, ...idsWithoutCloudinary];
+    if (toDelete.length > 0) {
+      await PendingSticker.deleteMany({ _id: { $in: toDelete } });
     }
   } catch (err) {
     console.warn("Failed to flush pending stickers for user:", err?.message || err);

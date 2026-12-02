@@ -92,6 +92,23 @@ export function cancelPendingForConversation(userA, userB) {
   return cancelledIds;
 }
 
+export function cancelPendingForUser(userId) {
+  const u = userId.toString();
+  const cancelledIds = [];
+
+  for (const [key, doc] of pendingDocs.entries()) {
+    const s = doc.senderId?.toString();
+    const r = doc.receiverId?.toString();
+    if (s === u || r === u) {
+      doc._cancelled = true;
+      cancelledIds.push(doc._id);
+      pendingDocs.delete(key);
+    }
+  }
+
+  return cancelledIds;
+}
+
 export function persistMessageInBackground(doc) {
   if (doc._cancelled) return;
   const docKey = doc._id.toString();

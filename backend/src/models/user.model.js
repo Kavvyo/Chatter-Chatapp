@@ -52,6 +52,14 @@ const userSchema = new mongoose.Schema(
             type: Boolean,
             default: true,
         },
+        hideEmail: {
+            type: Boolean,
+            default: false,
+        },
+        muteAllNotifications: {
+            type: Boolean,
+            default: false,
+        },
     },
     { timestamps: true }
 );

@@ -13,6 +13,19 @@ export const ACTION_DECLINE_CALL = 'DECLINE_CALL';
 
 let isConfigured = false;
 let activeCallNotificationId: string | null = null;
+let localNotificationsMuted = false;
+
+export function areNotificationsMuted(): boolean {
+  return localNotificationsMuted;
+}
+
+export function setLocalNotificationsMuted(muted: boolean): void {
+  localNotificationsMuted = Boolean(muted);
+  if (localNotificationsMuted && Platform.OS !== 'web') {
+    Notifications.dismissAllNotificationsAsync().catch(() => {});
+    dismissIncomingCallNotifications().catch(() => {});
+  }
+}
 
 function isRunningInExpoGo(): boolean {
   return (
@@ -31,6 +44,14 @@ export async function configureCallNotifications() {
 
   Notifications.setNotificationHandler({
     handleNotification: async (notification) => {
+      if (localNotificationsMuted) {
+        return {
+          shouldPlaySound: false,
+          shouldSetBadge: false,
+          shouldShowBanner: false,
+          shouldShowList: false,
+        };
+      }
       const data = notification.request.content.data as any;
       const isCallPush = data?.type === 'incoming_call';
       // Suppress system banner if user is already looking at the foreground app (In-app IncomingCallModal handles it)
@@ -155,7 +176,7 @@ export async function presentIncomingCallLocalNotification(data: {
   token?: string | null;
   url?: string | null;
 }) {
-  if (Platform.OS === 'web') return;
+  if (Platform.OS === 'web' || localNotificationsMuted) return;
 
   try {
     await configureCallNotifications();

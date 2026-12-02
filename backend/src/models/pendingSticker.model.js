@@ -50,6 +50,10 @@ const pendingStickerSchema = new mongoose.Schema(
       type: String,
       default: () => new Date().toISOString(),
     },
+    expiresAt: {
+      type: Date,
+      default: null,
+    },
     createdAt: {
       type: Date,
       default: Date.now,

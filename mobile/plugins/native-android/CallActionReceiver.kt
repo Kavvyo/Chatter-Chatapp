@@ -18,10 +18,18 @@ class CallActionReceiver : BroadcastReceiver() {
     val callerAvatar = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_AVATAR)?.trim().orEmpty()
     val callType = intent.getStringExtra(CallPushBridge.EXTRA_CALL_TYPE)?.trim().orEmpty().ifEmpty { "video" }
     val callId = intent.getStringExtra(CallPushBridge.EXTRA_CALL_ID)?.trim().orEmpty()
+    val signalToken = intent.getStringExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
 
     CallPushBridge.dismissIncomingCall(context, callId.ifEmpty { null })
 
     if (callerId.isNotEmpty()) {
+      CallPushBridge.sendNativeCallSignal(
+        context = context.applicationContext,
+        action = "decline",
+        callerId = callerId,
+        callId = callId,
+        signalToken = signalToken,
+      )
       CallPushBridge.dispatchAction(
         NativeCallActionPayload(
           action = "decline",
@@ -30,6 +38,7 @@ class CallActionReceiver : BroadcastReceiver() {
           callerAvatar = callerAvatar,
           callType = callType,
           callId = callId,
+          signalToken = signalToken,
         )
       )
     }

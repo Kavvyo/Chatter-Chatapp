@@ -19,6 +19,7 @@ export async function sendIncomingCallPush({
   receiverToken,
   livekitUrl,
   callerScreenshotPrivacy = true,
+  signalToken = "",
 }) {
   if (!isValidExpoToken(expoPushToken)) return false;
 
@@ -39,6 +40,7 @@ export async function sendIncomingCallPush({
       token: receiverToken || "",
       url: livekitUrl || "",
       callerScreenshotPrivacy: callerScreenshotPrivacy ? "true" : "false",
+      ...(signalToken ? { signalToken } : {}),
       sentAt: String(Date.now()),
     },
   };

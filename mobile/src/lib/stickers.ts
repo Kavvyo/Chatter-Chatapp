@@ -160,6 +160,27 @@ function ensureStickerDirs() {
   sent.create({ intermediates: true, idempotent: true });
 }
 
+const stickerBase64Cache = new Map<string, string>();
+const MAX_BASE64_CACHE_ITEMS = 24;
+
+function rememberStickerBase64(hash: string, b64: string) {
+  if (!hash || !b64) return;
+  if (stickerBase64Cache.has(hash)) {
+    stickerBase64Cache.delete(hash);
+  }
+  stickerBase64Cache.set(hash, b64);
+  if (stickerBase64Cache.size > MAX_BASE64_CACHE_ITEMS) {
+    const oldest = stickerBase64Cache.keys().next().value;
+    if (oldest) stickerBase64Cache.delete(oldest);
+  }
+}
+
+function detectExtFromBase64(cleanBase64: string, fallback: 'webp' | 'png' = 'webp'): 'webp' | 'png' {
+  if (cleanBase64.startsWith('iVBORw')) return 'png';
+  if (cleanBase64.startsWith('UklGR')) return 'webp';
+  return fallback;
+}
+
 function writeBytesToFile(file: File, bytes: Uint8Array) {
   file.create({ intermediates: true, overwrite: true });
   file.write(bytes);
@@ -231,20 +252,28 @@ export async function saveReceivedSticker(
   base64Data: string,
   ext: 'webp' | 'png' = 'webp'
 ): Promise<string | null> {
+  const cleanBase64 = base64Data.replace(/^data:[^;]+;base64,/, '').trim();
+  const actualExt = detectExtFromBase64(cleanBase64, ext);
+
   if (Platform.OS === 'web') {
-    const mime = ext === 'png' ? 'image/png' : 'image/webp';
-    return `data:${mime};base64,${base64Data}`;
+    const mime = actualExt === 'png' ? 'image/png' : 'image/webp';
+    return `data:${mime};base64,${cleanBase64}`;
   }
 
+  rememberStickerBase64(stickerHash, cleanBase64);
   ensureStickerDirs();
   const existing = resolveLocalStickerUri(stickerHash);
   if (existing) return existing;
 
   const { received } = getDirs();
-  const bytes = base64ToUint8Array(base64Data);
-  const actualExt = detectExt(bytes) || ext;
   const target = new File(received, getSafeStickerFilename(stickerHash, actualExt));
-  writeBytesToFile(target, bytes);
+  target.create({ intermediates: true, overwrite: true });
+  try {
+    await target.write(cleanBase64, { encoding: 'base64' });
+  } catch {
+    const bytes = base64ToUint8Array(cleanBase64);
+    writeBytesToFile(target, bytes);
+  }
   return target.uri;
 }
 
@@ -280,13 +309,28 @@ export async function readStickerBase64(
   stickerHash: string,
   preferredUri?: string | null
 ): Promise<string | null> {
-  const localUri = resolveLocalStickerUri(stickerHash, preferredUri);
+  const memCached = stickerBase64Cache.get(stickerHash);
+  if (memCached) return memCached;
+
+  const localUri =
+    preferredUri && preferredUri.startsWith('file://')
+      ? preferredUri
+      : resolveLocalStickerUri(stickerHash, preferredUri);
   if (!localUri) return null;
   try {
     const file = new File(localUri);
-    if (!file.exists) return null;
-    // Use Expo FileSystem's native base64 decoder/encoder to avoid blocking the JS thread.
-    return await file.base64();
+    if (!file.exists) {
+      const fallbackUri = resolveLocalStickerUri(stickerHash);
+      if (!fallbackUri) return null;
+      const fallbackFile = new File(fallbackUri);
+      if (!fallbackFile.exists) return null;
+      const b64 = await fallbackFile.base64();
+      rememberStickerBase64(stickerHash, b64);
+      return b64;
+    }
+    const b64 = await file.base64();
+    rememberStickerBase64(stickerHash, b64);
+    return b64;
   } catch {
     return null;
   }

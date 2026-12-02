@@ -300,9 +300,11 @@ export default function FriendsTab() {
                     <Text style={[styles.name, { color: theme.baseContent }]} numberOfLines={1}>
                       {item.fullName}
                     </Text>
-                    <Text style={[styles.subtext, { color: theme.baseContentMuted }]}>
-                      {item.email}
-                    </Text>
+                    {!item.hideEmail && Boolean(item.email) && (
+                      <Text style={[styles.subtext, { color: theme.baseContentMuted }]} numberOfLines={1}>
+                        {item.email}
+                      </Text>
+                    )}
                   </View>
 
                   {isFriend ? (
@@ -370,9 +372,11 @@ export default function FriendsTab() {
                 <Text style={[styles.name, { color: theme.baseContent }]} numberOfLines={1}>
                   {item.fullName}
                 </Text>
-                <Text style={[styles.subtext, { color: theme.baseContentMuted }]}>
-                  {item.email}
-                </Text>
+                {!item.hideEmail && Boolean(item.email) && (
+                  <Text style={[styles.subtext, { color: theme.baseContentMuted }]} numberOfLines={1}>
+                    {item.email}
+                  </Text>
+                )}
               </View>
 
               <TouchableOpacity

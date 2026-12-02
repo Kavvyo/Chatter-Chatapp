@@ -23,6 +23,19 @@ import {
 const recentReadIds = new Set();
 const sentStickerHashesByPeer = new Map();
 let isFlushingOutbox = false;
+let serverClockOffsetMs = 0;
+
+function syncServerClock(serverNowIso) {
+  if (!serverNowIso) return;
+  const parsed = new Date(serverNowIso).getTime();
+  if (!Number.isNaN(parsed)) {
+    serverClockOffsetMs = parsed - Date.now();
+  }
+}
+
+function getEffectiveNowMs() {
+  return Date.now() + serverClockOffsetMs;
+}
 
 function markStickerHashKnownByPeer(peerId, stickerHash) {
   if (!peerId || !stickerHash) return;
@@ -53,7 +66,7 @@ function emitStickerOverSocket({
         settled = true;
         resolve({ ok: false, delivered: false, serverQueued: false });
       }
-    }, 15000);
+    }, 3500);
 
     socket.emit(
       "sendSticker",
@@ -76,6 +89,7 @@ function emitStickerOverSocket({
             ok: true,
             delivered: Boolean(ack?.delivered),
             serverQueued: Boolean(ack?.serverQueued),
+            ...(ack?.expiresAt ? { expiresAt: ack.expiresAt } : {}),
           });
         }
       }
@@ -101,12 +115,13 @@ async function dispatchStickerReliable(params) {
         ...(params.dataBase64 ? { dataBase64: params.dataBase64 } : {}),
         createdAt: params.createdAt,
       },
-      { timeout: 25000 }
+      { timeout: 15000 }
     );
     return {
       ok: Boolean(httpRes.data?.ok),
       delivered: Boolean(httpRes.data?.delivered),
       serverQueued: Boolean(httpRes.data?.serverQueued),
+      ...(httpRes.data?.expiresAt ? { expiresAt: httpRes.data.expiresAt } : {}),
       error: httpRes.data?.ok === false ? httpRes.data?.message : undefined,
     };
   } catch (err) {
@@ -169,6 +184,7 @@ export const useChatStore = create((set, get) => ({
             const serverMsgs = Array.isArray(payload) ? payload : payload?.messages || [];
             const clearedAt = Array.isArray(payload) ? null : payload?.clearedAt || null;
             const serverNow = Array.isArray(payload) ? null : payload?.serverNow || null;
+            syncServerClock(serverNow);
             const disappearMs = !Array.isArray(payload) && typeof payload?.disappearAfterMs === "number"
                 ? payload.disappearAfterMs
                 : undefined;
@@ -208,7 +224,7 @@ export const useChatStore = create((set, get) => ({
                 }
             }
             merged.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-            const nowMs = Date.now();
+            const nowMs = getEffectiveNowMs();
             const nonExpired = merged.filter((m) => !m.expiresAt || new Date(m.expiresAt).getTime() > nowMs);
 
             if (get().selectedUser?._id === userId) {
@@ -319,7 +335,7 @@ export const useChatStore = create((set, get) => ({
     },
 
     sendSticker: async (sticker) => {
-        const { selectedUser } = get();
+        const { selectedUser, disappearAfterMsByUser } = get();
         if (!selectedUser?._id || !sticker?.stickerHash) {
             return { success: false, message: "No recipient selected" };
         }
@@ -332,6 +348,9 @@ export const useChatStore = create((set, get) => ({
         const now = Date.now();
         const messageId = `stk_${now}_${Math.random().toString(36).substring(2, 7)}`;
         const createdAt = new Date(now).toISOString();
+        const activeDisappearMs = disappearAfterMsByUser?.[peerId] || 0;
+        const optimisticExpiresAt =
+            activeDisappearMs > 0 ? new Date(getEffectiveNowMs() + activeDisappearMs).toISOString() : null;
         const localUri = sticker.uri || getCachedStickerUrlSync(sticker.stickerHash) || null;
 
         const patchOpenMessage = (targetId, patch) => {
@@ -358,6 +377,7 @@ export const useChatStore = create((set, get) => ({
             stickerStatus: "uploading",
             localOnly: true,
             read: false,
+            ...(optimisticExpiresAt ? { expiresAt: optimisticExpiresAt } : {}),
             createdAt,
         };
 
@@ -408,13 +428,16 @@ export const useChatStore = create((set, get) => ({
             if (result.delivered) {
                 markStickerHashKnownByPeer(peerId, sticker.stickerHash);
             }
-            const minSpin = Math.max(0, 340 - (Date.now() - now));
-            if (minSpin > 0) await new Promise((r) => setTimeout(r, minSpin));
+            const resolvedExpiresAt = result.expiresAt || optimisticExpiresAt;
             saveLocalStickerMessage(myId, peerId, {
                 ...localStickerMsg,
+                ...(resolvedExpiresAt ? { expiresAt: resolvedExpiresAt } : {}),
                 stickerStatus: "sent",
             });
-            patchOpenMessage(messageId, { stickerStatus: "sent" });
+            patchOpenMessage(messageId, {
+                stickerStatus: "sent",
+                ...(resolvedExpiresAt ? { expiresAt: resolvedExpiresAt } : {}),
+            });
             return { success: true };
         }
 
@@ -449,7 +472,6 @@ export const useChatStore = create((set, get) => ({
                     continue; // Local file gone, drop cleanly
                 }
 
-                const startedAt = Date.now();
                 set((state) => {
                     if (state.selectedUser?._id !== item.peerId) return state;
                     return {
@@ -472,13 +494,17 @@ export const useChatStore = create((set, get) => ({
                     if (res.delivered) {
                         markStickerHashKnownByPeer(item.peerId, item.stickerHash);
                     }
-                    const minSpin = Math.max(0, 320 - (Date.now() - startedAt));
-                    if (minSpin > 0) await new Promise((r) => setTimeout(r, minSpin));
                     set((state) => {
                         if (state.selectedUser?._id !== item.peerId) return state;
                         return {
                             messages: state.messages.map((m) =>
-                                m._id === item.messageId ? { ...m, stickerStatus: "sent" } : m
+                                m._id === item.messageId
+                                    ? {
+                                          ...m,
+                                          stickerStatus: "sent",
+                                          ...(res.expiresAt ? { expiresAt: res.expiresAt } : {}),
+                                      }
+                                    : m
                             ),
                         };
                     });
@@ -515,6 +541,7 @@ export const useChatStore = create((set, get) => ({
         socket.off("disappearingUpdated");
         socket.off("messageRead");
         socket.off("conversationCleared");
+        socket.off("allConversationsCleared");
         socket.off("typing");
         socket.off("stopTyping");
 
@@ -593,6 +620,28 @@ export const useChatStore = create((set, get) => ({
 
                 set({ messages: updatedMessages });
             }
+        });
+
+        socket.on("disappearingUpdated", ({ peerId, userId, disappearAfterMs }) => {
+            const targetPeerId = peerId || userId;
+            if (!targetPeerId || typeof disappearAfterMs !== "number") return;
+            set((state) => ({
+                disappearAfterMsByUser: {
+                    ...state.disappearAfterMsByUser,
+                    [targetPeerId.toString()]: disappearAfterMs,
+                },
+            }));
+        });
+
+        socket.on("allConversationsCleared", async ({ peerIds = [] }) => {
+            const myId = useAuthStore.getState().authUser?._id;
+            if (myId && Array.isArray(peerIds)) {
+                for (const pid of peerIds) {
+                    await clearLocalStickerMessages(myId, pid.toString());
+                }
+                await setStickerOutbox(myId, []);
+            }
+            set({ unreadCounts: {}, messages: [] });
         });
 
         socket.on("conversationCleared", async ({ peerId, clearedAt }) => {
@@ -729,6 +778,9 @@ export const useChatStore = create((set, get) => ({
             }
 
             if (alreadyOnDevice) {
+                if (!isFromMe) {
+                    markStickerHashKnownByPeer(peerId, incoming.stickerHash);
+                }
                 if (myId) saveLocalStickerMessage(myId, peerId, stickerMsg);
                 return;
             }
@@ -751,8 +803,9 @@ export const useChatStore = create((set, get) => ({
                     finalUri = `data:image/webp;base64,${resolvedBase64}`;
                 }
 
-                const minSpin = Math.max(0, 360 - (Date.now() - receivedAt));
-                if (minSpin > 0) await new Promise((r) => setTimeout(r, minSpin));
+                if (!isFromMe) {
+                    markStickerHashKnownByPeer(peerId, incoming.stickerHash);
+                }
 
                 const finalized = {
                     ...stickerMsg,
@@ -837,6 +890,7 @@ export const useChatStore = create((set, get) => ({
         socket.off("disappearingUpdated");
         socket.off("messageRead");
         socket.off("conversationCleared");
+        socket.off("allConversationsCleared");
         socket.off("typing");
         socket.off("stopTyping");
     },
@@ -857,7 +911,7 @@ export const useChatStore = create((set, get) => ({
     },
 
     purgeExpiredLocalMessages: () => {
-        const now = Date.now();
+        const now = getEffectiveNowMs();
         set((state) => {
             const filtered = state.messages.filter(
                 (m) => !m.expiresAt || new Date(m.expiresAt).getTime() > now
@@ -915,12 +969,30 @@ export const useChatStore = create((set, get) => ({
 
     fetchUnreadCounts: async () => {
         try {
-            const res = await axiosInstanace.get('/messages/unreadcounts');
-            const countMap = {};
-            res.data.forEach(item => {
-            countMap[item._id] = item.count;
+            const res = await axiosInstanace.get('/messages/unreadcounts', {
+                params: { includeClears: '1' },
             });
-            set({ unreadCounts: countMap });
+            const payload = res.data;
+            const countsList = Array.isArray(payload) ? payload : payload?.counts || [];
+            const disappears = Array.isArray(payload) ? {} : payload?.disappears || {};
+            if (!Array.isArray(payload) && payload?.serverNow) {
+                syncServerClock(payload.serverNow);
+            }
+            const countMap = {};
+            countsList.forEach(item => {
+                countMap[item._id] = item.count;
+            });
+            set((state) => ({
+                unreadCounts: countMap,
+                ...(Object.keys(disappears).length > 0
+                    ? {
+                          disappearAfterMsByUser: {
+                              ...state.disappearAfterMsByUser,
+                              ...disappears,
+                          },
+                      }
+                    : {}),
+            }));
         } catch (error) {
             toast.error(error.response?.data?.message || "Failed to load unread counts");
         }

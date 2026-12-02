@@ -8,6 +8,9 @@ import {
   setAppLauncherPreset,
   setFullScreenCallsEnabled,
 } from '../lib/callAudio';
+import { syncNativeSessionConfig } from '../lib/callPush';
+import { API_URL } from '../lib/config';
+import { setLocalNotificationsMuted } from '../lib/notifications';
 
 const PRIVACY_KEY = 'chatter_privacy_settings_v2';
 
@@ -16,6 +19,8 @@ export interface ServerPrivacyPayload {
   hideActiveStatus?: boolean;
   hideLastSeen?: boolean;
   isPublic?: boolean;
+  hideEmail?: boolean;
+  muteAllNotifications?: boolean;
 }
 
 interface PersistedPrivacy {
@@ -24,6 +29,9 @@ interface PersistedPrivacy {
   hideActiveStatus?: boolean;
   hideLastSeen?: boolean;
   isPublic?: boolean;
+  hideEmail?: boolean;
+  autoClearChatsOnClose?: boolean;
+  muteAllNotifications?: boolean;
 }
 
 interface PrivacyState {
@@ -33,6 +41,9 @@ interface PrivacyState {
   hideActiveStatus: boolean;
   hideLastSeen: boolean;
   isPublic: boolean;
+  hideEmail: boolean;
+  autoClearChatsOnClose: boolean;
+  muteAllNotifications: boolean;
   appPreset: AppLauncherPresetId;
   peerScreenshotPrivacy: Record<string, boolean>;
   isLoaded: boolean;
@@ -47,6 +58,9 @@ interface PrivacyState {
   setHideActiveStatus: (enabled: boolean) => Promise<void>;
   setHideLastSeen: (enabled: boolean) => Promise<void>;
   setIsPublic: (enabled: boolean) => Promise<void>;
+  setHideEmail: (enabled: boolean) => Promise<void>;
+  setAutoClearChatsOnClose: (enabled: boolean) => Promise<void>;
+  setMuteAllNotifications: (enabled: boolean) => Promise<void>;
   setAppPreset: (preset: AppLauncherPresetId) => boolean;
   setPeerScreenshotPrivacy: (userId: string, enabled?: boolean) => void;
   setPeerPrivacyBatch: (users: Array<{ _id?: string; screenshotPrivacy?: boolean }>) => void;
@@ -60,6 +74,19 @@ async function persistLocal(state: PersistedPrivacy) {
   }
 }
 
+function getPersistedSnapshot(state: PrivacyState): PersistedPrivacy {
+  return {
+    protectScreenshots: state.protectScreenshots,
+    biometricsEnabled: state.biometricsEnabled,
+    hideActiveStatus: state.hideActiveStatus,
+    hideLastSeen: state.hideLastSeen,
+    isPublic: state.isPublic,
+    hideEmail: state.hideEmail,
+    autoClearChatsOnClose: state.autoClearChatsOnClose,
+    muteAllNotifications: state.muteAllNotifications,
+  };
+}
+
 export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   protectScreenshots: true,
   biometricsEnabled: false,
@@ -67,6 +94,9 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   hideActiveStatus: false,
   hideLastSeen: false,
   isPublic: true,
+  hideEmail: false,
+  autoClearChatsOnClose: false,
+  muteAllNotifications: false,
   appPreset: 'chatter',
   peerScreenshotPrivacy: {},
   isLoaded: false,
@@ -81,6 +111,10 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
         || (await AsyncStorage.getItem('chatter_privacy_settings_v1'));
       if (raw) {
         const parsed = JSON.parse(raw) as PersistedPrivacy;
+        const muteVal =
+          typeof parsed.muteAllNotifications === 'boolean' ? parsed.muteAllNotifications : false;
+        const autoClearVal =
+          typeof parsed.autoClearChatsOnClose === 'boolean' ? parsed.autoClearChatsOnClose : false;
         set({
           protectScreenshots:
             typeof parsed.protectScreenshots === 'boolean' ? parsed.protectScreenshots : true,
@@ -92,9 +126,19 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
             typeof parsed.hideLastSeen === 'boolean' ? parsed.hideLastSeen : false,
           isPublic:
             typeof parsed.isPublic === 'boolean' ? parsed.isPublic : true,
+          hideEmail:
+            typeof parsed.hideEmail === 'boolean' ? parsed.hideEmail : false,
+          autoClearChatsOnClose: autoClearVal,
+          muteAllNotifications: muteVal,
           fullScreenCallsEnabled: nativeFullScreen,
           appPreset: nativePreset,
           isLoaded: true,
+        });
+        setLocalNotificationsMuted(muteVal);
+        syncNativeSessionConfig({
+          apiUrl: API_URL,
+          autoClearOnClose: autoClearVal,
+          muteAllNotifications: muteVal,
         });
         return;
       }
@@ -105,6 +149,12 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
       fullScreenCallsEnabled: nativeFullScreen,
       appPreset: nativePreset,
       isLoaded: true,
+    });
+    setLocalNotificationsMuted(false);
+    syncNativeSessionConfig({
+      apiUrl: API_URL,
+      autoClearOnClose: false,
+      muteAllNotifications: false,
     });
   },
 
@@ -123,16 +173,17 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     if (typeof user.isPublic === 'boolean') {
       next.isPublic = user.isPublic;
     }
+    if (typeof user.hideEmail === 'boolean') {
+      next.hideEmail = user.hideEmail;
+    }
+    if (typeof user.muteAllNotifications === 'boolean') {
+      next.muteAllNotifications = user.muteAllNotifications;
+      setLocalNotificationsMuted(user.muteAllNotifications);
+      syncNativeSessionConfig({ muteAllNotifications: user.muteAllNotifications });
+    }
     if (Object.keys(next).length > 0) {
       set(next);
-      const s = get();
-      persistLocal({
-        protectScreenshots: s.protectScreenshots,
-        biometricsEnabled: s.biometricsEnabled,
-        hideActiveStatus: s.hideActiveStatus,
-        hideLastSeen: s.hideLastSeen,
-        isPublic: s.isPublic,
-      });
+      persistLocal(getPersistedSnapshot(get()));
     }
   },
 
@@ -167,28 +218,14 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   setProtectScreenshots: async (enabled: boolean) => {
     const val = Boolean(enabled);
     set({ protectScreenshots: val, isLoaded: true });
-    const s = get();
-    await persistLocal({
-      protectScreenshots: val,
-      biometricsEnabled: s.biometricsEnabled,
-      hideActiveStatus: s.hideActiveStatus,
-      hideLastSeen: s.hideLastSeen,
-      isPublic: s.isPublic,
-    });
+    await persistLocal(getPersistedSnapshot(get()));
     await get().updateServerPrivacy({ screenshotPrivacy: val });
   },
 
   setBiometricsEnabled: async (enabled: boolean) => {
     const val = Boolean(enabled);
     set({ biometricsEnabled: val, isLoaded: true });
-    const s = get();
-    await persistLocal({
-      protectScreenshots: s.protectScreenshots,
-      biometricsEnabled: val,
-      hideActiveStatus: s.hideActiveStatus,
-      hideLastSeen: s.hideLastSeen,
-      isPublic: s.isPublic,
-    });
+    await persistLocal(getPersistedSnapshot(get()));
   },
 
   setFullScreenCalls: (enabled: boolean) => {
@@ -200,43 +237,55 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   setHideActiveStatus: async (enabled: boolean) => {
     const val = Boolean(enabled);
     set({ hideActiveStatus: val });
-    const s = get();
-    await persistLocal({
-      protectScreenshots: s.protectScreenshots,
-      biometricsEnabled: s.biometricsEnabled,
-      hideActiveStatus: val,
-      hideLastSeen: s.hideLastSeen,
-      isPublic: s.isPublic,
-    });
+    await persistLocal(getPersistedSnapshot(get()));
     await get().updateServerPrivacy({ hideActiveStatus: val });
   },
 
   setHideLastSeen: async (enabled: boolean) => {
     const val = Boolean(enabled);
     set({ hideLastSeen: val });
-    const s = get();
-    await persistLocal({
-      protectScreenshots: s.protectScreenshots,
-      biometricsEnabled: s.biometricsEnabled,
-      hideActiveStatus: s.hideActiveStatus,
-      hideLastSeen: val,
-      isPublic: s.isPublic,
-    });
+    await persistLocal(getPersistedSnapshot(get()));
     await get().updateServerPrivacy({ hideLastSeen: val });
   },
 
   setIsPublic: async (enabled: boolean) => {
     const val = Boolean(enabled);
     set({ isPublic: val });
-    const s = get();
-    await persistLocal({
-      protectScreenshots: s.protectScreenshots,
-      biometricsEnabled: s.biometricsEnabled,
-      hideActiveStatus: s.hideActiveStatus,
-      hideLastSeen: s.hideLastSeen,
-      isPublic: val,
-    });
+    await persistLocal(getPersistedSnapshot(get()));
     await get().updateServerPrivacy({ isPublic: val });
+  },
+
+  setHideEmail: async (enabled: boolean) => {
+    const val = Boolean(enabled);
+    set({ hideEmail: val });
+    await persistLocal(getPersistedSnapshot(get()));
+    await get().updateServerPrivacy({ hideEmail: val });
+  },
+
+  setAutoClearChatsOnClose: async (enabled: boolean) => {
+    const val = Boolean(enabled);
+    set({ autoClearChatsOnClose: val, isLoaded: true });
+    await persistLocal(getPersistedSnapshot(get()));
+    try {
+      const { getStoredAuthCookie } = require('../lib/axios');
+      const cookie = await getStoredAuthCookie();
+      syncNativeSessionConfig({
+        apiUrl: API_URL,
+        authCookie: cookie || '',
+        autoClearOnClose: val,
+      });
+    } catch {
+      syncNativeSessionConfig({ apiUrl: API_URL, autoClearOnClose: val });
+    }
+  },
+
+  setMuteAllNotifications: async (enabled: boolean) => {
+    const val = Boolean(enabled);
+    set({ muteAllNotifications: val, isLoaded: true });
+    setLocalNotificationsMuted(val);
+    syncNativeSessionConfig({ muteAllNotifications: val });
+    await persistLocal(getPersistedSnapshot(get()));
+    await get().updateServerPrivacy({ muteAllNotifications: val });
   },
 
   setAppPreset: (preset: AppLauncherPresetId) => {

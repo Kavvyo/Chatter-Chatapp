@@ -9,6 +9,7 @@ export interface NativeCallActionPayload {
   callId: string;
   token?: string;
   url?: string;
+  signalToken?: string;
   sentAt?: number;
   callerScreenshotPrivacy?: boolean;
   timestampMs?: number;
@@ -78,6 +79,7 @@ export function showNativeIncomingCallUi(data: {
   callId: string;
   token?: string | null;
   url?: string | null;
+  signalToken?: string | null;
   sentAt?: number;
   callerScreenshotPrivacy?: boolean;
 }): boolean {
@@ -91,12 +93,46 @@ export function showNativeIncomingCallUi(data: {
       callId: data.callId,
       token: data.token || '',
       url: data.url || '',
+      signalToken: data.signalToken || '',
       sentAt: data.sentAt || Date.now(),
       callerScreenshotPrivacy: data.callerScreenshotPrivacy !== false,
     });
     return true;
   } catch {
     return false;
+  }
+}
+
+export function syncNativeSessionConfig(config: {
+  apiUrl?: string;
+  authCookie?: string | null;
+  autoClearOnClose?: boolean;
+  muteAllNotifications?: boolean;
+}): void {
+  if (!nativeModule?.syncSessionConfig) return;
+  try {
+    nativeModule.syncSessionConfig(config);
+  } catch {
+    // ignore
+  }
+}
+
+export async function consumePendingAutoClearBefore(): Promise<string> {
+  if (!nativeModule?.consumePendingAutoClearBefore) return '';
+  try {
+    const val = await nativeModule.consumePendingAutoClearBefore();
+    return typeof val === 'string' ? val : '';
+  } catch {
+    return '';
+  }
+}
+
+export function markExternalActivityOpen(durationMs = 120_000): void {
+  if (!nativeModule?.markExternalActivityOpen) return;
+  try {
+    nativeModule.markExternalActivityOpen(durationMs);
+  } catch {
+    // ignore
   }
 }
 

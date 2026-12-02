@@ -78,6 +78,8 @@ export const login = async (req, res) => {
             hideActiveStatus: Boolean(user.hideActiveStatus),
             hideLastSeen: Boolean(user.hideLastSeen),
             isPublic: user.isPublic !== false,
+            hideEmail: Boolean(user.hideEmail),
+            muteAllNotifications: Boolean(user.muteAllNotifications),
         })
     } catch (error) {
         console.log('Error login controller', error.message);
@@ -115,7 +117,7 @@ export const updateProfile = async(req, res) => {
 
 export const checkAuth = (req, res) => {
     try {
-        res.status(200).json(sanitizeUserForPeer(req.user));
+        res.status(200).json(sanitizeUserForPeer(req.user, { isSelf: true }));
     } catch (error) {
         console.log('Error in checkAuth', error.message);
         res.status(500).json({message: 'Internal Server Error'})
@@ -224,6 +226,8 @@ export const updatePrivacy = async (req, res) => {
             hideActiveStatus,
             hideLastSeen,
             isPublic,
+            hideEmail,
+            muteAllNotifications,
         } = req.body || {};
 
         const update = {};
@@ -231,6 +235,10 @@ export const updatePrivacy = async (req, res) => {
         if (typeof hideActiveStatus === "boolean") update.hideActiveStatus = hideActiveStatus;
         if (typeof hideLastSeen === "boolean") update.hideLastSeen = hideLastSeen;
         if (typeof isPublic === "boolean") update.isPublic = isPublic;
+        if (typeof hideEmail === "boolean") update.hideEmail = hideEmail;
+        if (typeof muteAllNotifications === "boolean") {
+            update.muteAllNotifications = muteAllNotifications;
+        }
 
         if (Object.keys(update).length === 0) {
             return res.status(400).json({ message: "No valid privacy settings provided" });
@@ -248,18 +256,28 @@ export const updatePrivacy = async (req, res) => {
 
         cacheUserPrivacy(updatedUser);
 
-        io.emit("userPrivacyUpdated", {
-            userId: updatedUser._id.toString(),
-            screenshotPrivacy: updatedUser.screenshotPrivacy !== false,
-            hideActiveStatus: Boolean(updatedUser.hideActiveStatus),
-            hideLastSeen: Boolean(updatedUser.hideLastSeen),
-            isPublic: updatedUser.isPublic !== false,
-            lastSeen: updatedUser.hideLastSeen ? null : updatedUser.lastSeen,
-        });
+        // Broadcast public-facing peer privacy updates without exposing notification prefs or hidden fields
+        const hasPeerFacingChange =
+            typeof screenshotPrivacy === "boolean" ||
+            typeof hideActiveStatus === "boolean" ||
+            typeof hideLastSeen === "boolean" ||
+            typeof isPublic === "boolean" ||
+            typeof hideEmail === "boolean";
 
-        broadcastOnlineUsers();
+        if (hasPeerFacingChange) {
+            io.emit("userPrivacyUpdated", {
+                userId: updatedUser._id.toString(),
+                screenshotPrivacy: updatedUser.screenshotPrivacy !== false,
+                hideActiveStatus: Boolean(updatedUser.hideActiveStatus),
+                hideLastSeen: Boolean(updatedUser.hideLastSeen),
+                isPublic: updatedUser.isPublic !== false,
+                hideEmail: Boolean(updatedUser.hideEmail),
+                lastSeen: updatedUser.hideLastSeen ? null : updatedUser.lastSeen,
+            });
+            broadcastOnlineUsers();
+        }
 
-        res.status(200).json({ updatedUser });
+        res.status(200).json({ updatedUser: sanitizeUserForPeer(updatedUser, { isSelf: true }) });
     } catch (error) {
         console.log("Error in updatePrivacy", error.message);
         res.status(500).json({ message: "Internal Server Error" });

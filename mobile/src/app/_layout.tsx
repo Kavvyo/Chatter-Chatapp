@@ -109,8 +109,40 @@ export default function RootLayout() {
         return;
       }
       if (nextState === 'active') {
+        useChatStore.getState().purgeExpiredLocalMessages();
         const bgAt = backgroundedAtRef.current;
         backgroundedAtRef.current = null;
+        if (authUser) {
+          consumePendingCallActions().then((pending) => {
+            pending.forEach((payload) => {
+              if (payload?.callerId && payload.action === 'accept') {
+                setIsAppLocked(false);
+                receivePushCall(
+                  {
+                    from: payload.callerId,
+                    name: payload.callerName,
+                    avatar: payload.callerAvatar,
+                    callType:
+                      payload.callType === 'audio' || payload.callType === 'voice'
+                        ? 'voice'
+                        : 'video',
+                    roomName: payload.callId,
+                    token: payload.token || undefined,
+                    url: payload.url || undefined,
+                    signalToken: payload.signalToken || undefined,
+                    sentAt: payload.sentAt || payload.timestampMs,
+                    callerScreenshotPrivacy:
+                      typeof payload.callerScreenshotPrivacy === 'boolean'
+                        ? payload.callerScreenshotPrivacy
+                        : true,
+                  },
+                  true
+                );
+              }
+            });
+          });
+        }
+
         if (
           !biometricsEnabled ||
           !authUser ||
@@ -121,9 +153,13 @@ export default function RootLayout() {
         ) {
           return;
         }
-        AsyncStorage.getItem('chatter_pending_image_chat_id')
-          .then((pendingChat) => {
-            if (!pendingChat) {
+        Promise.all([
+          AsyncStorage.getItem('chatter_pending_image_chat_id'),
+          shouldBypassInitialBiometricLock(),
+        ])
+          .then(([pendingChat, bypassCall]) => {
+            const liveCall = useCallStore.getState();
+            if (!pendingChat && !bypassCall && !liveCall.callActive && !liveCall.receivingCall) {
               setIsAppLocked(true);
             }
           })
@@ -250,6 +286,7 @@ export default function RootLayout() {
       roomName: payload.callId,
       token: payload.token || undefined,
       url: payload.url || undefined,
+      signalToken: payload.signalToken || undefined,
       sentAt: payload.sentAt || payload.timestampMs,
       callerScreenshotPrivacy:
         typeof payload.callerScreenshotPrivacy === 'boolean'

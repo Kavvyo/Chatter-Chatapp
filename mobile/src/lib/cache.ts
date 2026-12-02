@@ -136,6 +136,72 @@ export async function clearUserDataCaches(userId: string): Promise<void> {
   }
 }
 
+export async function clearAllChatDataCaches(
+  userId: string,
+  beforeIso?: string | null
+): Promise<void> {
+  if (isSSR || !userId) return;
+  try {
+    const keys = await AsyncStorage.getAllKeys();
+    const prefix = userPrefix(userId);
+    const chatPrefix = `${prefix}chat_`;
+    const beforeMs = beforeIso ? new Date(beforeIso).getTime() : NaN;
+    const hasCutoff = !Number.isNaN(beforeMs);
+
+    const keysToRemove = keys.filter(
+      (k) =>
+        k === `${prefix}unread` ||
+        k === `${prefix}sticker_outbox` ||
+        (!hasCutoff && k.startsWith(chatPrefix))
+    );
+
+    if (keysToRemove.length > 0) {
+      await AsyncStorage.multiRemove(keysToRemove);
+    }
+
+    if (hasCutoff) {
+      const chatKeys = keys.filter((k) => k.startsWith(chatPrefix));
+      for (const ck of chatKeys) {
+        try {
+          const raw = await AsyncStorage.getItem(ck);
+          if (!raw) continue;
+          const list = JSON.parse(raw) as Array<{ createdAt?: string; clientCreatedAt?: number }>;
+          if (!Array.isArray(list)) {
+            await AsyncStorage.removeItem(ck);
+            continue;
+          }
+          const kept = list.filter((m) => {
+            const t = m.clientCreatedAt || new Date(m.createdAt || 0).getTime();
+            return !Number.isNaN(t) && t > beforeMs;
+          });
+          if (kept.length === 0) {
+            await AsyncStorage.removeItem(ck);
+          } else if (kept.length !== list.length) {
+            await AsyncStorage.setItem(ck, JSON.stringify(kept));
+          }
+        } catch {
+          await AsyncStorage.removeItem(ck).catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function getKnownStickerHashesMap(
+  userId: string
+): Promise<Record<string, string[]>> {
+  return (await readJson<Record<string, string[]>>(`${userPrefix(userId)}known_stickers`)) || {};
+}
+
+export async function setKnownStickerHashesMap(
+  userId: string,
+  map: Record<string, string[]>
+): Promise<void> {
+  await writeJson(`${userPrefix(userId)}known_stickers`, map);
+}
+
 const prefetchedUrls = new Set<string>();
 
 /**

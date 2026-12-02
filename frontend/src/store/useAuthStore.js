@@ -182,6 +182,7 @@ export const useAuthStore = create((set, get) => ({
                     ...(typeof payload.hideActiveStatus === "boolean" ? { hideActiveStatus: payload.hideActiveStatus } : {}),
                     ...(typeof payload.hideLastSeen === "boolean" ? { hideLastSeen: payload.hideLastSeen } : {}),
                     ...(typeof payload.isPublic === "boolean" ? { isPublic: payload.isPublic } : {}),
+                    ...(typeof payload.hideEmail === "boolean" ? { hideEmail: payload.hideEmail } : {}),
                 };
                 set({ authUser: updatedAuth });
                 usePrivacyStore.getState().syncFromAuthUser(updatedAuth);
@@ -198,6 +199,8 @@ export const useAuthStore = create((set, get) => ({
                     ...(typeof payload.hideLastSeen === "boolean" ? { hideLastSeen: payload.hideLastSeen } : {}),
                     ...(payload.hideLastSeen ? { lastSeen: null } : {}),
                     ...(typeof payload.isPublic === "boolean" ? { isPublic: payload.isPublic } : {}),
+                    ...(typeof payload.hideEmail === "boolean" ? { hideEmail: payload.hideEmail } : {}),
+                    ...(payload.hideEmail === true ? { email: "" } : {}),
                 };
             };
             useChatStore.setState((s) => {

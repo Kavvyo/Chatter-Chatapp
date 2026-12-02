@@ -66,8 +66,11 @@ export const sendFriendReqest = async (req, res) => {
         if(reciverSocketId){
             await newFriendship.populate("requester", "-password");
             await newFriendship.populate("recipient", "-password");
+            const payload = newFriendship.toObject();
+            payload.requester = sanitizeUserForPeer(payload.requester);
+            payload.recipient = sanitizeUserForPeer(payload.recipient);
 
-            io.to(reciverSocketId).emit("newFriendship", newFriendship); 
+            io.to(reciverSocketId).emit("newFriendship", payload); 
         }
     
         res.status(200).json(newFriendship);
@@ -96,7 +99,9 @@ export const acceptFriendRequest = async (req, res) => {
         const requesterSocketId = getReciverSocketId(requesterId);
         if(requesterSocketId){
             await friendship.populate("recipient", "-password");
-            io.to(requesterSocketId).emit("acceptedFriendship", friendship); 
+            const payload = friendship.toObject();
+            payload.recipient = sanitizeUserForPeer(payload.recipient);
+            io.to(requesterSocketId).emit("acceptedFriendship", payload); 
         }
 
     } catch (error) {

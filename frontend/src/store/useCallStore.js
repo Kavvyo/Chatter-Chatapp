@@ -110,7 +110,9 @@ export const useCallStore = create((set, get) => ({
         return;
       }
 
-      playIncomingRingtone();
+      if (!usePrivacyStore.getState().muteAllNotifications) {
+        playIncomingRingtone();
+      }
 
       // Immediately pre-warm LiveKit Cloud region, DNS & TLS while ringing!
       let preparedCall = null;
