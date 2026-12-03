@@ -8,6 +8,8 @@ import {
   Modal,
   Animated,
   Easing,
+  PanResponder,
+  Vibration,
 } from 'react-native';
 import { Image } from 'expo-image';
 import {
@@ -18,15 +20,20 @@ import {
   Check,
   CheckCheck,
   Clock,
+  CornerUpLeft,
+  Image as ImageIcon,
+  Mic,
+  Smile,
   X,
 } from 'lucide-react-native';
-import { Message } from '../../store/useChatStore';
+import { Message, ReplyToSnapshot } from '../../store/useChatStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useStickerStore } from '../../store/useStickerStore';
 import { useToastStore } from '../../store/useToastStore';
 import { resolveLocalStickerUri } from '../../lib/stickers';
 import Avatar from '../ui/Avatar';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
+import type { MessageAnchorRect } from './MessageActionModal';
 
 interface StickerTransferRingProps {
   mode: 'upload' | 'download';
@@ -215,7 +222,11 @@ interface MessageBubbleProps {
   message: Message;
   isSender: boolean;
   senderAvatar?: string | null;
-  onLongPress?: (message: Message, isSender: boolean) => void;
+  peerName?: string;
+  isHighlighted?: boolean;
+  onLongPress?: (message: Message, isSender: boolean, anchor?: MessageAnchorRect) => void;
+  onReply?: (message: Message) => void;
+  onPressReplyQuote?: (messageId: string) => void;
 }
 
 function formatTime(dateString: string) {
@@ -224,11 +235,73 @@ function formatTime(dateString: string) {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
 }
 
+function formatShortDuration(ms?: number) {
+  if (!ms || ms <= 0) return '';
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+export function getReplyPreviewMeta(replyTo: ReplyToSnapshot): {
+  label: string;
+  kind: 'text' | 'image' | 'sticker' | 'voice';
+} {
+  if (replyTo.isVoice) {
+    const dur = formatShortDuration(replyTo.voiceDurationMs);
+    return { label: dur ? `Voice message (${dur})` : 'Voice message', kind: 'voice' };
+  }
+  if (replyTo.isSticker) {
+    return { label: 'Sticker', kind: 'sticker' };
+  }
+  if (replyTo.hasImage) {
+    return { label: replyTo.text?.trim() ? replyTo.text.trim() : 'Photo', kind: 'image' };
+  }
+  return { label: replyTo.text?.trim() || 'Message', kind: 'text' };
+}
+
+const SWIPE_TRIGGER_PX = 42;
+
 export const MessageBubble = React.memo<MessageBubbleProps>(
-  ({ message, isSender, senderAvatar, onLongPress }) => {
+  ({
+    message,
+    isSender,
+    senderAvatar,
+    peerName,
+    isHighlighted,
+    onLongPress,
+    onReply,
+    onPressReplyQuote,
+  }) => {
     const { theme } = useThemeStore();
     const [imageModalVisible, setImageModalVisible] = useState(false);
     const [stickerModalVisible, setStickerModalVisible] = useState(false);
+    const bubbleAnchorRef = useRef<React.ComponentRef<typeof View>>(null);
+
+    const isPending = message._id.startsWith('temp_');
+    const currentUserId = isSender ? message.senderId : message.receiverId;
+
+    // Refs so PanResponder always sees fresh props without being recreated
+    const onReplyRef = useRef(onReply);
+    onReplyRef.current = onReply;
+    const messageRef = useRef(message);
+    messageRef.current = message;
+    const isPendingRef = useRef(isPending);
+    isPendingRef.current = isPending;
+
+    const triggerLongPress = () => {
+      if (!onLongPress) return;
+      const node = bubbleAnchorRef.current as
+        | { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void }
+        | null;
+      if (node?.measureInWindow) {
+        node.measureInWindow((_x: number, y: number, _w: number, height: number) => {
+          onLongPress(message, isSender, { y, height });
+        });
+      } else {
+        onLongPress(message, isSender);
+      }
+    };
 
     // Animate only newly sent/received live messages on mount (skip cached/historical ones)
     const shouldAnimateOnMount = useRef(
@@ -247,6 +320,119 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     const scale = useRef(
       new Animated.Value(shouldAnimateOnMount ? (message.isSticker ? 0.72 : 0.92) : 1)
     ).current;
+
+    // Bidirectional swipe-to-reply animation + highlight flash
+    const swipeX = useRef(new Animated.Value(0)).current;
+    const combinedTranslateX = useRef(Animated.add(translateX, swipeX)).current;
+    const swipeTriggeredRef = useRef(false);
+    const highlightAnim = useRef(new Animated.Value(0)).current;
+
+    useEffect(() => {
+      if (!isHighlighted) return;
+      highlightAnim.setValue(0);
+      Animated.sequence([
+        Animated.timing(highlightAnim, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.delay(520),
+        Animated.timing(highlightAnim, {
+          toValue: 0,
+          duration: 500,
+          easing: Easing.inOut(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }, [isHighlighted, highlightAnim]);
+
+    const panResponder = useRef(
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponderCapture: () => false,
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          Boolean(onReplyRef.current) &&
+          !isPendingRef.current &&
+          Math.abs(g.dx) > 12 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
+        onMoveShouldSetPanResponderCapture: (_evt, g) =>
+          Boolean(onReplyRef.current) &&
+          !isPendingRef.current &&
+          Math.abs(g.dx) > 16 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => {
+          swipeTriggeredRef.current = false;
+        },
+        onPanResponderMove: (_evt, g) => {
+          const sign = g.dx >= 0 ? 1 : -1;
+          const absDx = Math.abs(g.dx);
+          const damped =
+            absDx <= 50 ? absDx * 0.8 : 50 * 0.8 + (absDx - 50) * 0.24;
+          const clamped = sign * Math.min(68, damped);
+          swipeX.setValue(clamped);
+
+          if (Math.abs(clamped) >= SWIPE_TRIGGER_PX) {
+            if (!swipeTriggeredRef.current) {
+              swipeTriggeredRef.current = true;
+              Vibration.vibrate(14);
+            }
+          } else if (Math.abs(clamped) < SWIPE_TRIGGER_PX - 10) {
+            swipeTriggeredRef.current = false;
+          }
+        },
+        onPanResponderRelease: () => {
+          const shouldFire = swipeTriggeredRef.current;
+          swipeTriggeredRef.current = false;
+          Animated.spring(swipeX, {
+            toValue: 0,
+            damping: 20,
+            stiffness: 300,
+            mass: 0.7,
+            useNativeDriver: true,
+          }).start();
+          if (shouldFire && onReplyRef.current) {
+            onReplyRef.current(messageRef.current);
+          }
+        },
+        onPanResponderTerminate: () => {
+          swipeTriggeredRef.current = false;
+          Animated.spring(swipeX, {
+            toValue: 0,
+            damping: 20,
+            stiffness: 300,
+            mass: 0.7,
+            useNativeDriver: true,
+          }).start();
+        },
+      })
+    ).current;
+
+    const leftBadgeOpacity = swipeX.interpolate({
+      inputRange: [6, SWIPE_TRIGGER_PX, 68],
+      outputRange: [0, 1, 1],
+      extrapolate: 'clamp',
+    });
+    const leftBadgeScale = swipeX.interpolate({
+      inputRange: [6, SWIPE_TRIGGER_PX, 68],
+      outputRange: [0.55, 1.04, 1],
+      extrapolate: 'clamp',
+    });
+    const rightBadgeOpacity = swipeX.interpolate({
+      inputRange: [-68, -SWIPE_TRIGGER_PX, -6],
+      outputRange: [1, 1, 0],
+      extrapolate: 'clamp',
+    });
+    const rightBadgeScale = swipeX.interpolate({
+      inputRange: [-68, -SWIPE_TRIGGER_PX, -6],
+      outputRange: [1, 1.04, 0.55],
+      extrapolate: 'clamp',
+    });
+    const highlightOpacity = highlightAnim.interpolate({
+      inputRange: [0, 1],
+      outputRange: [0, 0.22],
+    });
 
     useEffect(() => {
       if (!shouldAnimateOnMount) return;
@@ -282,23 +468,81 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       ]).start();
     }, [shouldAnimateOnMount, opacity, translateY, translateX, scale]);
 
-    const isPending = message._id.startsWith('temp_');
     const resolvedStickerUri = message.isSticker
       ? message.stickerUri ||
         (message.stickerHash ? resolveLocalStickerUri(message.stickerHash) : null)
       : null;
 
+    const replyTo = message.replyTo?.messageId ? message.replyTo : null;
+    const replyMeta = replyTo ? getReplyPreviewMeta(replyTo) : null;
+    const replySenderLabel = replyTo
+      ? replyTo.senderId === currentUserId
+        ? 'You'
+        : replyTo.senderName || peerName || 'User'
+      : '';
+
+    const replyBadgeBg = theme.isDark
+      ? 'rgba(255,255,255,0.12)'
+      : 'rgba(15,23,42,0.09)';
+
     return (
-      <Animated.View
-        style={[
-          styles.row,
-          isSender ? styles.senderRow : styles.receiverRow,
-          {
-            opacity,
-            transform: [{ translateY }, { translateX }, { scale }],
-          },
-        ]}
-      >
+      <View style={styles.swipeOuter} {...panResponder.panHandlers}>
+        {/* Jump-to-message brief highlight tint */}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.highlightOverlay,
+            {
+              backgroundColor: theme.primary,
+              opacity: highlightOpacity,
+            },
+          ]}
+        />
+
+        {/* Swipe right reveal badge (left edge) */}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.swipeBadge,
+            styles.swipeBadgeLeft,
+            {
+              backgroundColor: replyBadgeBg,
+              opacity: leftBadgeOpacity,
+              transform: [{ scale: leftBadgeScale }],
+            },
+          ]}
+        >
+          <CornerUpLeft size={16} color={theme.baseContent} strokeWidth={2.2} />
+        </Animated.View>
+
+        {/* Swipe left reveal badge (right edge) */}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.swipeBadge,
+            styles.swipeBadgeRight,
+            {
+              backgroundColor: replyBadgeBg,
+              opacity: rightBadgeOpacity,
+              transform: [{ scale: rightBadgeScale }],
+            },
+          ]}
+        >
+          <CornerUpLeft size={16} color={theme.baseContent} strokeWidth={2.2} />
+        </Animated.View>
+
+        <Animated.View
+          ref={bubbleAnchorRef as any}
+          collapsable={false}
+          style={[
+            styles.row,
+            isSender ? styles.senderRow : styles.receiverRow,
+            {
+              opacity,
+              transform: [{ translateY }, { translateX: combinedTranslateX }, { scale }],
+            },
+          ]}
+        >
         {/* Sender Avatar for incoming message */}
         {!isSender && (
           <Avatar uri={senderAvatar} size={30} style={styles.bubbleAvatar} />
@@ -315,8 +559,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
               <TouchableOpacity
                 activeOpacity={0.88}
                 onPress={() => setStickerModalVisible(true)}
-                onLongPress={() => onLongPress?.(message, isSender)}
-                delayLongPress={350}
+                onLongPress={triggerLongPress}
+                delayLongPress={320}
                 style={styles.stickerMediaWrap}
               >
                 <Image
@@ -394,12 +638,12 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             message={message}
             isSender={isSender}
             peerId={isSender ? message.receiverId : message.senderId}
-            onLongPress={onLongPress ? () => onLongPress(message, isSender) : undefined}
+            onLongPress={onLongPress ? triggerLongPress : undefined}
           />
         ) : (
           <Pressable
-            onLongPress={() => onLongPress?.(message, isSender)}
-            delayLongPress={350}
+            onLongPress={triggerLongPress}
+            delayLongPress={320}
             style={[
               styles.bubble,
               isSender
@@ -410,13 +654,88 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                   ],
             ]}
           >
+          {/* Quoted Reply Preview */}
+          {replyTo && replyMeta && (
+            <TouchableOpacity
+              activeOpacity={0.76}
+              onPress={() => onPressReplyQuote?.(replyTo.messageId)}
+              onLongPress={triggerLongPress}
+              delayLongPress={320}
+              style={[
+                styles.replyQuoteBox,
+                {
+                  backgroundColor: isSender
+                    ? 'rgba(0,0,0,0.16)'
+                    : theme.isDark
+                    ? 'rgba(255,255,255,0.07)'
+                    : 'rgba(15,23,42,0.06)',
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.replyQuoteBar,
+                  {
+                    backgroundColor: isSender ? theme.primaryContent : theme.primary,
+                  },
+                ]}
+              />
+              <View style={styles.replyQuoteBody}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.replyQuoteSender,
+                    {
+                      color: isSender ? theme.primaryContent : theme.primary,
+                    },
+                  ]}
+                >
+                  {replySenderLabel}
+                </Text>
+                <View style={styles.replyQuotePreviewRow}>
+                  {replyMeta.kind === 'image' && (
+                    <ImageIcon
+                      size={12}
+                      color={isSender ? theme.primaryContent + 'cc' : theme.baseContentMuted}
+                    />
+                  )}
+                  {replyMeta.kind === 'voice' && (
+                    <Mic
+                      size={12}
+                      color={isSender ? theme.primaryContent + 'cc' : theme.baseContentMuted}
+                    />
+                  )}
+                  {replyMeta.kind === 'sticker' && (
+                    <Smile
+                      size={12}
+                      color={isSender ? theme.primaryContent + 'cc' : theme.baseContentMuted}
+                    />
+                  )}
+                  <Text
+                    numberOfLines={2}
+                    style={[
+                      styles.replyQuoteText,
+                      {
+                        color: isSender
+                          ? theme.primaryContent + 'd4'
+                          : theme.baseContentMuted,
+                      },
+                    ]}
+                  >
+                    {replyMeta.label}
+                  </Text>
+                </View>
+              </View>
+            </TouchableOpacity>
+          )}
+
           {/* Attached Image (cached permanently to memory & disk) */}
           {message.image && (
             <>
               <TouchableOpacity
                 onPress={() => setImageModalVisible(true)}
-                onLongPress={() => onLongPress?.(message, isSender)}
-                delayLongPress={350}
+                onLongPress={triggerLongPress}
+                delayLongPress={320}
                 activeOpacity={0.9}
               >
                 <Image
@@ -493,7 +812,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           </View>
         </Pressable>
         )}
-      </Animated.View>
+        </Animated.View>
+      </View>
     );
   },
   (prev, next) =>
@@ -504,6 +824,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.message.expiresAt === next.message.expiresAt &&
     prev.message.text === next.message.text &&
     prev.message.image === next.message.image &&
+    prev.message.replyTo?.messageId === next.message.replyTo?.messageId &&
+    prev.message.replyTo?.text === next.message.replyTo?.text &&
     prev.message.stickerUri === next.message.stickerUri &&
     prev.message.stickerHash === next.message.stickerHash &&
     prev.message.stickerStatus === next.message.stickerStatus &&
@@ -511,10 +833,39 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.message.voiceStatus === next.message.voiceStatus &&
     prev.isSender === next.isSender &&
     prev.senderAvatar === next.senderAvatar &&
-    prev.onLongPress === next.onLongPress
+    prev.peerName === next.peerName &&
+    prev.isHighlighted === next.isHighlighted &&
+    prev.onLongPress === next.onLongPress &&
+    prev.onReply === next.onReply &&
+    prev.onPressReplyQuote === next.onPressReplyQuote
 );
 
 const styles = StyleSheet.create({
+  swipeOuter: {
+    position: 'relative',
+    justifyContent: 'center',
+  },
+  highlightOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  swipeBadge: {
+    position: 'absolute',
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  swipeBadgeLeft: {
+    left: 14,
+  },
+  swipeBadgeRight: {
+    right: 14,
+  },
   row: {
     marginVertical: 4,
     paddingHorizontal: 12,
@@ -542,6 +893,38 @@ const styles = StyleSheet.create({
   },
   receiverBubble: {
     borderBottomLeftRadius: 6,
+  },
+  replyQuoteBox: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    borderRadius: 10,
+    overflow: 'hidden',
+    marginBottom: 6,
+    minWidth: 132,
+  },
+  replyQuoteBar: {
+    width: 3,
+  },
+  replyQuoteBody: {
+    flexShrink: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    gap: 2,
+  },
+  replyQuoteSender: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+  },
+  replyQuotePreviewRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  replyQuoteText: {
+    fontSize: 12.5,
+    lineHeight: 16,
+    flexShrink: 1,
   },
   text: {
     fontSize: 15,

@@ -14,10 +14,10 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File } from 'expo-file-system';
 import { Image } from 'expo-image';
-import { Camera, Check, Image as ImageIcon, Mic, Pencil, Send, Smile, Trash2, X } from 'lucide-react-native';
+import { Camera, Check, CornerUpLeft, Image as ImageIcon, Mic, Pencil, Send, Smile, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
-import { useChatStore } from '../../store/useChatStore';
+import { useChatStore, type ReplyToSnapshot } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -33,6 +33,7 @@ import {
   useVoicePlayerStore,
 } from '../../lib/voiceMessages';
 import { StickerPicker } from './StickerPicker';
+import { getReplyPreviewMeta } from './MessageBubble';
 
 export const PENDING_PICKER_CHAT_KEY = 'chatter_pending_image_chat_id';
 
@@ -50,11 +51,13 @@ export const MessageInput: React.FC = () => {
     editMessage,
     editingMessage,
     setEditingMessage,
+    replyingToMessage,
+    setReplyingToMessage,
     sendSticker,
     sendVoiceMessage,
     selectedUser,
   } = useChatStore();
-  const { socket } = useAuthStore();
+  const { authUser, socket } = useAuthStore();
   const { theme } = useThemeStore();
   const { showToast } = useToastStore();
   const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
@@ -119,11 +122,23 @@ export const MessageInput: React.FC = () => {
   }, [editingMessage]);
 
   useEffect(() => {
-    if ((!showStickers && !editingMessage) || Platform.OS !== 'android') return;
+    if (!replyingToMessage) return;
+    setShowStickers(false);
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 60);
+  }, [replyingToMessage]);
+
+  useEffect(() => {
+    if ((!showStickers && !editingMessage && !replyingToMessage) || Platform.OS !== 'android') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (editingMessage) {
         setEditingMessage(null);
         setText('');
+        return true;
+      }
+      if (replyingToMessage) {
+        setReplyingToMessage(null);
         return true;
       }
       if (showStickers) {
@@ -133,11 +148,15 @@ export const MessageInput: React.FC = () => {
       return false;
     });
     return () => sub.remove();
-  }, [showStickers, editingMessage, setEditingMessage]);
+  }, [showStickers, editingMessage, replyingToMessage, setEditingMessage, setReplyingToMessage]);
 
   const handleCancelEdit = () => {
     setEditingMessage(null);
     setText('');
+  };
+
+  const handleCancelReply = () => {
+    setReplyingToMessage(null);
   };
 
   const toggleStickerDrawer = () => {
@@ -222,6 +241,7 @@ export const MessageInput: React.FC = () => {
 
     const pendingText = text.trim();
     const pendingImageUri = imagePreview;
+    const pendingReply = replyingToMessage;
 
     // Tactile spring pulse on Send tap
     sendScale.setValue(0.84);
@@ -236,9 +256,29 @@ export const MessageInput: React.FC = () => {
     // Instant reset for immediate 0ms UI feedback
     setText('');
     setImagePreview(null);
+    if (pendingReply) setReplyingToMessage(null);
 
-    const messagePayload: { text?: string; image?: string } = {};
+    const messagePayload: {
+      text?: string;
+      image?: string;
+      replyTo?: ReplyToSnapshot;
+    } = {};
     if (pendingText) messagePayload.text = pendingText;
+    if (pendingReply) {
+      messagePayload.replyTo = {
+        messageId: pendingReply._id,
+        senderId: pendingReply.senderId,
+        senderName:
+          pendingReply.senderId === authUser?._id
+            ? authUser?.fullName
+            : selectedUser?.fullName,
+        text: pendingReply.text,
+        hasImage: Boolean(pendingReply.image),
+        isSticker: Boolean(pendingReply.isSticker),
+        isVoice: Boolean(pendingReply.isVoice),
+        voiceDurationMs: pendingReply.voiceDurationMs,
+      };
+    }
 
     if (pendingImageUri) {
       if (pendingImageUri.startsWith('data:')) {
@@ -404,7 +444,7 @@ export const MessageInput: React.FC = () => {
       style={[
         styles.outerContainer,
         {
-          backgroundColor: theme.base100,
+          backgroundColor: showStickers ? theme.base100 : 'transparent',
           paddingBottom: dynamicBottomPadding,
         },
       ]}
@@ -485,18 +525,15 @@ export const MessageInput: React.FC = () => {
             <View
               style={[
                 styles.editBanner,
-                {
-                  backgroundColor: theme.base100,
-                  borderColor: theme.base300,
-                },
+                { borderBottomColor: cardBorder },
               ]}
             >
               <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
               <View style={styles.editBannerContent}>
                 <View style={styles.editBannerTitleRow}>
-                  <Pencil size={12} color={theme.primary} />
+                  <Pencil size={12} color={theme.primary} strokeWidth={2.2} />
                   <Text style={[styles.editBannerTitle, { color: theme.primary }]}>
-                    Editing message
+                    Edit message
                   </Text>
                 </View>
                 <Text
@@ -508,10 +545,68 @@ export const MessageInput: React.FC = () => {
               </View>
               <TouchableOpacity
                 onPress={handleCancelEdit}
-                style={[styles.editBannerClose, { backgroundColor: theme.base200 }]}
-                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                style={styles.editBannerClose}
+                activeOpacity={0.65}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               >
-                <X size={14} color={theme.baseContentMuted} />
+                <X size={16} color={theme.baseContentMuted} />
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {replyingToMessage && !editingMessage && (
+            <View
+              style={[
+                styles.editBanner,
+                { borderBottomColor: cardBorder },
+              ]}
+            >
+              <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
+              <View style={styles.editBannerContent}>
+                <View style={styles.editBannerTitleRow}>
+                  <CornerUpLeft size={12} color={theme.primary} strokeWidth={2.2} />
+                  <Text
+                    style={[styles.editBannerTitle, { color: theme.primary }]}
+                    numberOfLines={1}
+                  >
+                    Replying to{' '}
+                    {replyingToMessage.senderId === authUser?._id
+                      ? 'yourself'
+                      : firstName || selectedUser?.fullName || 'User'}
+                  </Text>
+                </View>
+                <Text
+                  style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
+                  numberOfLines={1}
+                >
+                  {
+                    getReplyPreviewMeta({
+                      messageId: replyingToMessage._id,
+                      senderId: replyingToMessage.senderId,
+                      text: replyingToMessage.text,
+                      hasImage: Boolean(replyingToMessage.image),
+                      isSticker: Boolean(replyingToMessage.isSticker),
+                      isVoice: Boolean(replyingToMessage.isVoice),
+                      voiceDurationMs: replyingToMessage.voiceDurationMs,
+                    }).label
+                  }
+                </Text>
+              </View>
+              {Boolean(replyingToMessage.image) && (
+                <Image
+                  source={{ uri: replyingToMessage.image }}
+                  style={styles.replyBannerThumb}
+                  contentFit="cover"
+                  cachePolicy="memory-disk"
+                />
+              )}
+              <TouchableOpacity
+                onPress={handleCancelReply}
+                style={styles.editBannerClose}
+                activeOpacity={0.65}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <X size={16} color={theme.baseContentMuted} />
               </TouchableOpacity>
             </View>
           )}
@@ -780,22 +875,20 @@ const styles = StyleSheet.create({
   editBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 12,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingBottom: 9,
     marginBottom: 8,
-    gap: 8,
+    gap: 10,
   },
   editBannerBar: {
-    width: 3,
+    width: 2.5,
     alignSelf: 'stretch',
     borderRadius: 2,
   },
   editBannerContent: {
     flex: 1,
     minWidth: 0,
-    gap: 1,
+    gap: 2,
   },
   editBannerTitleRow: {
     flexDirection: 'row',
@@ -803,17 +896,23 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   editBannerTitle: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '700',
+    letterSpacing: -0.1,
   },
   editBannerPreview: {
     fontSize: 12.5,
   },
   editBannerClose: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  replyBannerThumb: {
+    width: 34,
+    height: 34,
+    borderRadius: 8,
   },
 });

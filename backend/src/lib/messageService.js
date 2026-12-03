@@ -104,11 +104,34 @@ export async function getDisappearDurationMs(userA, userB) {
   }
 }
 
+export function sanitizeReplyTo(raw) {
+  if (!raw || typeof raw !== "object" || !raw.messageId) return null;
+  const messageId = String(raw.messageId).trim().slice(0, 128);
+  if (!messageId) return null;
+  const senderId = raw.senderId ? String(raw.senderId).trim().slice(0, 64) : null;
+  const senderName = raw.senderName ? String(raw.senderName).trim().slice(0, 80) : null;
+  const text =
+    typeof raw.text === "string" && raw.text.trim()
+      ? raw.text.trim().slice(0, 240)
+      : null;
+  return {
+    messageId,
+    ...(senderId ? { senderId } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(text ? { text } : {}),
+    ...(raw.hasImage ? { hasImage: true } : {}),
+    ...(raw.isSticker ? { isSticker: true } : {}),
+    ...(raw.isVoice ? { isVoice: true } : {}),
+    ...(raw.voiceDurationMs ? { voiceDurationMs: Math.max(0, Math.round(Number(raw.voiceDurationMs) || 0)) } : {}),
+  };
+}
+
 export function buildMessagePayload({
   senderId,
   receiverId,
   text,
   imageUrl,
+  replyTo = null,
   delivered = false,
   expiresAt = null,
 }) {
@@ -116,6 +139,7 @@ export function buildMessagePayload({
   const now = new Date();
   const isDelivered = Boolean(delivered);
   const expDate = expiresAt ? new Date(expiresAt) : null;
+  const cleanReply = sanitizeReplyTo(replyTo);
 
   const doc = {
     _id: id,
@@ -123,6 +147,7 @@ export function buildMessagePayload({
     receiverId,
     ...(text !== undefined ? { text } : {}),
     ...(imageUrl !== undefined ? { image: imageUrl } : {}),
+    ...(cleanReply ? { replyTo: cleanReply } : {}),
     delivered: isDelivered,
     deliveredAt: isDelivered ? now : null,
     read: false,
@@ -137,6 +162,7 @@ export function buildMessagePayload({
     receiverId: receiverId.toString(),
     ...(text !== undefined ? { text } : {}),
     ...(imageUrl !== undefined ? { image: imageUrl } : {}),
+    ...(cleanReply ? { replyTo: cleanReply } : {}),
     delivered: isDelivered,
     ...(isDelivered ? { deliveredAt: now.toISOString() } : {}),
     read: false,
@@ -224,6 +250,7 @@ export function getPendingMessagesForUser(userId, now = new Date()) {
       receiverId: rId,
       ...(doc.text !== undefined ? { text: doc.text } : {}),
       ...(doc.image !== undefined ? { image: doc.image } : {}),
+      ...(doc.replyTo?.messageId ? { replyTo: doc.replyTo } : {}),
       delivered: Boolean(doc.delivered),
       read: Boolean(doc.read),
       expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,

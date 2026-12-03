@@ -196,7 +196,7 @@ export const getMessages = async (req, res) => {
 
 export const sendMessages = async (req, res) => {
     try {
-        const { text, image, localId } = req.body;
+        const { text, image, localId, replyTo } = req.body;
         const { id: receiverId } = req.params;
         const senderId = req.user._id;
 
@@ -235,6 +235,7 @@ export const sendMessages = async (req, res) => {
                 receiverId,
                 text,
                 imageUrl,
+                replyTo,
                 delivered: isTargetOnline,
                 expiresAt,
             });

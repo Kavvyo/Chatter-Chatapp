@@ -234,7 +234,7 @@ io.on("connection", (socket) => {
     });
 
     // Fast WebSocket-first text message relay with silent background MongoDB persistence
-    socket.on("sendMessage", async ({ to, text, localId } = {}, ack) => {
+    socket.on("sendMessage", async ({ to, text, localId, replyTo } = {}, ack) => {
         try {
             const senderId = socket.userId;
             if (!senderId || !to) {
@@ -274,6 +274,7 @@ io.on("connection", (socket) => {
                     senderId,
                     receiverId: targetId,
                     text: cleanText,
+                    replyTo,
                     delivered: isTargetOnline,
                     expiresAt,
                 });

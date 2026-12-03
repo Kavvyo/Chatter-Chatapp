@@ -3,6 +3,7 @@ import {
   View,
   Text,
   FlatList,
+  Image,
   StyleSheet,
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -13,6 +14,7 @@ import {
   Vibration,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { BlurTargetView } from 'expo-blur';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Clock, Trash2, UserMinus, Check } from 'lucide-react-native';
 import { useChatStore, type Message } from '../../store/useChatStore';
@@ -22,11 +24,13 @@ import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { ChatHeader } from '../../components/chat/ChatHeader';
 import { MessageBubble } from '../../components/chat/MessageBubble';
-import { MessageActionModal } from '../../components/chat/MessageActionModal';
+import { MessageActionModal, type MessageAnchorRect } from '../../components/chat/MessageActionModal';
 import { MessageInput } from '../../components/chat/MessageInput';
 import { TypingIndicator } from '../../components/chat/TypingIndicator';
 import { useVoicePlayerStore } from '../../lib/voiceMessages';
 import Avatar from '../../components/ui/Avatar';
+
+const CHAT_BG_TILE = require('../../../assets/images/chat-bg-tile.png');
 
 export default function ChatConversationScreen() {
   const { id, unreadCount: paramUnreadCount } = useLocalSearchParams<{ id: string; unreadCount?: string }>();
@@ -42,6 +46,7 @@ export default function ChatConversationScreen() {
     isLoadingOlder,
     selectedUser,
     setSelectedUser,
+    setReplyingToMessage,
     isTyping,
     deleteAllMessages,
     markMessageAsRead,
@@ -53,9 +58,16 @@ export default function ChatConversationScreen() {
   const { friends, unfriendUser } = useFriendsStore();
   const { showAlert, showToast } = useToastStore();
   const [menuVisible, setMenuVisible] = useState(false);
-  const [actionTarget, setActionTarget] = useState<{ message: Message; isSender: boolean } | null>(null);
+  const [actionTarget, setActionTarget] = useState<{
+    message: Message;
+    isSender: boolean;
+    anchor?: MessageAnchorRect;
+  } | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flatListRef = useRef<FlatList<Message>>(null);
+  const chatBlurTargetRef = useRef<React.ComponentRef<typeof View>>(null);
   const initialUnreadCountRef = useRef<number>(
     parseInt(paramUnreadCount || '0', 10) || (id ? useChatStore.getState().unreadCounts[id] || 0 : 0)
   );
@@ -107,6 +119,10 @@ export default function ChatConversationScreen() {
     }
 
     return () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
       useVoicePlayerStore.getState().stop();
       if (id && useChatStore.getState().selectedUser?._id === id) {
         setSelectedUser(null);
@@ -239,16 +255,83 @@ export default function ChatConversationScreen() {
     );
   };
 
-  const handleLongPressMessage = useCallback((message: Message, isSender: boolean) => {
-    if (Platform.OS === 'android') {
-      try {
-        Vibration.vibrate(14);
-      } catch {
-        // ignore
+  const handleLongPressMessage = useCallback(
+    (message: Message, isSender: boolean, anchor?: MessageAnchorRect) => {
+      if (Platform.OS === 'android') {
+        try {
+          Vibration.vibrate(14);
+        } catch {
+          // ignore
+        }
       }
-    }
-    setActionTarget({ message, isSender });
-  }, []);
+      setActionTarget({ message, isSender, anchor });
+    },
+    []
+  );
+
+  const handleReplyMessage = useCallback(
+    (message: Message) => {
+      setReplyingToMessage(message);
+    },
+    [setReplyingToMessage]
+  );
+
+  const handlePressReplyQuote = useCallback(
+    (targetMessageId: string) => {
+      const idx = reversedMessages.findIndex(
+        (m) => m._id === targetMessageId || m.localId === targetMessageId
+      );
+      if (idx === -1) {
+        showToast('Original message is older or deleted', 'info');
+        return;
+      }
+
+      const targetId = reversedMessages[idx]._id;
+      try {
+        flatListRef.current?.scrollToIndex({
+          index: idx,
+          animated: true,
+          viewPosition: 0.45,
+        });
+      } catch {
+        // Handled by onScrollToIndexFailed
+      }
+
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+      }
+      setHighlightedMessageId(null);
+      requestAnimationFrame(() => {
+        setHighlightedMessageId(targetId);
+      });
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMessageId(null);
+        highlightTimerRef.current = null;
+      }, 1350);
+    },
+    [reversedMessages, showToast]
+  );
+
+  const handleScrollToIndexFailed = useCallback(
+    (info: { index: number; averageItemLength: number }) => {
+      flatListRef.current?.scrollToOffset({
+        offset: Math.max(0, info.averageItemLength * info.index),
+        animated: true,
+      });
+      setTimeout(() => {
+        try {
+          flatListRef.current?.scrollToIndex({
+            index: info.index,
+            animated: true,
+            viewPosition: 0.45,
+          });
+        } catch {
+          // ignore if list shrunk
+        }
+      }, 180);
+    },
+    []
+  );
 
   const renderItem = useCallback(
     ({ item }: { item: Message }) => {
@@ -277,24 +360,54 @@ export default function ChatConversationScreen() {
             message={item}
             isSender={item.senderId === authUser?._id}
             senderAvatar={selectedUser?.profilePic}
+            peerName={selectedUser?.fullName}
+            isHighlighted={highlightedMessageId === item._id}
             onLongPress={handleLongPressMessage}
+            onReply={handleReplyMessage}
+            onPressReplyQuote={handlePressReplyQuote}
           />
         </View>
       );
     },
-    [authUser?._id, selectedUser?.profilePic, firstUnreadId, theme, handleLongPressMessage]
+    [
+      authUser?._id,
+      selectedUser?.profilePic,
+      selectedUser?.fullName,
+      firstUnreadId,
+      highlightedMessageId,
+      theme,
+      handleLongPressMessage,
+      handleReplyMessage,
+      handlePressReplyQuote,
+    ]
   );
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
-      {/* Chat Header */}
-      <ChatHeader onMenuPress={handleMenuPress} />
+    <View style={[styles.container, { backgroundColor: theme.base100 }]}>
+      <BlurTargetView ref={chatBlurTargetRef} style={styles.container}>
+        <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
+          {/* Chat Header */}
+          <ChatHeader onMenuPress={handleMenuPress} />
 
       <KeyboardAvoidingView
         style={styles.keyboardAvoid}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
       >
+        {/* Subtle tiled chat wallpaper */}
+        <Image
+          source={CHAT_BG_TILE}
+          resizeMode="repeat"
+          pointerEvents="none"
+          style={[
+            styles.chatBgPattern,
+            {
+              opacity: theme.isDark ? 0.065 : 0.075,
+              tintColor: theme.isDark ? '#ffffff' : theme.baseContent,
+            },
+          ]}
+        />
+
         {/* Messages List (inverted renders recent messages at bottom in 0ms without scroll jump) */}
         {isMessagesLoading ? (
           <View style={styles.loadingContainer}>
@@ -332,6 +445,7 @@ export default function ChatConversationScreen() {
             removeClippedSubviews={Platform.OS === 'android'}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.listContent}
+            onScrollToIndexFailed={handleScrollToIndexFailed}
             onEndReachedThreshold={0.25}
             onEndReached={handleLoadOlder}
             ListHeaderComponent={
@@ -361,12 +475,16 @@ export default function ChatConversationScreen() {
         {/* Bottom Input Field */}
         <MessageInput />
       </KeyboardAvoidingView>
+        </SafeAreaView>
+      </BlurTargetView>
 
       <MessageActionModal
         visible={Boolean(actionTarget)}
         message={actionTarget?.message || null}
         isSender={Boolean(actionTarget?.isSender)}
         peerId={id ? String(id) : ''}
+        anchor={actionTarget?.anchor || null}
+        blurTarget={chatBlurTargetRef}
         onClose={() => setActionTarget(null)}
       />
 
@@ -454,7 +572,7 @@ export default function ChatConversationScreen() {
           </Pressable>
         </Pressable>
       </Modal>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -464,6 +582,16 @@ const styles = StyleSheet.create({
   },
   keyboardAvoid: {
     flex: 1,
+    overflow: 'hidden',
+  },
+  chatBgPattern: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: '100%',
+    height: '100%',
   },
   loadingContainer: {
     flex: 1,

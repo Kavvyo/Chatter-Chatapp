@@ -45,6 +45,17 @@ import {
 import { useStickerStore } from './useStickerStore';
 import { useToastStore } from './useToastStore';
 
+export interface ReplyToSnapshot {
+  messageId: string;
+  senderId: string;
+  senderName?: string;
+  text?: string;
+  hasImage?: boolean;
+  isSticker?: boolean;
+  isVoice?: boolean;
+  voiceDurationMs?: number;
+}
+
 export interface Message {
   _id: string;
   localId?: string;
@@ -53,6 +64,7 @@ export interface Message {
   receiverId: string;
   text?: string;
   image?: string;
+  replyTo?: ReplyToSnapshot | null;
   isSticker?: boolean;
   stickerHash?: string;
   stickerUri?: string;
@@ -765,15 +777,21 @@ interface ChatState {
   typingUsers: Record<string, boolean>;
   isTyping: boolean;
   editingMessage: Message | null;
+  replyingToMessage: Message | null;
 
   hydrateFromCache: (userId: string) => Promise<void>;
   getUsers: (silent?: boolean) => Promise<void>;
   getMessages: (userId: string, forceFull?: boolean) => Promise<void>;
   loadOlderMessages: (userId: string) => Promise<void>;
-  sendMessage: (messageData: { text?: string; image?: string }) => Promise<{ success: boolean; message?: string }>;
+  sendMessage: (messageData: {
+    text?: string;
+    image?: string;
+    replyTo?: ReplyToSnapshot | null;
+  }) => Promise<{ success: boolean; message?: string }>;
   editMessage: (messageId: string, peerId: string, newText: string) => Promise<{ success: boolean; message?: string }>;
   deleteMessage: (messageId: string, peerId: string) => Promise<void>;
   setEditingMessage: (message: Message | null) => void;
+  setReplyingToMessage: (message: Message | null) => void;
   sendSticker: (sticker: StickerItem) => Promise<{ success: boolean; message?: string }>;
   flushPendingStickers: () => Promise<void>;
   sendVoiceMessage: (params: {
@@ -817,6 +835,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   typingUsers: {},
   isTyping: false,
   editingMessage: null,
+  replyingToMessage: null,
 
   hydrateFromCache: async (userId: string) => {
     if (!userId) return;
@@ -1206,6 +1225,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       receiverId: peerId,
       text: messageData.text,
       image: messageData.image,
+      ...(messageData.replyTo ? { replyTo: messageData.replyTo } : {}),
       read: false,
       createdAt: new Date(now).toISOString(),
     };
@@ -1253,7 +1273,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
           socket.emit(
             'sendMessage',
-            { to: peerId, text: messageData.text, localId: tempId },
+            {
+              to: peerId,
+              text: messageData.text,
+              localId: tempId,
+              ...(messageData.replyTo ? { replyTo: messageData.replyTo } : {}),
+            },
             (ack?: { ok: boolean; message?: Message | string; blocked?: boolean }) => {
               if (settled) return;
               settled = true;
@@ -1945,7 +1970,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  setEditingMessage: (editingMessage) => set({ editingMessage }),
+  setEditingMessage: (editingMessage) =>
+    set((state) => ({
+      editingMessage,
+      replyingToMessage: editingMessage ? null : state.replyingToMessage,
+    })),
+
+  setReplyingToMessage: (replyingToMessage) =>
+    set((state) => ({
+      replyingToMessage,
+      editingMessage: replyingToMessage ? null : state.editingMessage,
+    })),
 
   editMessage: async (messageId: string, peerId: string, newText: string) => {
     const cleanText = newText.trim();
@@ -2074,6 +2109,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       messages: state.selectedUser?._id === peerId ? nextList : state.messages,
       lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latest, myId),
       editingMessage: state.editingMessage?._id === messageId ? null : state.editingMessage,
+      replyingToMessage:
+        state.replyingToMessage?._id === messageId ? null : state.replyingToMessage,
     }));
 
     const socket = useAuthStore.getState().socket;
@@ -2848,6 +2885,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           messages: state.selectedUser?._id === pId ? nextList : state.messages,
           lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, pId, latest, myId),
           editingMessage: state.editingMessage?._id === messageId ? null : state.editingMessage,
+          replyingToMessage:
+            state.replyingToMessage?._id === messageId ? null : state.replyingToMessage,
         }));
       }
     );
@@ -2884,7 +2923,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const peerId = selectedUser?._id;
     const peerMessages = peerId ? get().messagesByUser[peerId] || [] : [];
     const peerTyping = peerId ? Boolean(get().typingUsers[peerId]) : false;
-    set({ selectedUser, isTyping: peerTyping, messages: peerMessages, editingMessage: null });
+    set({
+      selectedUser,
+      isTyping: peerTyping,
+      messages: peerMessages,
+      editingMessage: null,
+      replyingToMessage: null,
+    });
   },
 
   deleteAllMessages: async (userId: string) => {
@@ -3392,7 +3437,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         unreadCounts: nextUnread,
         typingUsers: nextTyping,
         ...(selectedBlocked
-          ? { selectedUser: null, messages: [], isTyping: false, editingMessage: null }
+          ? {
+              selectedUser: null,
+              messages: [],
+              isTyping: false,
+              editingMessage: null,
+              replyingToMessage: null,
+            }
           : {}),
       };
     });
@@ -3424,6 +3475,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       typingUsers: {},
       isTyping: false,
       editingMessage: null,
+      replyingToMessage: null,
     });
   },
 }));

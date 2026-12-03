@@ -38,6 +38,16 @@ const messageSchema = new mongoose.Schema(
             type: Date,
             default: null,
         },
+        replyTo: {
+            messageId: { type: String, default: null },
+            senderId: { type: String, default: null },
+            senderName: { type: String, default: null },
+            text: { type: String, default: null },
+            hasImage: { type: Boolean, default: false },
+            isSticker: { type: Boolean, default: false },
+            isVoice: { type: Boolean, default: false },
+            voiceDurationMs: { type: Number, default: 0 },
+        },
         expiresAt: {
             type: Date,
             default: null,
