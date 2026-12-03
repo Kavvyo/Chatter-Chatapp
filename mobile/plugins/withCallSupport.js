@@ -370,6 +370,15 @@ module.exports = function withCallSupport(config) {
         );
       }
     }
+    if (
+      contents.includes('override fun invokeDefaultOnBackPressed()') &&
+      !contents.match(/invokeDefaultOnBackPressed[\s\S]*?CallPushBridge\.handleAppCloseCleanup/)
+    ) {
+      contents = contents.replace(
+        /(override fun invokeDefaultOnBackPressed\(\)\s*\{)/,
+        '$1\n      CallPushBridge.handleAppCloseCleanup(applicationContext)'
+      );
+    }
     if (!contents.includes('override fun onNewIntent(')) {
       contents = contents.replace(
         'override fun getMainComponentName(): String = "main"',

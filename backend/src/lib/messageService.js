@@ -6,6 +6,80 @@ import { getConversationPairKey } from "../models/conversationClear.model.js";
 // Track messages currently waiting on background DB insertion so instant read receipts never miss them
 const pendingDocs = new Map();
 const disappearDurationCache = new Map();
+// Fast O(1) idempotency cache so Socket.IO + HTTP fallback retries with the same localId never create duplicates
+const recentClientMessages = new Map(); // `${senderId}:${localId}` -> { wire, expiresAtMs }
+const inFlightClientMessages = new Map(); // `${senderId}:${localId}` -> Promise<wire>
+const IDEMPOTENCY_TTL_MS = 2 * 60 * 1000;
+
+function makeIdempotencyKey(senderId, localId) {
+  if (!senderId || !localId || typeof localId !== "string") return null;
+  const clean = localId.trim();
+  if (!clean) return null;
+  return `${senderId.toString()}:${clean}`;
+}
+
+export function getRecentMessageByLocalId(senderId, localId) {
+  const key = makeIdempotencyKey(senderId, localId);
+  if (!key) return null;
+  const entry = recentClientMessages.get(key);
+  if (!entry) return null;
+  if (entry.expiresAtMs <= Date.now()) {
+    recentClientMessages.delete(key);
+    return null;
+  }
+  return entry.wire;
+}
+
+export function getInFlightMessageByLocalId(senderId, localId) {
+  const key = makeIdempotencyKey(senderId, localId);
+  if (!key) return null;
+  return inFlightClientMessages.get(key) || null;
+}
+
+export function runWithMessageIdempotency(senderId, localId, producerFn) {
+  const key = makeIdempotencyKey(senderId, localId);
+  if (!key) {
+    return producerFn().then((wire) => ({ wire, deduplicated: false }));
+  }
+
+  const existing = getRecentMessageByLocalId(senderId, localId);
+  if (existing) {
+    return Promise.resolve({ wire: existing, deduplicated: true });
+  }
+
+  const inFlight = inFlightClientMessages.get(key);
+  if (inFlight) {
+    return inFlight.then((wire) => ({ wire, deduplicated: true }));
+  }
+
+  // Opportunistic prune to keep memory bounded
+  if (recentClientMessages.size > 4000) {
+    const now = Date.now();
+    for (const [k, v] of recentClientMessages.entries()) {
+      if (v.expiresAtMs <= now) recentClientMessages.delete(k);
+    }
+  }
+
+  const promise = Promise.resolve()
+    .then(() => producerFn())
+    .then((wire) => {
+      if (wire) {
+        recentClientMessages.set(key, {
+          wire,
+          expiresAtMs: Date.now() + IDEMPOTENCY_TTL_MS,
+        });
+      }
+      inFlightClientMessages.delete(key);
+      return wire;
+    })
+    .catch((err) => {
+      inFlightClientMessages.delete(key);
+      throw err;
+    });
+
+  inFlightClientMessages.set(key, promise);
+  return promise.then((wire) => ({ wire, deduplicated: false }));
+}
 
 export function setDisappearCache(userA, userB, durationMs) {
   if (!userA || !userB) return;

@@ -1234,33 +1234,64 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     try {
       let confirmed: Message | null = null;
+      let rejectedMessage: string | null = null;
 
       // Text-only messages travel directly over WebSocket; images use HTTP upload
       if (!messageData.image && messageData.text && socket?.connected) {
-        confirmed = await new Promise<Message | null>((resolve) => {
+        const sockResult = await new Promise<{
+          message: Message | null;
+          rejected?: string;
+          blocked?: boolean;
+        }>((resolve) => {
           let settled = false;
           const timer = setTimeout(() => {
             if (!settled) {
               settled = true;
-              resolve(null);
+              resolve({ message: null });
             }
-          }, 1500);
+          }, 4500);
 
           socket.emit(
             'sendMessage',
             { to: peerId, text: messageData.text, localId: tempId },
-            (ack?: { ok: boolean; message?: Message }) => {
+            (ack?: { ok: boolean; message?: Message | string; blocked?: boolean }) => {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
-              resolve(ack?.ok && ack.message ? ack.message : null);
+              if (ack?.ok && ack.message && typeof ack.message === 'object') {
+                resolve({ message: ack.message });
+              } else if (ack?.ok === false) {
+                resolve({
+                  message: null,
+                  blocked: Boolean(ack.blocked),
+                  rejected:
+                    typeof ack.message === 'string' ? ack.message : 'Failed to send message',
+                });
+              } else {
+                resolve({ message: null });
+              }
             }
           );
         });
+
+        if (sockResult.blocked) {
+          useAuthStore.getState().addBlockedPeerId(peerId);
+        }
+        if (sockResult.rejected) {
+          rejectedMessage = sockResult.rejected;
+        }
+        confirmed = sockResult.message;
+      }
+
+      if (rejectedMessage) {
+        throw new Error(rejectedMessage);
       }
 
       if (!confirmed) {
-        const res = await axiosInstance.post(`/messages/send/${peerId}`, messageData);
+        const res = await axiosInstance.post(`/messages/send/${peerId}`, {
+          ...messageData,
+          localId: tempId,
+        });
         confirmed = res.data as Message;
       }
 
@@ -1277,7 +1308,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const hasTarget = currentList.some(
           (m) => m._id === tempId || m.localId === tempId || m._id === confirmedWithRead._id
         );
-        const replaced = hasTarget
+        const rawReplaced = hasTarget
           ? currentList.map((m) =>
               m._id === tempId || m.localId === tempId || m._id === confirmedWithRead._id
                 ? {
@@ -1288,6 +1319,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 : m
             )
           : [...currentList, { ...confirmedWithRead, localId: tempId, clientCreatedAt: now }];
+
+        // Guarantee zero duplicate _id entries even if ack and socket mirror race
+        const seenIds = new Set<string>();
+        const replaced: Message[] = [];
+        for (const item of rawReplaced) {
+          if (seenIds.has(item._id)) continue;
+          seenIds.add(item._id);
+          replaced.push(item);
+        }
+
         if (myId !== 'temp_me') setCachedMessages(myId, peerId, replaced);
         return {
           messages: state.selectedUser?._id === peerId ? replaced : state.messages,
@@ -1306,6 +1347,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       return { success: true };
     } catch (error: any) {
+      if (error?.response?.status === 403 && error?.response?.data?.blocked) {
+        useAuthStore.getState().addBlockedPeerId(peerId);
+      }
       set((state) => {
         const currentList = state.messagesByUser[peerId] || state.messages;
         const rolledBack = currentList.filter((m) => m._id !== tempId);
@@ -1320,7 +1364,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ),
         };
       });
-      const message = error.response?.data?.message || 'Failed to send message';
+      const message = error.response?.data?.message || error?.message || 'Failed to send message';
       return { success: false, message };
     }
   },

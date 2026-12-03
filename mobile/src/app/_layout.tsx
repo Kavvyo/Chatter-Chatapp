@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AppState, View, StyleSheet, Platform, NativeEventEmitter, NativeModules } from 'react-native';
+import { AppState, BackHandler, View, StyleSheet, Platform, NativeEventEmitter, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { StatusBar } from 'expo-status-bar';
@@ -21,13 +21,17 @@ import { useToastStore } from '../store/useToastStore';
 import { getActiveAppPreset, setScreenshotProtection } from '../lib/callAudio';
 import { setupCallNotificationListeners } from '../lib/notifications';
 import {
+  consumePendingAutoClearBefore,
   consumePendingCallActions,
+  isNativeCallUiAvailable,
   shouldBypassInitialBiometricLock,
+  subscribeAutoClearTriggered,
   subscribeBackgroundVoiceDownloaded,
   subscribeNativeCallActions,
   subscribeNativeCallControls,
   subscribeNativeIncomingCalls,
 } from '../lib/callPush';
+import { axiosInstance } from '../lib/axios';
 import { IncomingCallModal } from '../components/call/IncomingCallModal';
 import { ActiveCallView } from '../components/call/ActiveCallView';
 import { ThemedToast } from '../components/ui/ThemedToast';
@@ -43,6 +47,7 @@ export default function RootLayout() {
   const { theme, loadTheme } = useThemeStore();
   const {
     biometricsEnabled,
+    autoClearChatsOnClose,
     appPreset,
     notesVaultUnlocked,
     isLoaded: isPrivacyLoaded,
@@ -126,6 +131,11 @@ export default function RootLayout() {
       }
       if (nextState === 'active') {
         useChatStore.getState().purgeExpiredLocalMessages();
+        consumePendingAutoClearBefore().then((beforeIso) => {
+          if (beforeIso) {
+            useChatStore.getState().clearAllChatsLocal(beforeIso);
+          }
+        });
         const bgAt = backgroundedAtRef.current;
         backgroundedAtRef.current = null;
         if (authUser) {
@@ -339,6 +349,10 @@ export default function RootLayout() {
     const unsubBgVoice = subscribeBackgroundVoiceDownloaded((payload) => {
       useChatStore.getState().ingestNativeBackgroundVoice(payload);
     });
+    const unsubAutoClear = subscribeAutoClearTriggered((beforeIso) => {
+      useChatStore.getState().clearAllChatsLocal(beforeIso || new Date().toISOString());
+      consumePendingAutoClearBefore().catch(() => {});
+    });
     const unsubControls = subscribeNativeCallControls((control) => {
       const callStore = useCallStore.getState();
       if (control === 'toggle_mic') {
@@ -357,9 +371,27 @@ export default function RootLayout() {
       unsubNative();
       unsubIncoming();
       unsubBgVoice();
+      unsubAutoClear();
       unsubControls();
     };
   }, [authUser?._id]);
+
+  // Expo Go fallback: when native MainActivity hook is unavailable, clear chats on root back exit
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !authUser?._id || !autoClearChatsOnClose || isNativeCallUiAvailable) {
+      return undefined;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      const segs = segments as string[];
+      if (segs[0] === '(tabs)' && !router.canGoBack()) {
+        const cutoffIso = new Date().toISOString();
+        useChatStore.getState().clearAllChatsLocal(cutoffIso);
+        axiosInstance.post('/messages/clear-all', { before: cutoffIso }).catch(() => {});
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [authUser?._id, autoClearChatsOnClose, segments, router]);
 
   // Periodically prune expired disappearing messages from memory & local storage
   useEffect(() => {

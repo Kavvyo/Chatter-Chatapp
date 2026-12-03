@@ -18,6 +18,7 @@ import {
     cancelPendingMessageById,
     updatePendingMessageText,
     getPendingMessagesForUser,
+    runWithMessageIdempotency,
 } from "../lib/messageService.js";
 import ConversationClear, { getConversationPairKey } from "../models/conversationClear.model.js";
 import ConversationSetting, { ALLOWED_DISAPPEAR_DURATIONS_MS } from "../models/conversationSetting.model.js";
@@ -195,68 +196,86 @@ export const getMessages = async (req, res) => {
 
 export const sendMessages = async (req, res) => {
     try {
-        const {text, image} = req.body;
+        const { text, image, localId } = req.body;
         const { id: receiverId } = req.params;
         const senderId = req.user._id;
 
-        if (await isBlockedBetween(senderId, receiverId)) {
-            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
-        }
+        const { wire } = await runWithMessageIdempotency(senderId, localId, async () => {
+            const [blocked, areFriends, disappearAfterMs] = await Promise.all([
+                isBlockedBetween(senderId, receiverId),
+                checkAreFriends(senderId, receiverId),
+                getDisappearDurationMs(senderId, receiverId),
+            ]);
 
-        const areFriends = await checkAreFriends(senderId, receiverId);
-        if (!areFriends) {
-            return res.status(403).json({ message: "You must be friends to send a message." });
-        }
+            if (blocked) {
+                const err = new Error("This user is unavailable.");
+                err.status = 403;
+                err.blocked = true;
+                throw err;
+            }
 
-        let imageUrl;
-        if(image){
-            const uploadResponse = await cloudinary.uploader.upload(image);
-            imageUrl = uploadResponse.secure_url;
-        }
+            if (!areFriends) {
+                const err = new Error("You must be friends to send a message.");
+                err.status = 403;
+                throw err;
+            }
 
-        const reciverSocketId = getReciverSocketId(receiverId);
-        const isTargetOnline = Boolean(reciverSocketId);
-        const disappearAfterMs = await getDisappearDurationMs(senderId, receiverId);
-        const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+            let imageUrl;
+            if (image) {
+                const uploadResponse = await cloudinary.uploader.upload(image);
+                imageUrl = uploadResponse.secure_url;
+            }
 
-        const { doc, wire } = buildMessagePayload({
-            senderId,
-            receiverId,
-            text,
-            imageUrl,
-            delivered: isTargetOnline,
-            expiresAt,
+            const reciverSocketId = getReciverSocketId(receiverId);
+            const isTargetOnline = Boolean(reciverSocketId);
+            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
+            const { doc, wire: builtWire } = buildMessagePayload({
+                senderId,
+                receiverId,
+                text,
+                imageUrl,
+                delivered: isTargetOnline,
+                expiresAt,
+            });
+
+            // Relay over Socket.IO and respond immediately, persisting asynchronously to MongoDB
+            if (isTargetOnline) {
+                io.to(reciverSocketId).emit("newMessage", builtWire);
+            } else if (req.user) {
+                User.findById(receiverId)
+                    .select("expoPushToken muteAllNotifications")
+                    .lean()
+                    .then((target) => {
+                        if (target?.expoPushToken && !target?.muteAllNotifications) {
+                            sendNewMessagePush({
+                                expoPushToken: target.expoPushToken,
+                                senderId,
+                                senderName: req.user.fullName || "New message",
+                                senderAvatar: req.user.profilePic || "",
+                                messageId: builtWire._id,
+                                text: text || "",
+                                hasImage: Boolean(imageUrl),
+                            });
+                        }
+                    })
+                    .catch(() => {});
+            }
+
+            persistMessageInBackground(doc);
+            return builtWire;
         });
 
-        // Relay over Socket.IO and respond immediately, persisting asynchronously to MongoDB
-        if (isTargetOnline) {
-            io.to(reciverSocketId).emit("newMessage", wire);
-        } else if (req.user) {
-            User.findById(receiverId)
-                .select("expoPushToken muteAllNotifications")
-                .lean()
-                .then((target) => {
-                    if (target?.expoPushToken && !target?.muteAllNotifications) {
-                        sendNewMessagePush({
-                            expoPushToken: target.expoPushToken,
-                            senderId,
-                            senderName: req.user.fullName || "New message",
-                            senderAvatar: req.user.profilePic || "",
-                            messageId: wire._id,
-                            text: text || "",
-                            hasImage: Boolean(imageUrl),
-                        });
-                    }
-                })
-                .catch(() => {});
-        }
-
         res.status(200).json(wire);
-        persistMessageInBackground(doc);
-        
     } catch (error) {
+        if (error?.status) {
+            return res.status(error.status).json({
+                message: error.message,
+                ...(error.blocked ? { blocked: true } : {}),
+            });
+        }
         console.log('Error in sendMessages ', error.message);
-        res.status(500).json({message: 'Internal Server Error'});
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 }
 

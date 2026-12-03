@@ -167,6 +167,22 @@ export async function consumePendingAutoClearBefore(): Promise<string> {
   }
 }
 
+export function subscribeAutoClearTriggered(
+  listener: (beforeIso: string) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onAutoClearTriggered', (payload: any) => {
+    listener(typeof payload?.beforeIso === 'string' ? payload.beforeIso : '');
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
 export function markExternalActivityOpen(durationMs = 120_000): void {
   if (!nativeModule?.markExternalActivityOpen) return;
   try {

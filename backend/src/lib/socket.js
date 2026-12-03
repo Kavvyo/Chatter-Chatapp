@@ -42,6 +42,7 @@ import {
     getDisappearDurationMs,
     cancelPendingMessageById,
     updatePendingMessageText,
+    runWithMessageIdempotency,
 } from './messageService.js';
 
 async function generateCallToken(identity, name, roomName) {
@@ -240,10 +241,6 @@ io.on("connection", (socket) => {
                 if (typeof ack === "function") ack({ ok: false, message: "Invalid sender or recipient" });
                 return;
             }
-            if (await isBlockedBetween(senderId, to)) {
-                if (typeof ack === "function") ack({ ok: false, blocked: true, message: "This user is unavailable." });
-                return;
-            }
 
             const cleanText = typeof text === "string" ? text.trim() : "";
             if (!cleanText) {
@@ -252,61 +249,81 @@ io.on("connection", (socket) => {
             }
 
             const targetId = to.toString();
-            const areFriends = await checkAreFriends(senderId, targetId);
-            if (!areFriends) {
-                if (typeof ack === "function") ack({ ok: false, message: "You must be friends to send a message." });
-                return;
-            }
 
-            const isTargetOnline = Boolean(userSocketsMap.get(targetId)?.size);
-            const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
-            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+            const { wire } = await runWithMessageIdempotency(senderId, localId, async () => {
+                // Parallelize block, friendship, and disappearing lookups for lowest possible latency
+                const [blocked, areFriends, disappearAfterMs] = await Promise.all([
+                    isBlockedBetween(senderId, targetId),
+                    checkAreFriends(senderId, targetId),
+                    getDisappearDurationMs(senderId, targetId),
+                ]);
 
-            const { doc, wire } = buildMessagePayload({
-                senderId,
-                receiverId: targetId,
-                text: cleanText,
-                delivered: isTargetOnline,
-                expiresAt,
+                if (blocked) {
+                    const err = new Error("This user is unavailable.");
+                    err.blocked = true;
+                    throw err;
+                }
+                if (!areFriends) {
+                    throw new Error("You must be friends to send a message.");
+                }
+
+                const isTargetOnline = Boolean(userSocketsMap.get(targetId)?.size);
+                const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
+                const { doc, wire: builtWire } = buildMessagePayload({
+                    senderId,
+                    receiverId: targetId,
+                    text: cleanText,
+                    delivered: isTargetOnline,
+                    expiresAt,
+                });
+
+                const wireWithLocalId = localId ? { ...builtWire, localId } : builtWire;
+
+                // Deliver immediately over live WebSocket before database write settles
+                if (isTargetOnline) {
+                    io.to(targetId).emit("newMessage", builtWire);
+                }
+                // Mirror across sender's other logged-in tabs/devices
+                socket.to(senderId.toString()).emit("newMessage", wireWithLocalId);
+
+                // Persist silently in background
+                persistMessageInBackground(doc);
+
+                if (!isTargetOnline) {
+                    Promise.all([
+                        User.findById(senderId).select("fullName profilePic").lean(),
+                        User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
+                    ])
+                        .then(([sender, target]) => {
+                            if (target?.expoPushToken && !target?.muteAllNotifications) {
+                                sendNewMessagePush({
+                                    expoPushToken: target.expoPushToken,
+                                    senderId,
+                                    senderName: sender?.fullName || "New message",
+                                    senderAvatar: sender?.profilePic || "",
+                                    messageId: builtWire._id,
+                                    text: cleanText,
+                                    hasImage: false,
+                                });
+                            }
+                        })
+                        .catch(() => {});
+                }
+
+                return builtWire;
             });
-
-            // Deliver immediately over live WebSocket before database write settles
-            if (isTargetOnline) {
-                io.to(targetId).emit("newMessage", wire);
-            }
-            // Mirror across sender's other logged-in tabs/devices
-            socket.to(senderId.toString()).emit("newMessage", wire);
 
             if (typeof ack === "function") {
                 ack({ ok: true, message: wire, localId });
             }
-
-            // Persist silently in background
-            persistMessageInBackground(doc);
-
-            if (!isTargetOnline) {
-                Promise.all([
-                    User.findById(senderId).select("fullName profilePic").lean(),
-                    User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
-                ])
-                    .then(([sender, target]) => {
-                        if (target?.expoPushToken && !target?.muteAllNotifications) {
-                            sendNewMessagePush({
-                                expoPushToken: target.expoPushToken,
-                                senderId,
-                                senderName: sender?.fullName || "New message",
-                                senderAvatar: sender?.profilePic || "",
-                                messageId: wire._id,
-                                text: cleanText,
-                                hasImage: false,
-                            });
-                        }
-                    })
-                    .catch(() => {});
-            }
         } catch (err) {
             if (typeof ack === "function") {
-                ack({ ok: false, message: err?.message || "Failed to relay message" });
+                ack({
+                    ok: false,
+                    ...(err?.blocked ? { blocked: true } : {}),
+                    message: err?.message || "Failed to relay message",
+                });
             }
         }
     });

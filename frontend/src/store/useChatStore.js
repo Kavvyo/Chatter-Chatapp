@@ -290,17 +290,18 @@ export const useChatStore = create((set, get) => ({
 
         try {
             let confirmed = null;
+            let rejectedMessage = null;
 
             // Text-only messages travel directly over WebSocket; images use HTTP upload
             if (!messageData.image && messageData.text && socket?.connected) {
-                confirmed = await new Promise((resolve) => {
+                const sockRes = await new Promise((resolve) => {
                     let settled = false;
                     const timer = setTimeout(() => {
                         if (!settled) {
                             settled = true;
-                            resolve(null);
+                            resolve({ message: null });
                         }
-                    }, 1500);
+                    }, 4500);
 
                     socket.emit(
                         "sendMessage",
@@ -309,14 +310,42 @@ export const useChatStore = create((set, get) => ({
                             if (settled) return;
                             settled = true;
                             clearTimeout(timer);
-                            resolve(ack?.ok && ack.message ? ack.message : null);
+                            if (ack?.ok && ack.message && typeof ack.message === "object") {
+                                resolve({ message: ack.message });
+                            } else if (ack?.ok === false) {
+                                resolve({
+                                    message: null,
+                                    blocked: Boolean(ack.blocked),
+                                    rejected:
+                                        typeof ack.message === "string"
+                                            ? ack.message
+                                            : "Failed to send message",
+                                });
+                            } else {
+                                resolve({ message: null });
+                            }
                         }
                     );
                 });
+
+                if (sockRes.blocked) {
+                    useAuthStore.getState().addBlockedPeerId(peerId);
+                }
+                if (sockRes.rejected) {
+                    rejectedMessage = sockRes.rejected;
+                }
+                confirmed = sockRes.message;
+            }
+
+            if (rejectedMessage) {
+                throw new Error(rejectedMessage);
             }
 
             if (!confirmed) {
-                const res = await axiosInstanace.post(`/messages/send/${peerId}`, messageData);
+                const res = await axiosInstanace.post(`/messages/send/${peerId}`, {
+                    ...messageData,
+                    localId: tempId,
+                });
                 confirmed = res.data;
             }
 
@@ -326,18 +355,28 @@ export const useChatStore = create((set, get) => ({
 
             set((state) => {
                 if (state.selectedUser?._id !== peerId) return state;
-                const replaced = state.messages.map((m) =>
+                const mapped = state.messages.map((m) =>
                     m._id === tempId || m.localId === tempId || m._id === confirmedWithRead._id
                         ? { ...confirmedWithRead, localId: m.localId || tempId }
                         : m
                 );
+                const seen = new Set();
+                const replaced = [];
+                for (const item of mapped) {
+                    if (seen.has(item._id)) continue;
+                    seen.add(item._id);
+                    replaced.push(item);
+                }
                 return { messages: replaced };
             });
         } catch (error) {
+            if (error?.response?.status === 403 && error?.response?.data?.blocked) {
+                useAuthStore.getState().addBlockedPeerId(peerId);
+            }
             set((state) => ({
                 messages: state.messages.filter((m) => m._id !== tempId),
             }));
-            toast.error(error.response?.data?.message || "Failed to send message");
+            toast.error(error.response?.data?.message || error?.message || "Failed to send message");
         }
     },
 

@@ -352,6 +352,19 @@ object CallPushBridge {
 
     wipeLocalAsyncStorageChats(context)
 
+    // If JS is still alive (e.g. exiting via hardware Back button instead of swiping from Recents),
+    // immediately clear in-memory Zustand chat state too so reopening never flashes cleared chats.
+    val ctx = reactContextRef
+    if (ctx != null && ctx.hasActiveReactInstance()) {
+      try {
+        val map = Arguments.createMap()
+        map.putString("beforeIso", cutoffIso)
+        ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit("onAutoClearTriggered", map)
+      } catch (_: Throwable) {
+      }
+    }
+
     if (authCookie.isBlank()) return
 
     networkExecutor.execute {
