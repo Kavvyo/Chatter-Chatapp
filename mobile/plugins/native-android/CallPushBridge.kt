@@ -19,9 +19,18 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Rational
 import androidx.annotation.RequiresApi
@@ -32,7 +41,10 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStreamWriter
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
@@ -92,6 +104,8 @@ object CallPushBridge {
   const val KEY_PENDING_CLEAR_BEFORE_ISO = "pending_clear_before_iso"
   const val KEY_LAST_BACKGROUNDED_AT_MS = "last_backgrounded_at_ms"
   const val KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS = "ignore_external_activity_until_ms"
+  const val KEY_PENDING_BG_VOICES = "pending_bg_voices_json"
+  const val VOICE_CHANNEL_ID = "chat_messages"
 
   const val EXTRA_CALL_ACTION = "chatter_call_action"
   const val EXTRA_CALLER_ID = "chatter_caller_id"
@@ -129,6 +143,17 @@ object CallPushBridge {
 
   @Volatile
   private var isSystemPipActive: Boolean = false
+
+  @Volatile
+  private var incomingRingtone: Ringtone? = null
+
+  @Volatile
+  private var incomingVibrator: Vibrator? = null
+
+  private val ringHandler = Handler(Looper.getMainLooper())
+  private val stopAlertsRunnable = Runnable {
+    stopIncomingAlerts()
+  }
 
   @Volatile
   private var lifecycleRegistered: Boolean = false
@@ -366,8 +391,19 @@ object CallPushBridge {
       )
       db.use {
         it.execSQL(
-          "DELETE FROM catalystLocalStorage WHERE key LIKE 'chatter_cache_%_chat_%' OR key LIKE 'chatter_cache_%_unread' OR key LIKE 'chatter_cache_%_sticker_outbox'"
+          "DELETE FROM catalystLocalStorage WHERE key LIKE 'chatter_cache_%_chat_%' OR key LIKE 'chatter_cache_%_unread' OR key LIKE 'chatter_cache_%_sticker_outbox' OR key LIKE 'chatter_cache_%_voice_outbox'"
         )
+      }
+    } catch (_: Throwable) {
+    }
+    try {
+      prefs(context).edit().remove(KEY_PENDING_BG_VOICES).apply()
+      val voiceDir = File(context.applicationContext.filesDir, "chatter_voice")
+      voiceDir.listFiles()?.forEach { child ->
+        try {
+          child.delete()
+        } catch (_: Throwable) {
+        }
       }
     } catch (_: Throwable) {
     }
@@ -593,7 +629,7 @@ object CallPushBridge {
     isMicMuted: Boolean,
     autoEnter: Boolean,
   ): PictureInPictureParams {
-    val aspect = if (isVoice) Rational(21, 10) else Rational(9, 16)
+    val aspect = if (isVoice) Rational(235, 100) else Rational(9, 16)
     val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 
     val muteIntent = Intent(context, CallActionReceiver::class.java).apply {
@@ -768,8 +804,10 @@ object CallPushBridge {
     val fullScreenIntent = Intent(context, IncomingCallActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
         Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+        Intent.FLAG_ACTIVITY_NO_ANIMATION or
         Intent.FLAG_ACTIVITY_SINGLE_TOP or
-        Intent.FLAG_ACTIVITY_CLEAR_TOP
+        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
       putExtra(EXTRA_CALLER_ID, callerId)
       putExtra(EXTRA_CALLER_NAME, resolvedName)
       putExtra(EXTRA_CALLER_AVATAR, callerAvatar)
@@ -780,6 +818,28 @@ object CallPushBridge {
       putExtra(EXTRA_CALL_SENT_AT, sentAtMs)
       putExtra(EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
       putExtra(EXTRA_CALL_SIGNAL_TOKEN, signalToken)
+    }
+
+    val fullScreenEnabled = isFullScreenCallsEnabled(context)
+    val canDirectLaunchOverApps =
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
+
+    if (fullScreenEnabled && canDirectLaunchOverApps) {
+      wakeScreenBrieflyIfNeeded(context)
+      var launchedDirectly = false
+      try {
+        context.startActivity(fullScreenIntent)
+        launchedDirectly = true
+      } catch (_: Throwable) {
+      }
+      if (launchedDirectly) {
+        try {
+          nm.cancel(CALL_NOTIFICATION_ID)
+        } catch (_: Throwable) {
+        }
+        startIncomingAlerts(context)
+        return
+      }
     }
 
     val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -833,7 +893,6 @@ object CallPushBridge {
       .addAction(0, "Decline", declinePi)
       .addAction(0, "Accept", acceptPi)
 
-    val fullScreenEnabled = isFullScreenCallsEnabled(context)
     if (fullScreenEnabled) {
       builder.setFullScreenIntent(fullScreenPi, true)
     }
@@ -842,15 +901,87 @@ object CallPushBridge {
       flags = flags or Notification.FLAG_INSISTENT
     }
     nm.notify(CALL_NOTIFICATION_ID, notification)
+  }
 
-    val canDirectLaunchOverApps =
-      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
-    if (fullScreenEnabled && canDirectLaunchOverApps) {
-      try {
-        context.startActivity(fullScreenIntent)
-      } catch (_: Throwable) {
-      }
+  private fun wakeScreenBrieflyIfNeeded(context: Context) {
+    try {
+      val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      if (pm.isInteractive) return
+      @Suppress("DEPRECATION")
+      val wl = pm.newWakeLock(
+        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+          PowerManager.ACQUIRE_CAUSES_WAKEUP or
+          PowerManager.ON_AFTER_RELEASE,
+        "chatter:incoming_call_wake"
+      )
+      wl.setReferenceCounted(false)
+      wl.acquire(3500L)
+    } catch (_: Throwable) {
     }
+  }
+
+  private fun startIncomingAlerts(context: Context) {
+    stopIncomingAlerts()
+    val appCtx = context.applicationContext
+    try {
+      val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      val ringerMode = am?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+
+      if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val ringtone = RingtoneManager.getRingtone(appCtx, uri)
+        if (ringtone != null) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            ringtone.audioAttributes = AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+              .build()
+          }
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            ringtone.isLooping = true
+          }
+          ringtone.play()
+          incomingRingtone = ringtone
+        }
+      }
+
+      if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
+        val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          (appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+          @Suppress("DEPRECATION")
+          appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+        if (vibrator?.hasVibrator() == true) {
+          val pattern = longArrayOf(0, 600, 450, 600)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0))
+          } else {
+            @Suppress("DEPRECATION")
+            vibrator.vibrate(pattern, 0)
+          }
+          incomingVibrator = vibrator
+        }
+      }
+    } catch (_: Throwable) {
+    }
+    ringHandler.removeCallbacks(stopAlertsRunnable)
+    ringHandler.postDelayed(stopAlertsRunnable, 55_000L)
+  }
+
+  private fun stopIncomingAlerts() {
+    ringHandler.removeCallbacks(stopAlertsRunnable)
+    try {
+      incomingRingtone?.stop()
+    } catch (_: Throwable) {
+    }
+    incomingRingtone = null
+    try {
+      incomingVibrator?.cancel()
+    } catch (_: Throwable) {
+    }
+    incomingVibrator = null
   }
 
   private fun ensureIncomingCallChannel(nm: NotificationManager) {
@@ -888,6 +1019,7 @@ object CallPushBridge {
     if (callId.isNullOrBlank() || callId == lastShownCallId) {
       lastShownCallId = null
     }
+    stopIncomingAlerts()
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(CALL_NOTIFICATION_ID)
@@ -983,5 +1115,229 @@ object CallPushBridge {
         signalToken = signalToken,
       )
     )
+  }
+
+  private fun sanitizeVoiceFileId(raw: String): String {
+    val cleaned = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    return if (cleaned.isBlank()) "voice_${System.currentTimeMillis()}" else cleaned.take(96)
+  }
+
+  private fun formatVoiceDurationLabel(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%d:%02d", mins, secs)
+  }
+
+  /**
+   * Downloads an offline voice message in the background upon receiving an FCM data push,
+   * saves the .m4a directly to local app files, ACKs the backend so MongoDB deletes it immediately,
+   * queues metadata for JS hydration, and shows a local notification if backgrounded.
+   */
+  fun downloadVoiceInBackground(context: Context, payload: Map<String, String>) {
+    val appCtx = context.applicationContext
+    val messageId = payload["messageId"].orEmpty().trim()
+    val senderId = payload["senderId"].orEmpty().trim()
+    if (messageId.isEmpty() || senderId.isEmpty()) return
+
+    val senderName = payload["senderName"].orEmpty().ifBlank { "Chatter User" }
+    val senderAvatar = payload["senderAvatar"].orEmpty()
+    val durationMs = payload["durationMs"]?.toLongOrNull() ?: 0L
+    val waveformRaw = payload["waveform"].orEmpty().ifBlank { "[]" }
+    val createdAt = payload["createdAt"].orEmpty().ifBlank { toIsoUtc(System.currentTimeMillis()) }
+    val expiresAt = payload["expiresAt"].orEmpty()
+
+    networkExecutor.execute {
+      try {
+        val p = prefs(appCtx)
+        val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
+          ?: DEFAULT_API_URL
+        val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
+        if (authCookie.isBlank()) return@execute
+
+        val downloadUrl = "$apiUrl/messages/voice/${Uri.encode(messageId)}"
+        val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+          requestMethod = "GET"
+          connectTimeout = 10_000
+          readTimeout = 20_000
+          setRequestProperty("Cookie", authCookie)
+        }
+
+        val code = conn.responseCode
+        if (code !in 200..299) {
+          conn.disconnect()
+          return@execute
+        }
+
+        val audioBytes = conn.inputStream.use { it.readBytes() }
+        conn.disconnect()
+        if (audioBytes.isEmpty()) return@execute
+
+        val voiceDir = File(appCtx.filesDir, "chatter_voice")
+        if (!voiceDir.exists()) voiceDir.mkdirs()
+        val destFile = File(voiceDir, "${sanitizeVoiceFileId(messageId)}.m4a")
+        FileOutputStream(destFile).use { it.write(audioBytes) }
+        val localUri = Uri.fromFile(destFile).toString()
+
+        // Queue metadata in SharedPreferences so JS imports it cleanly (even if later opened offline)
+        val entry = JSONObject().apply {
+          put("messageId", messageId)
+          put("senderId", senderId)
+          put("senderName", senderName)
+          put("senderAvatar", senderAvatar)
+          put("durationMs", durationMs)
+          put("waveform", waveformRaw)
+          put("localUri", localUri)
+          put("createdAt", createdAt)
+          if (expiresAt.isNotEmpty()) put("expiresAt", expiresAt)
+        }
+        appendPendingBackgroundVoice(appCtx, entry)
+
+        // Immediately ACK to backend so MongoDB deletes the cloud PendingVoice copy right away
+        try {
+          val ackUrl = "$apiUrl/messages/voice/${Uri.encode(messageId)}/ack"
+          val ackConn = (URL(ackUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Cookie", authCookie)
+          }
+          OutputStreamWriter(ackConn.outputStream, Charsets.UTF_8).use { it.write("{}") }
+          ackConn.responseCode
+          ackConn.disconnect()
+        } catch (_: Throwable) {
+        }
+
+        // Notify JS immediately if React context is alive
+        val ctx = reactContextRef
+        if (ctx != null && ctx.hasActiveReactInstance()) {
+          try {
+            ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+              .emit("onBackgroundVoiceDownloaded", jsonToVoiceWritableMap(entry))
+          } catch (_: Throwable) {
+          }
+        }
+
+        // Show local chat notification when app is not foregrounded and not muted / not Notes disguised
+        val appPrefs = appCtx.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
+        val isNotesDisguise = appPrefs.getString("active_launcher_preset", "chatter") == "notes"
+        if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx) && !isNotesDisguise) {
+          showVoiceMessageNotification(appCtx, messageId, senderId, senderName, durationMs)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun appendPendingBackgroundVoice(context: Context, entry: JSONObject) {
+    synchronized(this) {
+      try {
+        val p = prefs(context)
+        val existingRaw = p.getString(KEY_PENDING_BG_VOICES, "[]").orEmpty()
+        val arr = try {
+          JSONArray(existingRaw)
+        } catch (_: Throwable) {
+          JSONArray()
+        }
+        val newId = entry.optString("messageId")
+        val filtered = JSONArray()
+        for (i in 0 until arr.length()) {
+          val item = arr.optJSONObject(i) ?: continue
+          if (item.optString("messageId") != newId) {
+            filtered.put(item)
+          }
+        }
+        filtered.put(entry)
+        // Keep last 60 pending items
+        val trimmed = JSONArray()
+        val start = (filtered.length() - 60).coerceAtLeast(0)
+        for (i in start until filtered.length()) {
+          trimmed.put(filtered.get(i))
+        }
+        p.edit().putString(KEY_PENDING_BG_VOICES, trimmed.toString()).apply()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun jsonToVoiceWritableMap(obj: JSONObject): WritableMap {
+    val map = Arguments.createMap()
+    map.putString("messageId", obj.optString("messageId"))
+    map.putString("senderId", obj.optString("senderId"))
+    map.putString("senderName", obj.optString("senderName"))
+    map.putString("senderAvatar", obj.optString("senderAvatar"))
+    map.putDouble("durationMs", obj.optLong("durationMs", 0L).toDouble())
+    map.putString("waveform", obj.optString("waveform", "[]"))
+    map.putString("localUri", obj.optString("localUri"))
+    map.putString("createdAt", obj.optString("createdAt"))
+    map.putString("expiresAt", obj.optString("expiresAt"))
+    return map
+  }
+
+  fun consumePendingBackgroundVoices(context: Context): WritableArray {
+    val out = Arguments.createArray()
+    synchronized(this) {
+      try {
+        val p = prefs(context)
+        val raw = p.getString(KEY_PENDING_BG_VOICES, "").orEmpty()
+        if (raw.isBlank()) return out
+        p.edit().remove(KEY_PENDING_BG_VOICES).apply()
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          out.pushMap(jsonToVoiceWritableMap(obj))
+        }
+      } catch (_: Throwable) {
+      }
+    }
+    return out
+  }
+
+  private fun showVoiceMessageNotification(
+    context: Context,
+    messageId: String,
+    senderId: String,
+    senderName: String,
+    durationMs: Long,
+  ) {
+    try {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (nm.getNotificationChannel(VOICE_CHANNEL_ID) == null) {
+          val ch = NotificationChannel(
+            VOICE_CHANNEL_ID,
+            "Messages",
+            NotificationManager.IMPORTANCE_HIGH
+          )
+          nm.createNotificationChannel(ch)
+        }
+      }
+
+      val openIntent = Intent(context, MainActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        putExtra("senderId", senderId)
+        putExtra("messageId", messageId)
+      }
+      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val pendingOpen = PendingIntent.getActivity(context, messageId.hashCode(), openIntent, flags)
+
+      val smallIcon = context.applicationInfo.icon
+      val durLabel = formatVoiceDurationLabel(durationMs)
+      val notif = NotificationCompat.Builder(context, VOICE_CHANNEL_ID)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(senderName)
+        .setContentText("Voice message ($durLabel)")
+        .setAutoCancel(true)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setContentIntent(pendingOpen)
+        .build()
+
+      nm.notify(messageId.hashCode(), notif)
+    } catch (_: Throwable) {
+    }
   }
 }

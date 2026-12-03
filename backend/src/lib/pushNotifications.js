@@ -1,6 +1,17 @@
 import axios from "axios";
+import https from "https";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
+const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 20 });
+const expoPushClient = axios.create({
+  httpsAgent: keepAliveAgent,
+  timeout: 4500,
+  headers: {
+    Accept: "application/json",
+    "Accept-Encoding": "gzip, deflate",
+    "Content-Type": "application/json",
+  },
+});
 
 function isValidExpoToken(token) {
   return (
@@ -46,14 +57,7 @@ export async function sendIncomingCallPush({
   };
 
   try {
-    await axios.post(EXPO_PUSH_URL, payload, {
-      headers: {
-        Accept: "application/json",
-        "Accept-Encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-      },
-      timeout: 5000,
-    });
+    await expoPushClient.post(EXPO_PUSH_URL, payload);
     return true;
   } catch (error) {
     console.warn("Failed to dispatch incoming call push notification:", error.message);
@@ -184,6 +188,58 @@ export async function sendNewMessagePush({
     return true;
   } catch (error) {
     console.warn("Failed to dispatch message push notification:", error?.message || error);
+    return false;
+  }
+}
+
+/**
+ * Data-only high-priority push for offline voice messages so Android wakes
+ * ChatterFirebaseMessagingService in the background, downloads the .m4a directly
+ * to device storage, ACKs the backend (deleting cloud copy), and posts a local notification.
+ */
+export async function sendVoiceMessagePush({
+  expoPushToken,
+  senderId,
+  senderName,
+  senderAvatar,
+  messageId,
+  durationMs = 0,
+  waveform = [],
+  mimeType = "audio/mp4",
+  createdAt = "",
+  expiresAt = "",
+}) {
+  if (!isValidExpoToken(expoPushToken)) return false;
+
+  const waveformCompact = Array.isArray(waveform)
+    ? JSON.stringify(waveform.slice(0, 64))
+    : "[]";
+
+  const payload = {
+    to: expoPushToken,
+    priority: "high",
+    ttl: 60 * 60 * 24 * 3, // Match 3-day cloud retention
+    _contentAvailable: true,
+    data: {
+      type: "voice_message",
+      senderId: senderId?.toString() || "",
+      senderName: senderName || "Chatter User",
+      senderAvatar: senderAvatar || "",
+      messageId: messageId?.toString() || "",
+      durationMs: String(Math.max(0, Math.round(Number(durationMs) || 0))),
+      waveform: waveformCompact,
+      mimeType: mimeType || "audio/mp4",
+      createdAt: createdAt || new Date().toISOString(),
+      ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
+      sentAt: String(Date.now()),
+    },
+  };
+
+  try {
+    await expoPushClient.post(EXPO_PUSH_URL, payload);
+    return true;
+  } catch (error) {
+    console.warn("Failed to dispatch voice message push notification:", error?.message || error);
     return false;
   }
 }

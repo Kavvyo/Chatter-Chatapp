@@ -23,6 +23,28 @@ interface NativeCallAudioModule {
   setAppLauncherPreset(presetId: string): boolean;
   enterPictureInPicture(widthRatio: number, heightRatio: number): boolean;
   isInPictureInPictureMode(): boolean;
+  startVoiceRecording(messageId: string): string;
+  getVoiceRecordingAmplitude(): number;
+  stopVoiceRecording(): { uri: string; durationMs: number; sizeBytes: number };
+  cancelVoiceRecording(): boolean;
+  playVoiceFile(uriOrId: string, startPositionMs: number, speed: number): boolean;
+  pauseVoicePlayback(): boolean;
+  resumeVoicePlayback(): boolean;
+  seekVoicePlayback(positionMs: number): boolean;
+  setVoicePlaybackSpeed(speed: number): boolean;
+  stopVoicePlayback(): boolean;
+  getVoicePlaybackStatus(): {
+    isPlaying: boolean;
+    positionMs: number;
+    durationMs: number;
+    uri: string;
+    completed: boolean;
+  };
+  saveVoiceBase64(messageId: string, dataBase64: string): string;
+  readVoiceBase64(uriOrId: string): string;
+  voiceFileExists(uriOrId: string): boolean;
+  deleteVoiceFile(uriOrId: string): boolean;
+  clearAllVoiceFiles(): boolean;
 }
 
 const CallAudioNative: NativeCallAudioModule | null =
@@ -206,6 +228,158 @@ export function enterSystemPictureInPicture(widthRatio = 9, heightRatio = 16): b
 export function isInSystemPictureInPicture(): boolean {
   try {
     return CallAudioNative?.isInPictureInPictureMode() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function startNativeVoiceRecording(messageId: string): string {
+  try {
+    return CallAudioNative?.startVoiceRecording?.(messageId) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function getNativeVoiceRecordingAmplitude(): number {
+  try {
+    return CallAudioNative?.getVoiceRecordingAmplitude?.() ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function stopNativeVoiceRecording(): { uri: string; durationMs: number; sizeBytes: number } {
+  try {
+    const res = CallAudioNative?.stopVoiceRecording?.();
+    if (res && typeof res.uri === 'string') {
+      return {
+        uri: res.uri,
+        durationMs: Number(res.durationMs) || 0,
+        sizeBytes: Number(res.sizeBytes) || 0,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { uri: '', durationMs: 0, sizeBytes: 0 };
+}
+
+export function cancelNativeVoiceRecording(): boolean {
+  try {
+    return CallAudioNative?.cancelVoiceRecording?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function playNativeVoiceFile(uriOrId: string, startPositionMs = 0, speed = 1): boolean {
+  try {
+    return CallAudioNative?.playVoiceFile?.(uriOrId, Math.max(0, Math.round(startPositionMs)), speed) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function pauseNativeVoicePlayback(): boolean {
+  try {
+    return CallAudioNative?.pauseVoicePlayback?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function resumeNativeVoicePlayback(): boolean {
+  try {
+    return CallAudioNative?.resumeVoicePlayback?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function seekNativeVoicePlayback(positionMs: number): boolean {
+  try {
+    return CallAudioNative?.seekVoicePlayback?.(Math.max(0, Math.round(positionMs))) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeVoicePlaybackSpeed(speed: number): boolean {
+  try {
+    return CallAudioNative?.setVoicePlaybackSpeed?.(speed) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function stopNativeVoicePlayback(): boolean {
+  try {
+    return CallAudioNative?.stopVoicePlayback?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeVoicePlaybackStatus(): {
+  isPlaying: boolean;
+  positionMs: number;
+  durationMs: number;
+  uri: string;
+  completed: boolean;
+} {
+  try {
+    const res = CallAudioNative?.getVoicePlaybackStatus?.();
+    if (res) {
+      return {
+        isPlaying: Boolean(res.isPlaying),
+        positionMs: Number(res.positionMs) || 0,
+        durationMs: Number(res.durationMs) || 0,
+        uri: typeof res.uri === 'string' ? res.uri : '',
+        completed: Boolean(res.completed),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { isPlaying: false, positionMs: 0, durationMs: 0, uri: '', completed: false };
+}
+
+export function saveNativeVoiceBase64(messageId: string, dataBase64: string): string {
+  try {
+    return CallAudioNative?.saveVoiceBase64?.(messageId, dataBase64) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function readNativeVoiceBase64(uriOrId: string): string {
+  try {
+    return CallAudioNative?.readVoiceBase64?.(uriOrId) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function nativeVoiceFileExists(uriOrId: string): boolean {
+  try {
+    return CallAudioNative?.voiceFileExists?.(uriOrId) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function deleteNativeVoiceFile(uriOrId: string): boolean {
+  try {
+    return CallAudioNative?.deleteVoiceFile?.(uriOrId) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function clearAllNativeVoiceFiles(): boolean {
+  try {
+    return CallAudioNative?.clearAllVoiceFiles?.() ?? false;
   } catch {
     return false;
   }

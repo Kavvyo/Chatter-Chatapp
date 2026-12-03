@@ -4,6 +4,7 @@ import {create} from 'zustand';
 import {axiosInstanace} from '../lib/axios.js';
 import { useChatStore } from './useChatStore.js';
 import { useCallStore } from './useCallStore.js';
+import { useFriendsStore } from './useFriendsStore.js';
 import { useStickerStore } from './useStickerStore.js';
 import { usePrivacyStore } from './usePrivacyStore.js';
 
@@ -14,6 +15,7 @@ let webDisconnectGraceTimer = null;
 
 export const useAuthStore = create((set, get) => ({
     authUser: null,
+    blockedPeerIds: [],
     isSigningUp: false,
     isLoggingIn:false,
     isUpdatingProfile: false,
@@ -24,16 +26,61 @@ export const useAuthStore = create((set, get) => ({
     isCheckingAuth: true,
     isVerifing: false,
 
+    syncBlockedPeerIds: (ids) => {
+        const clean = Array.from(
+            new Set((Array.isArray(ids) ? ids : []).map((id) => id?.toString()).filter(Boolean))
+        );
+        const blockedSet = new Set(clean);
+        set((state) => {
+            const nextOnline = state.onlineUsers.filter((id) => !blockedSet.has(id));
+            const nextLastSeen = { ...state.lastSeenMap };
+            for (const bid of clean) {
+                delete nextLastSeen[bid];
+            }
+            return {
+                blockedPeerIds: clean,
+                onlineUsers: nextOnline,
+                lastSeenMap: nextLastSeen,
+            };
+        });
+        if (clean.length > 0) {
+            useChatStore.getState().hideBlockedPeers(clean);
+            useFriendsStore.getState().hideBlockedPeers(clean);
+        }
+    },
+
+    addBlockedPeerId: (peerId) => {
+        if (!peerId) return;
+        const pid = peerId.toString();
+        const current = get().blockedPeerIds;
+        if (!current.includes(pid)) {
+            get().syncBlockedPeerIds([...current, pid]);
+        } else {
+            get().syncBlockedPeerIds(current);
+        }
+    },
+
+    removeBlockedPeerId: (peerId) => {
+        if (!peerId) return;
+        const pid = peerId.toString();
+        set((state) => ({
+            blockedPeerIds: state.blockedPeerIds.filter((id) => id !== pid),
+        }));
+    },
+
     checkAuth: async () => {
         try {
             const res = await axiosInstanace.get("/auth/check");
             set({ authUser: res.data });
+            if (Array.isArray(res.data?.blockedPeerIds)) {
+                get().syncBlockedPeerIds(res.data.blockedPeerIds);
+            }
             usePrivacyStore.getState().syncFromAuthUser(res.data);
             get().connectSocket();
 
         } catch (error) {
             console.log('Error in checkAuth: ', error);
-            set({ authUser: null });
+            set({ authUser: null, blockedPeerIds: [] });
         }
         finally{
             set({ isCheckingAuth: false});
@@ -75,7 +122,7 @@ export const useAuthStore = create((set, get) => ({
         try {
             
             await axiosInstanace.post("/auth/logout");
-            set({authUser: null});
+            set({authUser: null, blockedPeerIds: []});
             toast.success("Logged out successfully");
             get().disConnectSocket();
             
@@ -166,9 +213,25 @@ export const useAuthStore = create((set, get) => ({
         });
 
         socket.on("getOnlineUsers", (userIds) => {
-            const normalized = Array.isArray(userIds) ? userIds.map(String) : [];
+            const blockedSet = new Set(get().blockedPeerIds);
+            const normalized = (Array.isArray(userIds) ? userIds.map(String) : []).filter(
+                (id) => !blockedSet.has(id)
+            );
             set({onlineUsers: normalized});
             useChatStore.getState().flushStickerOutbox(normalized);
+        });
+
+        socket.on("userBlocked", ({ peerId } = {}) => {
+            if (!peerId) return;
+            get().addBlockedPeerId(peerId.toString());
+        });
+
+        socket.on("userUnblocked", ({ peerId } = {}) => {
+            if (!peerId) return;
+            get().removeBlockedPeerId(peerId.toString());
+            useFriendsStore.getState().getFriends();
+            useChatStore.getState().getUsers();
+            useChatStore.getState().fetchUnreadCounts();
         });
 
         socket.on("userPrivacyUpdated", (payload) => {
@@ -222,6 +285,7 @@ export const useAuthStore = create((set, get) => ({
         socket.on("userLastSeen", ({ userId, lastSeen }) => {
             if (!userId) return;
             const uid = userId.toString();
+            if (get().blockedPeerIds.includes(uid)) return;
             set((state) => {
                 const nextMap = { ...state.lastSeenMap };
                 if (lastSeen) {
@@ -234,6 +298,7 @@ export const useAuthStore = create((set, get) => ({
         });
 
         socket.on("newFriendship", (newFriendship) => {
+            if (get().blockedPeerIds.includes(newFriendship?.requester?._id?.toString())) return;
             console.log("Received new friend request:", newFriendship);
             toast.success(`${newFriendship.requester.fullName} sent you a friend request`);
         });

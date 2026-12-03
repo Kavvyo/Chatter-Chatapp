@@ -1,6 +1,11 @@
 const fs = require('fs');
 const path = require('path');
-const { withAndroidManifest, withDangerousMod } = require('@expo/config-plugins');
+const {
+  withAndroidManifest,
+  withAndroidStyles,
+  withMainActivity,
+  withDangerousMod,
+} = require('@expo/config-plugins');
 
 const LAUNCHER_ALIASES = [
   {
@@ -16,6 +21,7 @@ const LAUNCHER_ALIASES = [
     label: 'Notes',
     icon: '@mipmap/ic_launcher_notes',
     roundIcon: '@mipmap/ic_launcher_notes',
+    theme: '@style/Theme.App.NotesSplashScreen',
   },
   {
     name: '.MainActivityCalculator',
@@ -73,8 +79,8 @@ module.exports = function withAppLauncherAliases(config) {
     const aliasNames = new Set(LAUNCHER_ALIASES.map((a) => a.name));
     const retained = existing.filter((item) => !aliasNames.has(item?.$?.['android:name']));
 
-    const generated = LAUNCHER_ALIASES.map((preset) => ({
-      $: {
+    const generated = LAUNCHER_ALIASES.map((preset) => {
+      const attrs = {
         'android:name': preset.name,
         'android:targetActivity': '.MainActivity',
         'android:enabled': preset.enabled,
@@ -82,16 +88,74 @@ module.exports = function withAppLauncherAliases(config) {
         'android:label': preset.label,
         'android:icon': preset.icon,
         'android:roundIcon': preset.roundIcon,
-      },
-      'intent-filter': [
-        {
-          action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
-          category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
-        },
-      ],
-    }));
+      };
+      if (preset.theme) {
+        attrs['android:theme'] = preset.theme;
+      }
+      return {
+        $: attrs,
+        'intent-filter': [
+          {
+            action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
+            category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+          },
+        ],
+      };
+    });
 
     application['activity-alias'] = [...retained, ...generated];
+    return cfg;
+  });
+
+  config = withAndroidStyles(config, (cfg) => {
+    const resources = cfg.modResults.resources || (cfg.modResults.resources = {});
+    const styles = resources.style || (resources.style = []);
+    const upsertStyle = (name, parent, items) => {
+      const idx = styles.findIndex((s) => s?.$?.name === name);
+      const entry = {
+        $: { name, parent },
+        item: items.map(([itemName, value, targetApi]) => ({
+          $: targetApi ? { name: itemName, 'tools:targetApi': targetApi } : { name: itemName },
+          _: value,
+        })),
+      };
+      if (idx >= 0) {
+        styles[idx] = entry;
+      } else {
+        styles.push(entry);
+      }
+    };
+
+    upsertStyle('AppThemeNotes', 'AppTheme', [
+      ['android:windowBackground', '#FFFFFF'],
+      ['android:windowLightStatusBar', 'true', '23'],
+      ['android:windowLightNavigationBar', 'true', '27'],
+    ]);
+    upsertStyle('Theme.App.NotesSplashScreen', 'AppThemeNotes', [
+      ['android:windowBackground', '@drawable/notes_splashscreen'],
+      ['android:windowSplashScreenBackground', '#FFFFFF', '31'],
+      ['android:windowSplashScreenAnimatedIcon', '@mipmap/ic_launcher_notes', '31'],
+    ]);
+    return cfg;
+  });
+
+  config = withMainActivity(config, (cfg) => {
+    let contents = cfg.modResults.contents;
+    if (!contents.includes('active_launcher_preset')) {
+      contents = contents.replace(
+        /setTheme\(R\.style\.AppTheme\);?/,
+        [
+          'val activePreset = getSharedPreferences("chatter_app_prefs", android.content.Context.MODE_PRIVATE)',
+          '      .getString("active_launcher_preset", "chatter")',
+          '    if (activePreset == "notes") {',
+          '      setTheme(R.style.AppThemeNotes)',
+          '    } else {',
+          '      setTheme(R.style.AppTheme)',
+          '    }',
+        ].join('\n    ')
+      );
+    }
+    cfg.modResults.contents = contents;
     return cfg;
   });
 

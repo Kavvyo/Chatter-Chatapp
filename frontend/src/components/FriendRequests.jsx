@@ -1,10 +1,15 @@
 import { CircleX, UserCheck } from "lucide-react";
 import { useFriendsStore } from "../store/useFriendsStore";
+import { useAuthStore } from "../store/useAuthStore";
 
 function FriendRequests() {
     const {pendingRequests, acceptRequest, cancelRequest} = useFriendsStore();
+    const { blockedPeerIds } = useAuthStore();
 
-    const filteredRequests = pendingRequests.map(req => req.requester);
+    const blockedSet = new Set(blockedPeerIds || []);
+    const filteredRequests = pendingRequests
+      .map((req) => req.requester)
+      .filter((u) => u?._id && !blockedSet.has(u._id.toString()));
 
 
   return (
@@ -48,7 +53,7 @@ function FriendRequests() {
                       );
                     })}
 
-                    {pendingRequests.length === 0 && (
+                    {filteredRequests.length === 0 && (
                     <span>No pending friend requests</span>
                     )}
           </div>

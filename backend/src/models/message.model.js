@@ -30,6 +30,14 @@ const messageSchema = new mongoose.Schema(
             type: Boolean, 
             default: false 
         },
+        isEdited: {
+            type: Boolean,
+            default: false,
+        },
+        editedAt: {
+            type: Date,
+            default: null,
+        },
         expiresAt: {
             type: Date,
             default: null,

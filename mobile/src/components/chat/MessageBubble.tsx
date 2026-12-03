@@ -4,6 +4,7 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
+  Pressable,
   Modal,
   Animated,
   Easing,
@@ -25,6 +26,7 @@ import { useStickerStore } from '../../store/useStickerStore';
 import { useToastStore } from '../../store/useToastStore';
 import { resolveLocalStickerUri } from '../../lib/stickers';
 import Avatar from '../ui/Avatar';
+import { VoiceMessageBubble } from './VoiceMessageBubble';
 
 interface StickerTransferRingProps {
   mode: 'upload' | 'download';
@@ -213,6 +215,7 @@ interface MessageBubbleProps {
   message: Message;
   isSender: boolean;
   senderAvatar?: string | null;
+  onLongPress?: (message: Message, isSender: boolean) => void;
 }
 
 function formatTime(dateString: string) {
@@ -222,7 +225,7 @@ function formatTime(dateString: string) {
 }
 
 export const MessageBubble = React.memo<MessageBubbleProps>(
-  ({ message, isSender, senderAvatar }) => {
+  ({ message, isSender, senderAvatar, onLongPress }) => {
     const { theme } = useThemeStore();
     const [imageModalVisible, setImageModalVisible] = useState(false);
     const [stickerModalVisible, setStickerModalVisible] = useState(false);
@@ -312,6 +315,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
               <TouchableOpacity
                 activeOpacity={0.88}
                 onPress={() => setStickerModalVisible(true)}
+                onLongPress={() => onLongPress?.(message, isSender)}
+                delayLongPress={350}
                 style={styles.stickerMediaWrap}
               >
                 <Image
@@ -384,8 +389,17 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
               )}
             </View>
           </View>
+        ) : message.isVoice ? (
+          <VoiceMessageBubble
+            message={message}
+            isSender={isSender}
+            peerId={isSender ? message.receiverId : message.senderId}
+            onLongPress={onLongPress ? () => onLongPress(message, isSender) : undefined}
+          />
         ) : (
-          <View
+          <Pressable
+            onLongPress={() => onLongPress?.(message, isSender)}
+            delayLongPress={350}
             style={[
               styles.bubble,
               isSender
@@ -399,7 +413,12 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           {/* Attached Image (cached permanently to memory & disk) */}
           {message.image && (
             <>
-              <TouchableOpacity onPress={() => setImageModalVisible(true)} activeOpacity={0.9}>
+              <TouchableOpacity
+                onPress={() => setImageModalVisible(true)}
+                onLongPress={() => onLongPress?.(message, isSender)}
+                delayLongPress={350}
+                activeOpacity={0.9}
+              >
                 <Image
                   source={{ uri: message.image }}
                   style={styles.messageImage}
@@ -439,6 +458,16 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
 
           {/* Timestamp & Read Receipt */}
           <View style={styles.footer}>
+            {message.isEdited && (
+              <Text
+                style={[
+                  styles.editedLabel,
+                  { color: isSender ? theme.primaryContent + '88' : theme.baseContentMuted },
+                ]}
+              >
+                edited
+              </Text>
+            )}
             <Text
               style={[
                 styles.time,
@@ -462,7 +491,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
               </View>
             )}
           </View>
-        </View>
+        </Pressable>
         )}
       </Animated.View>
     );
@@ -471,14 +500,18 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.message._id === next.message._id &&
     prev.message.read === next.message.read &&
     prev.message.delivered === next.message.delivered &&
+    prev.message.isEdited === next.message.isEdited &&
     prev.message.expiresAt === next.message.expiresAt &&
     prev.message.text === next.message.text &&
     prev.message.image === next.message.image &&
     prev.message.stickerUri === next.message.stickerUri &&
     prev.message.stickerHash === next.message.stickerHash &&
     prev.message.stickerStatus === next.message.stickerStatus &&
+    prev.message.voiceUri === next.message.voiceUri &&
+    prev.message.voiceStatus === next.message.voiceStatus &&
     prev.isSender === next.isSender &&
-    prev.senderAvatar === next.senderAvatar
+    prev.senderAvatar === next.senderAvatar &&
+    prev.onLongPress === next.onLongPress
 );
 
 const styles = StyleSheet.create({
@@ -513,6 +546,10 @@ const styles = StyleSheet.create({
   text: {
     fontSize: 15,
     lineHeight: 21,
+  },
+  editedLabel: {
+    fontSize: 10,
+    fontStyle: 'italic',
   },
   messageImage: {
     width: 220,

@@ -338,6 +338,13 @@ export const ActiveCallView = () => {
     setSystemPip(isInSystemPictureInPicture());
     const unsubPip = subscribeNativePipChanged((inPip) => {
       setSystemPip(inPip);
+      const store = useCallStore.getState();
+      if (store.callActive && store.callType !== 'voice') {
+        const hideSelfCorner = inPip || store.isMinimized;
+        webViewRef.current?.injectJavaScript(
+          `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setMinimized(${hideSelfCorner ? 'true' : 'false'});true;`
+        );
+      }
     });
     const appSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
@@ -441,7 +448,10 @@ export const ActiveCallView = () => {
           transform: pan.getTranslateTransform(),
         },
       ]
-    : styles.fullscreenContainer;
+    : [
+        styles.fullscreenContainer,
+        isSystemPip && isVoice && styles.systemVoiceFullscreenBg,
+      ];
 
   return (
     <Animated.View style={containerStyle} pointerEvents={callActive ? 'box-none' : 'none'}>
@@ -507,7 +517,7 @@ export const ActiveCallView = () => {
       {!callActive ? null : isSystemPip ? (
         isVoice ? (
           <View style={styles.systemVoicePipCard}>
-            <Avatar uri={participantAvatar} size={46} />
+            <Avatar uri={participantAvatar} size={42} />
             <View style={styles.systemVoicePipInfo}>
               <Text style={styles.systemVoicePipName} numberOfLines={1}>
                 {participantName}
@@ -518,45 +528,17 @@ export const ActiveCallView = () => {
                   {isConnected
                     ? formatDuration(callDuration)
                     : callStatus === 'ringing'
-                    ? 'Ringing...'
-                    : 'Calling...'}
-                </Text>
-              </View>
-            </View>
-            {isMicMuted && (
-              <View style={styles.systemPipMutePill}>
-                <MicOff size={13} color="#ffffff" />
-              </View>
-            )}
-          </View>
-        ) : (
-          <View style={styles.systemVideoPipOverlay} pointerEvents="none">
-            {!showRemoteVideo && !(isSwapped && !isCameraOff) && (
-              <View style={styles.videoPipAvatarBg}>
-                <Avatar uri={participantAvatar} size={56} />
-                <Text style={styles.systemVideoPipName} numberOfLines={1}>
-                  {participantName}
-                </Text>
-              </View>
-            )}
-            <View style={styles.systemVideoPipFooter}>
-              <View style={styles.videoPipBottomBar}>
-                <Text style={styles.videoPipTimer} numberOfLines={1}>
-                  {isConnected
-                    ? formatDuration(callDuration)
-                    : callStatus === 'ringing'
                     ? 'Ringing'
                     : 'Calling'}
                 </Text>
               </View>
-              {isMicMuted && (
-                <View style={styles.systemPipMutePill}>
-                  <MicOff size={12} color="#ffffff" />
-                </View>
-              )}
             </View>
           </View>
-        )
+        ) : !showRemoteVideo && !(isSwapped && !isCameraOff) ? (
+          <View style={styles.videoPipAvatarBg} pointerEvents="none">
+            <Avatar uri={participantAvatar} size={56} />
+          </View>
+        ) : null
       ) : isInAppMinimized ? (
         <View style={styles.pipTouchLayer} {...panResponder.panHandlers}>
           {isVoice ? (
@@ -796,6 +778,9 @@ const styles = StyleSheet.create({
     zIndex: 999,
     backgroundColor: '#111827',
   },
+  systemVoiceFullscreenBg: {
+    backgroundColor: '#1f2c34',
+  },
   minimizedContainer: {
     position: 'absolute',
     top: 0,
@@ -882,9 +867,9 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    gap: 10,
-    backgroundColor: '#182229',
+    paddingHorizontal: 12,
+    gap: 9,
+    backgroundColor: '#1f2c34',
     zIndex: 12,
   },
   systemVoicePipInfo: {
@@ -892,46 +877,14 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   systemVoicePipName: {
-    color: '#ffffff',
-    fontSize: 14,
+    color: '#e9edef',
+    fontSize: 13,
     fontWeight: '700',
   },
   systemVoicePipTimer: {
     color: '#00a884',
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '600',
-  },
-  systemPipMutePill: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    backgroundColor: 'rgba(239, 68, 68, 0.9)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  systemVideoPipOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    justifyContent: 'flex-end',
-    padding: 8,
-    zIndex: 12,
-  },
-  systemVideoPipName: {
-    color: '#e9edef',
-    fontSize: 12,
-    fontWeight: '700',
-    marginTop: 6,
-    paddingHorizontal: 8,
-    textAlign: 'center',
-  },
-  systemVideoPipFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
   },
   miniEndBtn: {
     width: 30,

@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
 import { create } from 'zustand';
 import { axiosInstance } from '../lib/axios';
 import {
@@ -100,7 +101,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   hideEmail: false,
   autoClearChatsOnClose: false,
   muteAllNotifications: false,
-  appPreset: 'chatter',
+  appPreset: Platform.OS === 'android' ? getActiveAppPreset() : 'chatter',
   notesVaultUnlocked: false,
   peerScreenshotPrivacy: {},
   isLoaded: false,

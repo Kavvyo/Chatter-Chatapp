@@ -24,7 +24,8 @@ type TabSection = 'requests' | 'find' | 'friends';
 export default function FriendsTab() {
   const router = useRouter();
   const { theme } = useThemeStore();
-  const { authUser } = useAuthStore();
+  const { authUser, blockedPeerIds } = useAuthStore();
+  const blockedSet = new Set(blockedPeerIds);
   const {
     friends,
     pendingRequests,
@@ -111,9 +112,12 @@ export default function FriendsTab() {
     );
   };
 
+  const visibleFriends = friends.filter((f) => !blockedSet.has(f._id));
+  const visiblePendingRequests = pendingRequests.filter((r) => !blockedSet.has(r.requester?._id));
+
   // Filter users in the "Find" tab
   const filteredUsers = users.filter((u) => {
-    if (u._id === authUser?._id) return false;
+    if (u._id === authUser?._id || blockedSet.has(u._id)) return false;
     if (!searchQuery.trim()) return true;
     return u.fullName.toLowerCase().includes(searchQuery.toLowerCase().trim());
   });
@@ -142,10 +146,10 @@ export default function FriendsTab() {
           >
             Requests
           </Text>
-          {pendingRequests.length > 0 && (
+          {visiblePendingRequests.length > 0 && (
             <View style={[styles.badge, { backgroundColor: theme.primary }]}>
               <Text style={[styles.badgeText, { color: theme.primaryContent }]}>
-                {pendingRequests.length}
+                {visiblePendingRequests.length}
               </Text>
             </View>
           )}
@@ -181,7 +185,7 @@ export default function FriendsTab() {
               { color: activeTab === 'friends' ? theme.primary : theme.baseContentMuted },
             ]}
           >
-            My Friends ({friends.length})
+            My Friends ({visibleFriends.length})
           </Text>
         </TouchableOpacity>
       </View>
@@ -189,7 +193,7 @@ export default function FriendsTab() {
       {/* Tab 1: Pending Friend Requests */}
       {activeTab === 'requests' && (
         <FlatList
-          data={pendingRequests}
+          data={visiblePendingRequests}
           keyExtractor={(item) => item._id}
           initialNumToRender={10}
           maxToRenderPerBatch={10}
@@ -354,7 +358,7 @@ export default function FriendsTab() {
       {/* Tab 3: My Friends List */}
       {activeTab === 'friends' && (
         <FlatList
-          data={friends}
+          data={visibleFriends}
           keyExtractor={(item) => item._id}
           initialNumToRender={10}
           maxToRenderPerBatch={10}

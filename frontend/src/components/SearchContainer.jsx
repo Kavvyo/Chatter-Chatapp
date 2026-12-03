@@ -1,16 +1,19 @@
 import { useChatStore } from "../store/useChatStore";
 import { useSearchStore } from "../store/useSearchStore";
-import { useFriendsStore } from '../store/useFriendsStore'
+import { useFriendsStore } from '../store/useFriendsStore';
+import { useAuthStore } from '../store/useAuthStore';
 import { Search, UserPlus } from "lucide-react";
 
 function SearchContainer() {
 
     const {users} = useChatStore();
+    const { blockedPeerIds } = useAuthStore();
     const { searchQuery, setSearchQuery } = useSearchStore();
     const {friends, sendRequest} = useFriendsStore();
 
-
+    const blockedSet = new Set(blockedPeerIds || []);
     const filteredUsers = users.filter((user) => {
+        if (blockedSet.has(user._id?.toString())) return false;
         const name = user.fullName.toLowerCase();
         const query = searchQuery.toLowerCase();
         

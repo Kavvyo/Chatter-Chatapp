@@ -14,11 +14,15 @@ export const useFriendsStore = create((set, get) => ({
         set({isFriendsLoading: true});
         try {
             const res = await axiosInstanace.get('/friends/getfriends');
-            set({ friends: res.data });  // Store only verified users
-            usePrivacyStore.getState().setPeerPrivacyBatch(res.data);
+            const blockedSet = new Set(useAuthStore.getState().blockedPeerIds || []);
+            const visibleFriends = (Array.isArray(res.data) ? res.data : []).filter(
+                (f) => !blockedSet.has(f._id?.toString())
+            );
+            set({ friends: visibleFriends });
+            usePrivacyStore.getState().setPeerPrivacyBatch(visibleFriends);
 
         } catch (error) {
-            toast.error(error.response.data.message);
+            toast.error(error.response?.data?.message || "Failed to load friends");
         }
         finally{
             set({isFriendsLoading: false});
@@ -39,7 +43,11 @@ export const useFriendsStore = create((set, get) => ({
     getPendingRequests: async () => {
         try {
           const res = await axiosInstanace.get("/friends/pendingReqs");
-          set({ pendingRequests: res.data }); 
+          const blockedSet = new Set(useAuthStore.getState().blockedPeerIds || []);
+          const visibleReqs = (Array.isArray(res.data) ? res.data : []).filter(
+              (r) => !blockedSet.has(r.requester?._id?.toString())
+          );
+          set({ pendingRequests: visibleReqs }); 
 
         } catch (error) {
           toast.error(error.response?.data?.message || "Failed to load friend requests");
@@ -76,6 +84,9 @@ export const useFriendsStore = create((set, get) => ({
         socket.off("unfriendNotify");
     
         socket.on("newFriendship", (newFriendship) => {
+            if (useAuthStore.getState().blockedPeerIds?.includes(newFriendship?.requester?._id?.toString())) {
+                return;
+            }
             const { pendingRequests } = get();
             set({ pendingRequests: [...pendingRequests, newFriendship] });
             
@@ -105,6 +116,17 @@ export const useFriendsStore = create((set, get) => ({
         socket.off("acceptedFriendship");
         socket.off("unfriendNotify");
 
+    },
+
+    hideBlockedPeers: (blockedIds) => {
+        if (!Array.isArray(blockedIds) || blockedIds.length === 0) return;
+        const blockedSet = new Set(blockedIds.map(String));
+        set((state) => ({
+            friends: state.friends.filter((f) => !blockedSet.has(f._id?.toString())),
+            pendingRequests: state.pendingRequests.filter(
+                (r) => !blockedSet.has(r.requester?._id?.toString())
+            ),
+        }));
     },
 
     unfriendUser: async (userId) => {

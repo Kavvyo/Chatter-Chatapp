@@ -7,12 +7,18 @@ import org.json.JSONObject
 class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
 
   override fun onMessageReceived(remoteMessage: RemoteMessage) {
-    if (CallPushBridge.isNotificationsMuted(applicationContext)) {
+    val payload = extractPayloadMap(remoteMessage.data)
+    val type = payload["type"].orEmpty()
+
+    if (type == "voice_message") {
+      // Always download voice note locally & clear cloud copy even when notifications are muted
+      CallPushBridge.downloadVoiceInBackground(applicationContext, payload)
       return
     }
 
-    val payload = extractPayloadMap(remoteMessage.data)
-    val type = payload["type"].orEmpty()
+    if (CallPushBridge.isNotificationsMuted(applicationContext)) {
+      return
+    }
 
     if (type == "call_ended" || type == "call_cancelled") {
       val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]

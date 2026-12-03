@@ -61,6 +61,7 @@ export function sanitizeUserForPeer(userDoc, { isSelf = false } = {}) {
   delete plain.otp;
   delete plain.otpExpires;
   delete plain.expoPushToken;
+  delete plain.blockedUsers;
 
   if (!isSelf && plain.hideLastSeen) {
     plain.lastSeen = null;

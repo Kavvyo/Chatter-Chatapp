@@ -27,10 +27,12 @@ export interface AuthUser {
   isPublic?: boolean;
   hideEmail?: boolean;
   muteAllNotifications?: boolean;
+  blockedPeerIds?: string[];
 }
 
 interface AuthState {
   authUser: AuthUser | null;
+  blockedPeerIds: string[];
   isSigningUp: boolean;
   isLoggingIn: boolean;
   isUpdatingProfile: boolean;
@@ -41,6 +43,9 @@ interface AuthState {
   isSocketConnected: boolean;
   socket: Socket | null;
 
+  syncBlockedPeerIds: (ids: string[]) => void;
+  addBlockedPeerId: (peerId: string) => void;
+  removeBlockedPeerId: (peerId: string) => void;
   checkAuth: () => Promise<void>;
   signUp: (data: { fullName: string; email: string; password: string }) => Promise<{ success: boolean; message?: string }>;
   logIn: (data: { email: string; password: string }) => Promise<{ success: boolean; message?: string }>;
@@ -87,10 +92,15 @@ function syncChatStateOnActiveOrConnect() {
     if (socket?.connected && typeof socket.hasListeners === 'function' && socket.hasListeners('newSticker')) {
       socket.emit('syncPendingStickers');
     }
+    if (socket?.connected && typeof socket.hasListeners === 'function' && socket.hasListeners('newVoiceMessage')) {
+      socket.emit('syncPendingVoices');
+    }
     const { useChatStore } = require('./useChatStore');
     const chatState = useChatStore.getState();
+    chatState.hydrateBackgroundVoices();
     chatState.fetchUnreadCounts();
     chatState.flushPendingStickers();
+    chatState.flushPendingVoices();
     if (chatState.selectedUser?._id) {
       chatState.getMessages(chatState.selectedUser._id);
       chatState.markMessageAsRead(chatState.selectedUser._id);
@@ -102,6 +112,7 @@ function syncChatStateOnActiveOrConnect() {
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   authUser: null,
+  blockedPeerIds: [],
   isSigningUp: false,
   isLoggingIn: false,
   isUpdatingProfile: false,
@@ -111,6 +122,53 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   lastSeenMap: {},
   isSocketConnected: false,
   socket: null,
+
+  syncBlockedPeerIds: (ids: string[]) => {
+    const clean = Array.from(
+      new Set((Array.isArray(ids) ? ids : []).map((id) => id?.toString()).filter(Boolean))
+    );
+    const blockedSet = new Set(clean);
+    set((state) => {
+      const nextOnline = state.onlineUsers.filter((id) => !blockedSet.has(id));
+      const nextLastSeen = { ...state.lastSeenMap };
+      for (const bid of clean) {
+        delete nextLastSeen[bid];
+      }
+      return {
+        blockedPeerIds: clean,
+        onlineUsers: nextOnline,
+        lastSeenMap: nextLastSeen,
+      };
+    });
+    if (clean.length > 0) {
+      try {
+        const { useChatStore } = require('./useChatStore');
+        const { useFriendsStore } = require('./useFriendsStore');
+        useChatStore.getState().hideBlockedPeers(clean);
+        useFriendsStore.getState().hideBlockedPeers(clean);
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  addBlockedPeerId: (peerId: string) => {
+    if (!peerId) return;
+    const pid = peerId.toString();
+    const current = get().blockedPeerIds;
+    if (!current.includes(pid)) {
+      get().syncBlockedPeerIds([...current, pid]);
+    } else {
+      get().syncBlockedPeerIds(current);
+    }
+  },
+
+  removeBlockedPeerId: (peerId: string) => {
+    if (!peerId) return;
+    const pid = peerId.toString();
+    const next = get().blockedPeerIds.filter((id) => id !== pid);
+    set({ blockedPeerIds: next });
+  },
 
   checkAuth: async () => {
     let hydratedFromCache = false;
@@ -152,6 +210,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         }
       }
       set({ authUser: freshUser, isCheckingAuth: false });
+      if (Array.isArray(freshUser?.blockedPeerIds)) {
+        get().syncBlockedPeerIds(freshUser.blockedPeerIds);
+      }
       await setCachedAuthUser(freshUser);
       try {
         const { usePrivacyStore } = require('./usePrivacyStore');
@@ -238,7 +299,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         await clearUserDataCaches(userId);
       }
       get().disConnectSocket();
-      set({ authUser: null, onlineUsers: [] });
+      set({ authUser: null, blockedPeerIds: [], onlineUsers: [] });
       try {
         const { useChatStore } = require('./useChatStore');
         const { useFriendsStore } = require('./useFriendsStore');
@@ -330,10 +391,35 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ socket, isSocketConnected: socket.connected });
 
     socket.on('getOnlineUsers', (userIds: string[]) => {
-      set({ onlineUsers: Array.isArray(userIds) ? userIds.map(String) : [] });
+      const blockedSet = new Set(get().blockedPeerIds);
+      const filtered = (Array.isArray(userIds) ? userIds.map(String) : []).filter(
+        (id) => !blockedSet.has(id)
+      );
+      set({ onlineUsers: filtered });
       try {
         const { useChatStore } = require('./useChatStore');
-        useChatStore.getState().flushPendingStickers();
+        const chatStore = useChatStore.getState();
+        chatStore.flushPendingStickers();
+        chatStore.flushPendingVoices();
+      } catch {
+        // ignore
+      }
+    });
+
+    socket.on('userBlocked', ({ peerId }: { peerId?: string }) => {
+      if (!peerId) return;
+      get().addBlockedPeerId(peerId.toString());
+    });
+
+    socket.on('userUnblocked', ({ peerId }: { peerId?: string }) => {
+      if (!peerId) return;
+      get().removeBlockedPeerId(peerId.toString());
+      try {
+        const { useFriendsStore } = require('./useFriendsStore');
+        const { useChatStore } = require('./useChatStore');
+        useFriendsStore.getState().getFriends(true);
+        useChatStore.getState().getUsers(true);
+        useChatStore.getState().fetchUnreadCounts();
       } catch {
         // ignore
       }
@@ -342,6 +428,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     socket.on('userLastSeen', ({ userId, lastSeen }: { userId?: string; lastSeen?: string | null }) => {
       if (!userId) return;
       const uid = userId.toString();
+      if (get().blockedPeerIds.includes(uid)) return;
       set((state) => {
         const nextMap = { ...state.lastSeenMap };
         if (lastSeen) {

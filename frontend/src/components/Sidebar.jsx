@@ -7,7 +7,7 @@ import { useFriendsStore } from "../store/useFriendsStore";
 
 function Sidebar() {
   const {getUsers, selectedUser, setSelectedUser, unreadCounts} = useChatStore();
-  const {onlineUsers} = useAuthStore();
+  const {onlineUsers, blockedPeerIds} = useAuthStore();
   const {friends, getFriends, isFriendsLoading} = useFriendsStore();
   const [showOnlineOnly, setShowOnlineOnly] = useState(false);
 
@@ -16,7 +16,11 @@ function Sidebar() {
     getUsers();
   }, [getFriends, getUsers]); 
 
-  const filterdUsers = showOnlineOnly ? friends.filter(user => onlineUsers.includes(user._id)) : friends;
+  const blockedSet = new Set(blockedPeerIds || []);
+  const visibleFriends = friends.filter((user) => !blockedSet.has(user._id?.toString()));
+  const filterdUsers = showOnlineOnly
+    ? visibleFriends.filter((user) => onlineUsers.includes(user._id))
+    : visibleFriends;
  
 
   if(isFriendsLoading) return <SidebarSkeleton />
@@ -99,7 +103,7 @@ function Sidebar() {
           <div className="text-center text-zinc-500 py-4">No online Friends</div>
         )}
 
-        {friends.length === 0 && !showOnlineOnly && (
+        {visibleFriends.length === 0 && !showOnlineOnly && (
           <div className="text-center text-zinc-500 py-4">You don't have any friends</div>
         )}
       </div>

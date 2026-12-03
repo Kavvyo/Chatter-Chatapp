@@ -4,6 +4,7 @@ import cloudinary from '../lib/cloudinary.js'
 import { genrateToken } from '../lib/utils.js';
 import { sendEmail } from '../lib/sendEmail.js'
 import { cacheUserPrivacy, sanitizeUserForPeer } from '../lib/privacy.js';
+import { getBlockedPeerIdsForUser } from '../lib/block.helper.js';
 import { io, broadcastOnlineUsers } from '../lib/socket.js';
 
 export const signup = async (req, res) => {
@@ -67,6 +68,7 @@ export const login = async (req, res) => {
         if(!isPasswordCorrect) return res.status(400).json({message: "Invalid credentials"});
 
         genrateToken(user._id, res);
+        const blockedPeerIds = Array.from(await getBlockedPeerIdsForUser(user._id));
 
         res.status(200).json({
             _id: user._id,
@@ -80,6 +82,7 @@ export const login = async (req, res) => {
             isPublic: user.isPublic !== false,
             hideEmail: Boolean(user.hideEmail),
             muteAllNotifications: Boolean(user.muteAllNotifications),
+            blockedPeerIds,
         })
     } catch (error) {
         console.log('Error login controller', error.message);
@@ -115,9 +118,11 @@ export const updateProfile = async(req, res) => {
     }
 };
 
-export const checkAuth = (req, res) => {
+export const checkAuth = async (req, res) => {
     try {
-        res.status(200).json(sanitizeUserForPeer(req.user, { isSelf: true }));
+        const selfPayload = sanitizeUserForPeer(req.user, { isSelf: true });
+        selfPayload.blockedPeerIds = Array.from(await getBlockedPeerIdsForUser(req.user._id));
+        res.status(200).json(selfPayload);
     } catch (error) {
         console.log('Error in checkAuth', error.message);
         res.status(500).json({message: 'Internal Server Error'})

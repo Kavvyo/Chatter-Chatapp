@@ -162,6 +162,29 @@ export async function setPendingStickerOutbox(
   await writeJson(`${userPrefix(userId)}sticker_outbox`, items.slice(-60));
 }
 
+export interface PendingVoiceOutboxItem {
+  messageId: string;
+  peerId: string;
+  voiceUri: string;
+  durationMs: number;
+  waveform: number[];
+  mimeType?: string;
+  createdAt: string;
+}
+
+export async function getPendingVoiceOutbox(
+  userId: string
+): Promise<PendingVoiceOutboxItem[]> {
+  return (await readJson<PendingVoiceOutboxItem[]>(`${userPrefix(userId)}voice_outbox`)) || [];
+}
+
+export async function setPendingVoiceOutbox(
+  userId: string,
+  items: PendingVoiceOutboxItem[]
+): Promise<void> {
+  await writeJson(`${userPrefix(userId)}voice_outbox`, items.slice(-60));
+}
+
 export async function getCachedMessages<T>(userId: string, peerId: string): Promise<T[] | null> {
   return readJson<T[]>(`${userPrefix(userId)}chat_${peerId}`);
 }
@@ -209,6 +232,7 @@ export async function clearAllChatDataCaches(
       (k) =>
         k === `${prefix}unread` ||
         k === `${prefix}sticker_outbox` ||
+        k === `${prefix}voice_outbox` ||
         (!hasCutoff && k === `${prefix}last_messages`) ||
         (!hasCutoff && k === `${prefix}conversation_peers`) ||
         (!hasCutoff && k.startsWith(chatPrefix))

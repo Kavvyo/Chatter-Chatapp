@@ -32,6 +32,7 @@ interface FriendsState {
   unfriendUser: (userId: string) => Promise<{ success: boolean; message?: string }>;
   subscribeToFriendReqests: () => void;
   unSubscribeFromFriendReqests: () => void;
+  hideBlockedPeers: (blockedIds: string[]) => void;
   reset: () => void;
 }
 
@@ -47,19 +48,23 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
       getCachedPendingRequests<FriendRequest>(userId),
     ]);
 
+    const blockedSet = new Set(useAuthStore.getState().blockedPeerIds);
     const updates: Partial<FriendsState> = {};
     if (cachedFriends && cachedFriends.length > 0 && get().friends.length === 0) {
-      updates.friends = cachedFriends;
-      prefetchImageUrls(cachedFriends.map((f) => f.profilePic));
+      const visibleFriends = cachedFriends.filter((f) => !blockedSet.has(f._id));
+      updates.friends = visibleFriends;
+      prefetchImageUrls(visibleFriends.map((f) => f.profilePic));
       try {
         const { usePrivacyStore } = require('./usePrivacyStore');
-        usePrivacyStore.getState().setPeerPrivacyBatch(cachedFriends);
+        usePrivacyStore.getState().setPeerPrivacyBatch(visibleFriends);
       } catch {
         // ignore
       }
     }
     if (cachedPending && cachedPending.length > 0 && get().pendingRequests.length === 0) {
-      updates.pendingRequests = cachedPending;
+      updates.pendingRequests = cachedPending.filter(
+        (req) => !blockedSet.has(req.requester?._id)
+      );
     }
 
     if (Object.keys(updates).length > 0) {
@@ -163,6 +168,7 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
     socket.off('unfriendNotify');
 
     socket.on('newFriendship', (newFriendship: FriendRequest) => {
+      if (useAuthStore.getState().blockedPeerIds.includes(newFriendship.requester?._id)) return;
       const myId = useAuthStore.getState().authUser?._id;
       const updated = [...get().pendingRequests, newFriendship];
       set({ pendingRequests: updated });
@@ -185,6 +191,25 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
     socket.off('newFriendship');
     socket.off('acceptedFriendship');
     socket.off('unfriendNotify');
+  },
+
+  hideBlockedPeers: (blockedIds: string[]) => {
+    if (!blockedIds || blockedIds.length === 0) return;
+    const blockedSet = new Set(blockedIds.map(String));
+    const myId = useAuthStore.getState().authUser?._id;
+    set((state) => {
+      const nextFriends = state.friends.filter((f) => !blockedSet.has(f._id));
+      const nextPending = state.pendingRequests.filter(
+        (r) => !blockedSet.has(r.requester?._id)
+      );
+      if (myId) {
+        if (nextFriends.length !== state.friends.length) setCachedFriends(myId, nextFriends);
+        if (nextPending.length !== state.pendingRequests.length) {
+          setCachedPendingRequests(myId, nextPending);
+        }
+      }
+      return { friends: nextFriends, pendingRequests: nextPending };
+    });
   },
 
   reset: () => {

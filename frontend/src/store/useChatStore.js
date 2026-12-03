@@ -160,8 +160,11 @@ export const useChatStore = create((set, get) => ({
         set({isUsersLoading: true});
         try {
             const res = await axiosInstanace.get('/messages/users');
-            const verifiedUsers = res.data.filter(user => user.isVerified);  // Filter only verified users
-            set({ users: verifiedUsers });  // Store only verified users
+            const blockedSet = new Set(useAuthStore.getState().blockedPeerIds || []);
+            const verifiedUsers = res.data.filter(
+                (user) => user.isVerified && !blockedSet.has(user._id?.toString())
+            );
+            set({ users: verifiedUsers });
             usePrivacyStore.getState().setPeerPrivacyBatch(verifiedUsers);
         } catch (error) {
             toast.error(error.response?.data?.message || "Failed to load users");
@@ -247,6 +250,10 @@ export const useChatStore = create((set, get) => ({
                 markLocalStickersRead(myId, userId, userId);
             }
         } catch (error) {
+            if (error?.response?.status === 403 && error?.response?.data?.blocked) {
+                useAuthStore.getState().addBlockedPeerId(userId);
+                return;
+            }
             toast.error(error.response?.data?.message || "Failed to load messages");
         }
         finally{
@@ -925,6 +932,9 @@ export const useChatStore = create((set, get) => ({
     },
 
     setSelectedUser: (selectedUser) => {
+        if (selectedUser && useAuthStore.getState().blockedPeerIds?.includes(selectedUser._id?.toString())) {
+            return;
+        }
         const { unreadCounts } = get();
         if (selectedUser && unreadCounts[selectedUser._id]) {
             const updatedCounts = { ...unreadCounts };
@@ -936,6 +946,29 @@ export const useChatStore = create((set, get) => ({
         set({ selectedUser });
 
         if(selectedUser) get().markMessageAsRead(selectedUser._id);
+    },
+
+    hideBlockedPeers: (blockedIds) => {
+        if (!Array.isArray(blockedIds) || blockedIds.length === 0) return;
+        const blockedSet = new Set(blockedIds.map(String));
+        set((state) => {
+            const nextUsers = state.users.filter((u) => !blockedSet.has(u._id?.toString()));
+            const nextUnread = { ...state.unreadCounts };
+            const nextTyping = { ...state.typingUsers };
+            for (const bid of blockedSet) {
+                delete nextUnread[bid];
+                delete nextTyping[bid];
+            }
+            const selectedBlocked = Boolean(
+                state.selectedUser?._id && blockedSet.has(state.selectedUser._id.toString())
+            );
+            return {
+                users: nextUsers,
+                unreadCounts: nextUnread,
+                typingUsers: nextTyping,
+                ...(selectedBlocked ? { selectedUser: null, messages: [] } : {}),
+            };
+        });
     },
     
     deleteAllMessages: async (userId) => {
@@ -973,6 +1006,9 @@ export const useChatStore = create((set, get) => ({
                 params: { includeClears: '1' },
             });
             const payload = res.data;
+            if (!Array.isArray(payload) && Array.isArray(payload?.blockedPeerIds)) {
+                useAuthStore.getState().syncBlockedPeerIds(payload.blockedPeerIds);
+            }
             const countsList = Array.isArray(payload) ? payload : payload?.counts || [];
             const disappears = Array.isArray(payload) ? {} : payload?.disappears || {};
             if (!Array.isArray(payload) && payload?.serverNow) {

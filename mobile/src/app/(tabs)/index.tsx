@@ -12,7 +12,7 @@ import {
   Platform,
   Vibration,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   ArrowUp,
@@ -21,11 +21,13 @@ import {
   Clock,
   Image as ImageIcon,
   MessageSquarePlus,
+  Mic,
   Search,
   Sticker as StickerIcon,
   Users,
   X,
 } from 'lucide-react-native';
+import { formatVoiceDuration } from '../../lib/voiceMessages';
 import { useChatStore, ChatUser, Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -68,7 +70,11 @@ function formatConversationTime(iso?: string | null): string {
   return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
 }
 
-function getPreviewSummary(msg: Message): { kind: 'sticker' | 'photo' | 'text'; label: string } {
+function getPreviewSummary(msg: Message): { kind: 'sticker' | 'photo' | 'voice' | 'text'; label: string } {
+  if (msg.isVoice) {
+    const dur = msg.voiceDurationMs ? ` (${formatVoiceDuration(msg.voiceDurationMs)})` : '';
+    return { kind: 'voice', label: `Voice message${dur}` };
+  }
   if (msg.isSticker) {
     return { kind: 'sticker', label: msg.isAnimated ? 'Animated sticker' : 'Sticker' };
   }
@@ -81,6 +87,7 @@ function getPreviewSummary(msg: Message): { kind: 'sticker' | 'photo' | 'text'; 
 
 export default function ChatsTab() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { theme } = useThemeStore();
   const {
     setSelectedUser,
@@ -94,7 +101,8 @@ export default function ChatsTab() {
     purgeExpiredLocalMessages,
   } = useChatStore();
   const { friends, getFriends } = useFriendsStore();
-  const { authUser, onlineUsers } = useAuthStore();
+  const { authUser, onlineUsers, blockedPeerIds } = useAuthStore();
+  const blockedSet = useMemo(() => new Set(blockedPeerIds), [blockedPeerIds]);
   const { showAlert, showToast } = useToastStore();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -139,7 +147,7 @@ export default function ChatsTab() {
 
     const list: ConversationItem[] = [];
     for (const peerId of peerIds) {
-      if (!peerId || peerId === authUser?._id) continue;
+      if (!peerId || peerId === authUser?._id || blockedSet.has(peerId)) continue;
       const lastMessage = lastMessageByUser[peerId];
       const unreadCount = unreadCounts[peerId] || 0;
       if (!lastMessage && unreadCount <= 0) continue;
@@ -159,7 +167,7 @@ export default function ChatsTab() {
 
     list.sort((a, b) => b.sortTimeMs - a.sortTimeMs);
     return list;
-  }, [friends, users, conversationPeers, lastMessageByUser, unreadCounts, authUser?._id]);
+  }, [friends, users, conversationPeers, lastMessageByUser, unreadCounts, authUser?._id, blockedSet]);
 
   const filteredConversations = useMemo(() => {
     const query = searchQuery.toLowerCase().trim();
@@ -189,11 +197,11 @@ export default function ChatsTab() {
 
   const pickerFriends = useMemo(() => {
     const q = friendSearchQuery.toLowerCase().trim();
-    const list = friends.filter((f) =>
-      q ? f.fullName.toLowerCase().includes(q) : true
+    const list = friends.filter(
+      (f) => !blockedSet.has(f._id) && (q ? f.fullName.toLowerCase().includes(q) : true)
     );
     return [...list].sort((a, b) => a.fullName.localeCompare(b.fullName));
-  }, [friends, friendSearchQuery]);
+  }, [friends, friendSearchQuery, blockedSet]);
 
   const handleSelectChat = (user: ChatUser) => {
     const unreadCount = unreadCounts[user._id] || 0;
@@ -242,10 +250,14 @@ export default function ChatsTab() {
   };
 
   const renderOutgoingTick = (msg: Message) => {
-    if (msg._id.startsWith('temp_') || msg.stickerStatus === 'queued') {
+    if (
+      msg._id.startsWith('temp_') ||
+      msg.stickerStatus === 'queued' ||
+      msg.voiceStatus === 'queued'
+    ) {
       return <Clock size={13} color={theme.baseContentMuted} style={styles.inlineIcon} />;
     }
-    if (msg.stickerStatus === 'uploading') {
+    if (msg.stickerStatus === 'uploading' || msg.voiceStatus === 'uploading') {
       return <ArrowUp size={13} color={theme.primary} style={styles.inlineIcon} />;
     }
     if (msg.read) {
@@ -327,6 +339,9 @@ export default function ChatsTab() {
                   {preview.kind === 'sticker' && (
                     <StickerIcon size={14} color={previewColor} style={styles.inlineIcon} />
                   )}
+                  {preview.kind === 'voice' && (
+                    <Mic size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
                   <Text
                     style={[
                       styles.previewText,
@@ -369,17 +384,6 @@ export default function ChatsTab() {
       {/* Top Header */}
       <View style={styles.header}>
         <Text style={[styles.appTitle, { color: theme.baseContent }]}>Chats</Text>
-        <TouchableOpacity
-          onPress={handleOpenNewChatPicker}
-          style={[
-            styles.newChatBtn,
-            { backgroundColor: theme.base200, borderColor: theme.base300 },
-          ]}
-          activeOpacity={0.75}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-        >
-          <MessageSquarePlus size={20} color={theme.primary} />
-        </TouchableOpacity>
       </View>
 
       {/* Category Filter Pills (All / Online / Unread) */}
@@ -519,6 +523,23 @@ export default function ChatsTab() {
         }
       />
 
+      {/* Floating Bottom-Right New Chat Button (WhatsApp-style FAB) */}
+      <TouchableOpacity
+        onPress={handleOpenNewChatPicker}
+        activeOpacity={0.85}
+        accessibilityRole="button"
+        accessibilityLabel="New Chat"
+        style={[
+          styles.newChatFab,
+          {
+            backgroundColor: theme.primary,
+            bottom: (insets.bottom > 0 ? insets.bottom + 6 : 14) + 64 + 16,
+          },
+        ]}
+      >
+        <MessageSquarePlus size={24} color={theme.primaryContent} />
+      </TouchableOpacity>
+
       {/* New Chat Friend Picker Modal */}
       <Modal
         visible={newChatModalVisible}
@@ -652,13 +673,19 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.5,
   },
-  newChatBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    borderWidth: 1,
+  newChatFab: {
+    position: 'absolute',
+    right: 20,
+    width: 56,
+    height: 56,
+    borderRadius: 16,
     justifyContent: 'center',
     alignItems: 'center',
+    elevation: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.28,
+    shadowRadius: 8,
   },
   filterSection: {
     flexDirection: 'row',
@@ -695,7 +722,7 @@ const styles = StyleSheet.create({
   },
   listContent: {
     flexGrow: 1,
-    paddingBottom: 90,
+    paddingBottom: 156,
   },
   chatItem: {
     flexDirection: 'row',

@@ -4,13 +4,12 @@ import {
   AppState,
   Modal,
   Platform,
-  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { Download, ShieldAlert, Sparkles } from 'lucide-react-native';
+import { Download, ShieldAlert } from 'lucide-react-native';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useUpdateStore } from '../../store/useUpdateStore';
 import { canRequestPackageInstalls, formatApkSize } from '../../lib/appUpdater';
@@ -72,7 +71,7 @@ export const AppUpdateModal: React.FC = () => {
         >
           <View style={styles.headerRow}>
             <View style={[styles.iconCircle, { backgroundColor: theme.primary + '1f' }]}>
-              <Sparkles size={22} color={theme.primary} />
+              <Download size={22} color={theme.primary} />
             </View>
             <View style={styles.headerText}>
               <Text style={[styles.title, { color: theme.baseContent }]}>
@@ -85,20 +84,9 @@ export const AppUpdateModal: React.FC = () => {
             </View>
           </View>
 
-          {latestRelease.releaseNotes ? (
-            <ScrollView
-              style={[styles.notesBox, { backgroundColor: theme.base100, borderColor: theme.base300 }]}
-              showsVerticalScrollIndicator={false}
-            >
-              <Text style={[styles.notesText, { color: theme.baseContent }]}>
-                {latestRelease.releaseNotes}
-              </Text>
-            </ScrollView>
-          ) : (
-            <Text style={[styles.subtitle, { color: theme.baseContentMuted }]}>
-              A newer release of Chatter is ready to download and install cleanly over your existing app.
-            </Text>
-          )}
+          <Text style={[styles.subtitle, { color: theme.baseContentMuted }]}>
+            A newer release of Chatter is ready to download and install cleanly over your existing app.
+          </Text>
 
           {downloading && (
             <View style={styles.progressSection}>
@@ -225,16 +213,6 @@ const styles = StyleSheet.create({
   },
   subtitle: {
     fontSize: 13.5,
-    lineHeight: 19,
-  },
-  notesBox: {
-    maxHeight: 150,
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 12,
-  },
-  notesText: {
-    fontSize: 13,
     lineHeight: 19,
   },
   progressSection: {

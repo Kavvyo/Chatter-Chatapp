@@ -109,6 +109,28 @@ export function cancelPendingForUser(userId) {
   return cancelledIds;
 }
 
+export function cancelPendingMessageById(messageId) {
+  if (!messageId) return null;
+  const key = messageId.toString();
+  const doc = pendingDocs.get(key);
+  if (!doc) return null;
+  doc._cancelled = true;
+  pendingDocs.delete(key);
+  return doc;
+}
+
+export function updatePendingMessageText(messageId, senderId, newText, editedAt = new Date()) {
+  if (!messageId || !senderId) return null;
+  const key = messageId.toString();
+  const doc = pendingDocs.get(key);
+  if (!doc || doc._cancelled) return null;
+  if (doc.senderId?.toString() !== senderId.toString()) return null;
+  doc.text = newText;
+  doc.isEdited = true;
+  doc.editedAt = editedAt;
+  return doc;
+}
+
 export function getPendingMessagesForUser(userId, now = new Date()) {
   if (!userId) return [];
   const uid = userId.toString();

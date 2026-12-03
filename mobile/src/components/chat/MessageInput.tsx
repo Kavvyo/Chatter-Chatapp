@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
   View,
+  Text,
   TextInput,
   TouchableOpacity,
   StyleSheet,
@@ -8,11 +9,12 @@ import {
   Platform,
   Animated,
   BackHandler,
+  Vibration,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File } from 'expo-file-system';
 import { Image } from 'expo-image';
-import { Camera, Image as ImageIcon, Send, Smile, X } from 'lucide-react-native';
+import { Camera, Check, Image as ImageIcon, Mic, Pencil, Send, Smile, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import { useChatStore } from '../../store/useChatStore';
@@ -20,6 +22,16 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { markExternalActivityOpen } from '../../lib/callPush';
+import {
+  cancelVoiceRecording,
+  formatVoiceDuration,
+  requestMicrophonePermission,
+  resampleWaveform,
+  sampleVoiceRecordingAmplitude,
+  startVoiceRecording,
+  stopVoiceRecording,
+  useVoicePlayerStore,
+} from '../../lib/voiceMessages';
 import { StickerPicker } from './StickerPicker';
 
 export const PENDING_PICKER_CHAT_KEY = 'chatter_pending_image_chat_id';
@@ -30,12 +42,29 @@ export const MessageInput: React.FC = () => {
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [showStickers, setShowStickers] = useState(false);
-  const { sendMessage, sendSticker, selectedUser } = useChatStore();
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordElapsedMs, setRecordElapsedMs] = useState(0);
+  const [liveBars, setLiveBars] = useState<number[]>([]);
+  const {
+    sendMessage,
+    editMessage,
+    editingMessage,
+    setEditingMessage,
+    sendSticker,
+    sendVoiceMessage,
+    selectedUser,
+  } = useChatStore();
   const { socket } = useAuthStore();
   const { theme } = useThemeStore();
   const { showToast } = useToastStore();
+  const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const typingTimeoutRef = useRef<any>(null);
   const sendScale = useRef(new Animated.Value(1)).current;
+  const recordingIdRef = useRef<string | null>(null);
+  const recordingStartMsRef = useRef<number>(0);
+  const recordedAmpsRef = useRef<number[]>([]);
+  const recordPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const dotPulse = useRef(new Animated.Value(1)).current;
 
   // Recover Android ImagePicker result if OS recreated Activity while external gallery/camera ran
   useEffect(() => {
@@ -80,13 +109,36 @@ export const MessageInput: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!showStickers || Platform.OS !== 'android') return;
+    if (!editingMessage) return;
+    setShowStickers(false);
+    setImagePreview(null);
+    setText(editingMessage.text || '');
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 60);
+  }, [editingMessage]);
+
+  useEffect(() => {
+    if ((!showStickers && !editingMessage) || Platform.OS !== 'android') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      setShowStickers(false);
-      return true;
+      if (editingMessage) {
+        setEditingMessage(null);
+        setText('');
+        return true;
+      }
+      if (showStickers) {
+        setShowStickers(false);
+        return true;
+      }
+      return false;
     });
     return () => sub.remove();
-  }, [showStickers]);
+  }, [showStickers, editingMessage, setEditingMessage]);
+
+  const handleCancelEdit = () => {
+    setEditingMessage(null);
+    setText('');
+  };
 
   const toggleStickerDrawer = () => {
     if (!showStickers) {
@@ -154,6 +206,14 @@ export const MessageInput: React.FC = () => {
   };
 
   const handleSend = async () => {
+    if (editingMessage) {
+      const updatedText = text.trim();
+      if (!updatedText || !selectedUser) return;
+      setText('');
+      await editMessage(editingMessage._id, selectedUser._id, updatedText);
+      return;
+    }
+
     if (!text.trim() && !imagePreview) return;
 
     if (socket && selectedUser) {
@@ -206,6 +266,132 @@ export const MessageInput: React.FC = () => {
     sendMessage(messagePayload);
   };
 
+  useEffect(() => {
+    if (!isRecording) return undefined;
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(dotPulse, { toValue: 0.25, duration: 500, useNativeDriver: true }),
+        Animated.timing(dotPulse, { toValue: 1, duration: 500, useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+      dotPulse.setValue(1);
+    };
+  }, [isRecording, dotPulse]);
+
+  useEffect(() => {
+    return () => {
+      if (recordPollRef.current) {
+        clearInterval(recordPollRef.current);
+        recordPollRef.current = null;
+      }
+      if (recordingIdRef.current) {
+        cancelVoiceRecording();
+        recordingIdRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopRecordingTimer = () => {
+    if (recordPollRef.current) {
+      clearInterval(recordPollRef.current);
+      recordPollRef.current = null;
+    }
+  };
+
+  const handleStartRecording = async () => {
+    if (isRecording || !selectedUser) return;
+    if (Platform.OS !== 'android') {
+      showToast('Voice messages are currently supported on Android', 'info');
+      return;
+    }
+
+    const granted = await requestMicrophonePermission();
+    if (!granted) {
+      showToast('Microphone permission is required for voice messages', 'error');
+      return;
+    }
+
+    Keyboard.dismiss();
+    setShowStickers(false);
+    useVoicePlayerStore.getState().stop();
+
+    const msgId = `voice_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const uri = startVoiceRecording(msgId);
+    if (!uri) {
+      showToast('Could not start voice recording', 'error');
+      return;
+    }
+
+    try {
+      Vibration.vibrate(20);
+    } catch {
+      // ignore
+    }
+
+    recordingIdRef.current = msgId;
+    recordingStartMsRef.current = Date.now();
+    recordedAmpsRef.current = [];
+    setRecordElapsedMs(0);
+    setLiveBars([]);
+    setIsRecording(true);
+
+    stopRecordingTimer();
+    recordPollRef.current = setInterval(() => {
+      const elapsed = Date.now() - recordingStartMsRef.current;
+      const amp = sampleVoiceRecordingAmplitude();
+      recordedAmpsRef.current.push(amp);
+      setRecordElapsedMs(elapsed);
+      setLiveBars((prev) => [...prev.slice(-27), Math.max(12, amp)]);
+
+      // Cap single voice note at 5 minutes to keep cloud & mobile storage fast
+      if (elapsed >= 5 * 60 * 1000) {
+        handleFinishAndSendRecording();
+      }
+    }, 100);
+  };
+
+  const handleCancelRecording = () => {
+    stopRecordingTimer();
+    cancelVoiceRecording();
+    recordingIdRef.current = null;
+    recordedAmpsRef.current = [];
+    setIsRecording(false);
+    setRecordElapsedMs(0);
+    setLiveBars([]);
+  };
+
+  const handleFinishAndSendRecording = async () => {
+    if (!recordingIdRef.current) return;
+    const msgId = recordingIdRef.current;
+    const amps = [...recordedAmpsRef.current];
+    const fallbackElapsed = Date.now() - recordingStartMsRef.current;
+
+    stopRecordingTimer();
+    recordingIdRef.current = null;
+    recordedAmpsRef.current = [];
+    setIsRecording(false);
+    setRecordElapsedMs(0);
+    setLiveBars([]);
+
+    const rec = stopVoiceRecording();
+    const durationMs = rec.durationMs > 0 ? rec.durationMs : fallbackElapsed;
+    if (!rec.uri || durationMs < 450) {
+      showToast('Voice message too short', 'info');
+      return;
+    }
+
+    const waveform = resampleWaveform(amps, 34);
+    await sendVoiceMessage({
+      uri: rec.uri,
+      durationMs,
+      waveform,
+      messageId: msgId,
+    });
+  };
+
   const canSend = Boolean(text.trim() || imagePreview);
   const firstName = selectedUser?.fullName?.split(' ')[0];
   const cardBg = theme.isDark ? theme.neutral : theme.base200;
@@ -223,102 +409,245 @@ export const MessageInput: React.FC = () => {
         },
       ]}
     >
-      {/* Two-row floating rounded composer adapted from screenshot */}
-      <View
-        style={[
-          styles.composerCard,
-          {
-            backgroundColor: cardBg,
-            borderColor: cardBorder,
-          },
-        ]}
-      >
-        {imagePreview && (
-          <View style={styles.previewContainer}>
-            <Image
-              source={{ uri: imagePreview }}
-              style={styles.previewImage}
-              contentFit="cover"
+      {/* Two-row floating rounded composer (or active Voice Recorder bar) */}
+      {isRecording ? (
+        <View
+          style={[
+            styles.recordingCard,
+            {
+              backgroundColor: cardBg,
+              borderColor: cardBorder,
+            },
+          ]}
+        >
+          <TouchableOpacity
+            onPress={handleCancelRecording}
+            style={[styles.recordCancelBtn, { backgroundColor: theme.error + '1c' }]}
+            activeOpacity={0.75}
+            accessibilityLabel="Cancel voice recording"
+          >
+            <Trash2 size={19} color={theme.error} />
+          </TouchableOpacity>
+
+          <View style={styles.recordCenter}>
+            <View style={styles.recordTimerRow}>
+              <Animated.View style={[styles.recordRedDot, { opacity: dotPulse }]} />
+              <Text style={[styles.recordTimerText, { color: theme.baseContent }]}>
+                {formatVoiceDuration(recordElapsedMs)}
+              </Text>
+            </View>
+            <View style={styles.liveWaveRow}>
+              {Array.from({ length: 28 }).map((_, i) => {
+                const amp = liveBars[liveBars.length - 28 + i] ?? 12;
+                const h = Math.max(4, Math.round((amp / 100) * 22));
+                return (
+                  <View
+                    key={i}
+                    style={[
+                      styles.liveWaveBar,
+                      {
+                        height: h,
+                        backgroundColor:
+                          i >= 28 - liveBars.length ? theme.primary : theme.baseContentMuted + '40',
+                      },
+                    ]}
+                  />
+                );
+              })}
+            </View>
+          </View>
+
+          <TouchableOpacity
+            onPress={handleFinishAndSendRecording}
+            style={[styles.sendBtn, { backgroundColor: theme.primary }]}
+            activeOpacity={0.85}
+            accessibilityLabel="Send voice message"
+          >
+            <Send
+              size={18}
+              strokeWidth={2.2}
+              color={theme.primaryContent}
+              style={styles.paperRocketOffset}
             />
-            <TouchableOpacity
-              onPress={() => setImagePreview(null)}
-              style={styles.removeImageBtn}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-            >
-              <X size={13} color="#ffffff" />
-            </TouchableOpacity>
-          </View>
-        )}
-
-        <TextInput
-          value={text}
-          onChangeText={handleTextChange}
-          onFocus={() => setShowStickers(false)}
-          placeholder={firstName ? `Message ${firstName}...` : 'Message...'}
-          placeholderTextColor={theme.baseContentMuted}
-          style={[styles.input, { color: theme.baseContent }]}
-          multiline
-          maxLength={1000}
-        />
-
-        <View style={styles.bottomActions}>
-          <View style={styles.leftActions}>
-            <TouchableOpacity
-              onPress={toggleStickerDrawer}
-              style={styles.iconBtn}
-              activeOpacity={0.65}
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            >
-              <Smile
-                size={21}
-                color={showStickers ? theme.primary : theme.baseContentMuted}
-              />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => pickImageAsset('library')}
-              style={styles.iconBtn}
-              activeOpacity={0.65}
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            >
-              <ImageIcon
-                size={21}
-                color={imagePreview ? theme.primary : theme.baseContentMuted}
-              />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => pickImageAsset('camera')}
-              style={styles.iconBtn}
-              activeOpacity={0.65}
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            >
-              <Camera size={21} color={theme.baseContentMuted} />
-            </TouchableOpacity>
-          </View>
-
-          <Animated.View style={{ transform: [{ scale: sendScale }] }}>
-            <TouchableOpacity
-              onPress={handleSend}
-              disabled={!canSend}
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <View
+          style={[
+            styles.composerCard,
+            {
+              backgroundColor: cardBg,
+              borderColor: cardBorder,
+            },
+          ]}
+        >
+          {editingMessage && (
+            <View
               style={[
-                styles.sendBtn,
+                styles.editBanner,
                 {
-                  backgroundColor: canSend ? theme.primary : disabledSendBg,
+                  backgroundColor: theme.base100,
+                  borderColor: theme.base300,
                 },
               ]}
-              activeOpacity={0.8}
             >
-              <Send
-                size={18}
-                strokeWidth={2.2}
-                color={canSend ? theme.primaryContent : theme.baseContentMuted}
-                style={styles.paperRocketOffset}
+              <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
+              <View style={styles.editBannerContent}>
+                <View style={styles.editBannerTitleRow}>
+                  <Pencil size={12} color={theme.primary} />
+                  <Text style={[styles.editBannerTitle, { color: theme.primary }]}>
+                    Editing message
+                  </Text>
+                </View>
+                <Text
+                  style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
+                  numberOfLines={1}
+                >
+                  {editingMessage.text}
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={handleCancelEdit}
+                style={[styles.editBannerClose, { backgroundColor: theme.base200 }]}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+              >
+                <X size={14} color={theme.baseContentMuted} />
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {imagePreview && !editingMessage && (
+            <View style={styles.previewContainer}>
+              <Image
+                source={{ uri: imagePreview }}
+                style={styles.previewImage}
+                contentFit="cover"
               />
-            </TouchableOpacity>
-          </Animated.View>
+              <TouchableOpacity
+                onPress={() => setImagePreview(null)}
+                style={styles.removeImageBtn}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <X size={13} color="#ffffff" />
+              </TouchableOpacity>
+            </View>
+          )}
+
+          <TextInput
+            ref={inputRef}
+            value={text}
+            onChangeText={handleTextChange}
+            onFocus={() => setShowStickers(false)}
+            placeholder={
+              editingMessage
+                ? 'Edit message...'
+                : firstName
+                ? `Message ${firstName}...`
+                : 'Message...'
+            }
+            placeholderTextColor={theme.baseContentMuted}
+            style={[styles.input, { color: theme.baseContent }]}
+            multiline
+            maxLength={1000}
+          />
+
+          <View style={styles.bottomActions}>
+            <View style={styles.leftActions}>
+              {!editingMessage && (
+                <>
+                  <TouchableOpacity
+                    onPress={toggleStickerDrawer}
+                    style={styles.iconBtn}
+                    activeOpacity={0.65}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  >
+                    <Smile
+                      size={21}
+                      color={showStickers ? theme.primary : theme.baseContentMuted}
+                    />
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={() => pickImageAsset('library')}
+                    style={styles.iconBtn}
+                    activeOpacity={0.65}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  >
+                    <ImageIcon
+                      size={21}
+                      color={imagePreview ? theme.primary : theme.baseContentMuted}
+                    />
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={() => pickImageAsset('camera')}
+                    style={styles.iconBtn}
+                    activeOpacity={0.65}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  >
+                    <Camera size={21} color={theme.baseContentMuted} />
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
+
+            <Animated.View style={{ transform: [{ scale: sendScale }] }}>
+              {editingMessage ? (
+                <TouchableOpacity
+                  onPress={handleSend}
+                  disabled={!text.trim()}
+                  style={[
+                    styles.sendBtn,
+                    { backgroundColor: text.trim() ? theme.primary : disabledSendBg },
+                  ]}
+                  activeOpacity={0.8}
+                  accessibilityLabel="Save edited message"
+                >
+                  <Check
+                    size={19}
+                    strokeWidth={2.6}
+                    color={text.trim() ? theme.primaryContent : theme.baseContentMuted}
+                  />
+                </TouchableOpacity>
+              ) : canSend ? (
+                <TouchableOpacity
+                  onPress={handleSend}
+                  style={[styles.sendBtn, { backgroundColor: theme.primary }]}
+                  activeOpacity={0.8}
+                >
+                  <Send
+                    size={18}
+                    strokeWidth={2.2}
+                    color={theme.primaryContent}
+                    style={styles.paperRocketOffset}
+                  />
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  onPress={handleStartRecording}
+                  style={[
+                    styles.sendBtn,
+                    {
+                      backgroundColor:
+                        Platform.OS === 'android' ? theme.primary : disabledSendBg,
+                    },
+                  ]}
+                  activeOpacity={0.8}
+                  accessibilityLabel="Record voice message"
+                >
+                  <Mic
+                    size={19}
+                    strokeWidth={2.2}
+                    color={
+                      Platform.OS === 'android' ? theme.primaryContent : theme.baseContentMuted
+                    }
+                  />
+                </TouchableOpacity>
+              )}
+            </Animated.View>
+          </View>
         </View>
-      </View>
+      )}
 
       {showStickers && (
         <StickerPicker onSelectSticker={(sticker) => sendSticker(sticker)} />
@@ -400,5 +729,91 @@ const styles = StyleSheet.create({
   paperRocketOffset: {
     marginRight: 1,
     marginTop: 1,
+  },
+  recordingCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 24,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+    gap: 10,
+  },
+  recordCancelBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  recordCenter: {
+    flex: 1,
+    gap: 4,
+    minWidth: 0,
+  },
+  recordTimerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  recordRedDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#ef4444',
+  },
+  recordTimerText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  liveWaveRow: {
+    height: 22,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 2,
+  },
+  liveWaveBar: {
+    width: 3,
+    borderRadius: 2,
+  },
+  editBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    marginBottom: 8,
+    gap: 8,
+  },
+  editBannerBar: {
+    width: 3,
+    alignSelf: 'stretch',
+    borderRadius: 2,
+  },
+  editBannerContent: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  editBannerTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  editBannerTitle: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  editBannerPreview: {
+    fontSize: 12.5,
+  },
+  editBannerClose: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 });

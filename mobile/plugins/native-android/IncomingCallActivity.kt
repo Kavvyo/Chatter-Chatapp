@@ -50,6 +50,8 @@ class IncomingCallActivity : Activity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    @Suppress("DEPRECATION")
+    overridePendingTransition(0, 0)
     actionHandled = false
     extractExtras(intent)
     applyLockScreenFlags()
@@ -560,32 +562,36 @@ class IncomingCallActivity : Activity() {
       super.onDraw(canvas)
       val s = minOf(width, height).toFloat()
       val scale = s / 24f
-      strokePaint.strokeWidth = 2.15f * scale
+      strokePaint.strokeWidth = 2.0f
 
       canvas.save()
       canvas.scale(scale, scale)
 
+      val drawPhonePath = {
+        val phone = Path().apply {
+          moveTo(22f, 16.92f)
+          lineTo(22f, 19.92f)
+          quadTo(22f, 21.92f, 19.8f, 21.92f)
+          cubicTo(11.3f, 21.1f, 3.9f, 13.7f, 2.08f, 4.2f)
+          quadTo(2.08f, 2f, 4.08f, 2f)
+          lineTo(7.08f, 2f)
+          quadTo(8.95f, 2f, 9.25f, 3.72f)
+          cubicTo(9.45f, 4.9f, 9.8f, 6.02f, 10.22f, 7.05f)
+          quadTo(10.65f, 8.15f, 9.8f, 9.0f)
+          lineTo(8.5f, 10.3f)
+          cubicTo(9.95f, 12.85f, 12.15f, 15.05f, 14.7f, 16.5f)
+          lineTo(16f, 15.2f)
+          quadTo(16.85f, 14.35f, 17.95f, 14.78f)
+          cubicTo(18.98f, 15.2f, 20.1f, 15.55f, 21.28f, 15.75f)
+          quadTo(22.15f, 15.9f, 22f, 16.92f)
+          close()
+        }
+        canvas.drawPath(phone, strokePaint)
+      }
+
       when (mode) {
         Mode.ACCEPT_AUDIO -> {
-          val phone = Path().apply {
-            moveTo(22f, 16.92f)
-            lineTo(22f, 19.92f)
-            quadTo(22f, 21.92f, 19.8f, 21.92f)
-            cubicTo(11.3f, 21.1f, 3.9f, 13.7f, 2.08f, 4.2f)
-            quadTo(2.08f, 2f, 4.08f, 2f)
-            lineTo(7.08f, 2f)
-            quadTo(8.95f, 2f, 9.25f, 3.72f)
-            cubicTo(9.45f, 4.9f, 9.8f, 6.02f, 10.22f, 7.05f)
-            quadTo(10.65f, 8.15f, 9.8f, 9.0f)
-            lineTo(8.5f, 10.3f)
-            cubicTo(9.95f, 12.85f, 12.15f, 15.05f, 14.7f, 16.5f)
-            lineTo(16f, 15.2f)
-            quadTo(16.85f, 14.35f, 17.95f, 14.78f)
-            cubicTo(18.98f, 15.2f, 20.1f, 15.55f, 21.28f, 15.75f)
-            quadTo(22.15f, 15.9f, 22f, 16.92f)
-            close()
-          }
-          canvas.drawPath(phone, strokePaint)
+          drawPhonePath()
         }
 
         Mode.ACCEPT_VIDEO -> {
@@ -603,24 +609,13 @@ class IncomingCallActivity : Activity() {
         }
 
         Mode.DECLINE -> {
-          val hangup = Path().apply {
-            moveTo(2f, 14.8f)
-            quadTo(2f, 13.1f, 3.2f, 12.0f)
-            cubicTo(7.8f, 8.3f, 16.2f, 8.3f, 20.8f, 12.0f)
-            quadTo(22f, 13.1f, 22f, 14.8f)
-            lineTo(22f, 16.2f)
-            quadTo(22f, 17.5f, 20.6f, 17.3f)
-            lineTo(17.2f, 16.8f)
-            quadTo(16.0f, 16.6f, 15.7f, 15.4f)
-            lineTo(15.3f, 13.8f)
-            cubicTo(13.2f, 13.2f, 10.8f, 13.2f, 8.7f, 13.8f)
-            lineTo(8.3f, 15.4f)
-            quadTo(8.0f, 16.6f, 6.8f, 16.8f)
-            lineTo(3.4f, 17.3f)
-            quadTo(2f, 17.5f, 2f, 16.2f)
-            close()
+          drawPhonePath()
+          val gapPaint = Paint(strokePaint).apply {
+            color = Color.parseColor("#FF3B30")
+            strokeWidth = 4.4f
           }
-          canvas.drawPath(hangup, strokePaint)
+          canvas.drawLine(2f, 2f, 22f, 22f, gapPaint)
+          canvas.drawLine(2f, 2f, 22f, 22f, strokePaint)
         }
       }
 

@@ -8,6 +8,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.media.AudioAttributes
@@ -17,6 +21,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.media.PlaybackParams
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
@@ -28,16 +34,20 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Base64
 import android.util.Rational
 import android.view.WindowManager
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executor
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class CallAudioModule : Module() {
   private val context: Context
@@ -64,6 +74,22 @@ class CallAudioModule : Module() {
   private var endToneActiveUntilMs: Long = 0L
   @Volatile
   private var pendingCredentialCallback: ((Boolean) -> Unit)? = null
+
+  // Voice message recording & playback state
+  private var voiceRecorder: MediaRecorder? = null
+  private var voiceRecordFile: File? = null
+  private var voiceRecordStartMs: Long = 0L
+  private var voicePlayer: MediaPlayer? = null
+  private var voicePlaybackUri: String? = null
+  @Volatile
+  private var voicePlaybackCompleted: Boolean = false
+  @Volatile
+  private var voicePlaybackSpeed: Float = 1.0f
+  @Volatile
+  private var voiceEarpieceActive: Boolean = false
+  private var voiceProximitySensorManager: SensorManager? = null
+  private var voiceProximityListener: SensorEventListener? = null
+  private var voiceProximityWakeLock: PowerManager.WakeLock? = null
 
   companion object {
     private const val REQUEST_CODE_CONFIRM_CREDENTIAL = 9841
@@ -269,6 +295,72 @@ class CallAudioModule : Module() {
       return@Function setAppLauncherPresetInternal(presetId)
     }
 
+    // ---- Voice Message Recording, Playback & Local Storage ----
+    Function("startVoiceRecording") { messageId: String ->
+      return@Function startVoiceRecordingInternal(messageId)
+    }
+
+    Function("getVoiceRecordingAmplitude") {
+      return@Function getVoiceRecordingAmplitudeInternal()
+    }
+
+    Function("stopVoiceRecording") {
+      return@Function stopVoiceRecordingInternal()
+    }
+
+    Function("cancelVoiceRecording") {
+      return@Function cancelVoiceRecordingInternal()
+    }
+
+    Function("playVoiceFile") { uriOrId: String, startPositionMs: Int, speed: Double ->
+      return@Function playVoiceFileInternal(uriOrId, startPositionMs, speed.toFloat())
+    }
+
+    Function("pauseVoicePlayback") {
+      return@Function pauseVoicePlaybackInternal()
+    }
+
+    Function("resumeVoicePlayback") {
+      return@Function resumeVoicePlaybackInternal()
+    }
+
+    Function("seekVoicePlayback") { positionMs: Int ->
+      return@Function seekVoicePlaybackInternal(positionMs)
+    }
+
+    Function("setVoicePlaybackSpeed") { speed: Double ->
+      return@Function setVoicePlaybackSpeedInternal(speed.toFloat())
+    }
+
+    Function("stopVoicePlayback") {
+      stopVoicePlaybackInternal()
+      return@Function true
+    }
+
+    Function("getVoicePlaybackStatus") {
+      return@Function getVoicePlaybackStatusInternal()
+    }
+
+    Function("saveVoiceBase64") { messageId: String, dataBase64: String ->
+      return@Function saveVoiceBase64Internal(messageId, dataBase64)
+    }
+
+    Function("readVoiceBase64") { uriOrId: String ->
+      return@Function readVoiceBase64Internal(uriOrId)
+    }
+
+    Function("voiceFileExists") { uriOrId: String ->
+      return@Function voiceFileExistsInternal(uriOrId)
+    }
+
+    Function("deleteVoiceFile") { uriOrId: String ->
+      return@Function deleteVoiceFileInternal(uriOrId)
+    }
+
+    Function("clearAllVoiceFiles") {
+      return@Function clearAllVoiceFilesInternal()
+    }
+
     OnActivityResult { _, payload ->
       if (payload.requestCode == REQUEST_CODE_CONFIRM_CREDENTIAL) {
         val cb = pendingCredentialCallback
@@ -279,6 +371,8 @@ class CallAudioModule : Module() {
 
     OnDestroy {
       pendingCredentialCallback = null
+      cancelVoiceRecordingInternal()
+      stopVoicePlaybackInternal()
       cleanupCallAudio(immediate = true)
     }
   }
@@ -896,6 +990,488 @@ class CallAudioModule : Module() {
       ringHandler.postDelayed(delayedReset, remainingEndToneMs + 40L)
     } else {
       resetAudioRouteAndFocus()
+    }
+  }
+
+  // ---- Voice Message Helpers ----
+
+  private fun sanitizeVoiceId(raw: String): String {
+    val cleaned = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    return if (cleaned.isBlank()) "voice_${System.currentTimeMillis()}" else cleaned.take(96)
+  }
+
+  private fun getVoiceDir(): File {
+    val dir = File(context.filesDir, "chatter_voice")
+    if (!dir.exists()) {
+      dir.mkdirs()
+    }
+    return dir
+  }
+
+  private fun resolveVoiceFile(uriOrId: String): File {
+    val trimmed = uriOrId.trim()
+    if (trimmed.startsWith("file://")) {
+      val parsedPath = Uri.parse(trimmed).path
+      if (!parsedPath.isNullOrBlank()) return File(parsedPath)
+    }
+    if (trimmed.startsWith("/")) {
+      return File(trimmed)
+    }
+    val safeName = sanitizeVoiceId(trimmed)
+    val fileName = if (safeName.endsWith(".m4a")) safeName else "$safeName.m4a"
+    return File(getVoiceDir(), fileName)
+  }
+
+  @Synchronized
+  private fun startVoiceRecordingInternal(messageId: String): String {
+    stopVoicePlaybackInternal()
+    cancelVoiceRecordingInternal()
+
+    val file = resolveVoiceFile(messageId)
+    file.parentFile?.mkdirs()
+    if (file.exists()) file.delete()
+
+    return try {
+      val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        MediaRecorder(context)
+      } else {
+        @Suppress("DEPRECATION")
+        MediaRecorder()
+      }
+      recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+      recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+      recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+      recorder.setAudioChannels(1)
+      recorder.setAudioSamplingRate(24000)
+      recorder.setAudioEncodingBitRate(32000)
+      recorder.setOutputFile(file.absolutePath)
+      recorder.prepare()
+      recorder.start()
+
+      voiceRecorder = recorder
+      voiceRecordFile = file
+      voiceRecordStartMs = SystemClock.elapsedRealtime()
+      Uri.fromFile(file).toString()
+    } catch (_: Throwable) {
+      try {
+        file.delete()
+      } catch (_: Throwable) {
+      }
+      voiceRecorder = null
+      voiceRecordFile = null
+      ""
+    }
+  }
+
+  private fun getVoiceRecordingAmplitudeInternal(): Int {
+    val rec = voiceRecorder ?: return 0
+    return try {
+      val amp = rec.maxAmplitude.coerceAtLeast(0)
+      // Square-root curve keeps normal speech clearly visible in live waveform bars
+      val normalized = sqrt(amp.toDouble() / 16000.0) * 100.0
+      normalized.toInt().coerceIn(0, 100)
+    } catch (_: Throwable) {
+      0
+    }
+  }
+
+  @Synchronized
+  private fun stopVoiceRecordingInternal(): Map<String, Any> {
+    val rec = voiceRecorder
+    val file = voiceRecordFile
+    val elapsedMs = if (voiceRecordStartMs > 0L) {
+      (SystemClock.elapsedRealtime() - voiceRecordStartMs).coerceAtLeast(0L)
+    } else {
+      0L
+    }
+
+    voiceRecorder = null
+    voiceRecordFile = null
+    voiceRecordStartMs = 0L
+
+    if (rec != null) {
+      try {
+        rec.stop()
+      } catch (_: Throwable) {
+      }
+      try {
+        rec.release()
+      } catch (_: Throwable) {
+      }
+    }
+
+    if (file == null || !file.exists() || file.length() <= 0L) {
+      try {
+        file?.delete()
+      } catch (_: Throwable) {
+      }
+      return mapOf("uri" to "", "durationMs" to 0, "sizeBytes" to 0)
+    }
+
+    // Read accurate container duration from MediaPlayer metadata when available
+    var accurateDuration = elapsedMs.toInt()
+    var probe: MediaPlayer? = null
+    try {
+      probe = MediaPlayer().apply {
+        setDataSource(file.absolutePath)
+        prepare()
+      }
+      if (probe.duration > 0) {
+        accurateDuration = probe.duration
+      }
+    } catch (_: Throwable) {
+    } finally {
+      try {
+        probe?.release()
+      } catch (_: Throwable) {
+      }
+    }
+
+    return mapOf(
+      "uri" to Uri.fromFile(file).toString(),
+      "durationMs" to accurateDuration,
+      "sizeBytes" to file.length().toInt()
+    )
+  }
+
+  @Synchronized
+  private fun cancelVoiceRecordingInternal(): Boolean {
+    val rec = voiceRecorder
+    val file = voiceRecordFile
+    voiceRecorder = null
+    voiceRecordFile = null
+    voiceRecordStartMs = 0L
+
+    if (rec != null) {
+      try {
+        rec.stop()
+      } catch (_: Throwable) {
+      }
+      try {
+        rec.release()
+      } catch (_: Throwable) {
+      }
+    }
+    if (file != null && file.exists()) {
+      try {
+        file.delete()
+      } catch (_: Throwable) {
+      }
+    }
+    return true
+  }
+
+  private fun startVoiceProximityMonitoring() {
+    if (isAudioCallSessionActive) return
+    stopVoiceProximityMonitoring()
+    try {
+      val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+      val sensor = sm.getDefaultSensor(Sensor.TYPE_PROXIMITY) ?: return
+      val listener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+          val near = event.values.isNotEmpty() && event.values[0] < sensor.maximumRange && event.values[0] < 5f
+          if (near != voiceEarpieceActive) {
+            voiceEarpieceActive = near
+            applyVoicePlaybackAudioRoute(near)
+          }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+      }
+      sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+      voiceProximitySensorManager = sm
+      voiceProximityListener = listener
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun stopVoiceProximityMonitoring() {
+    try {
+      val listener = voiceProximityListener
+      if (listener != null) {
+        voiceProximitySensorManager?.unregisterListener(listener)
+      }
+    } catch (_: Throwable) {
+    }
+    voiceProximityListener = null
+    voiceProximitySensorManager = null
+    if (voiceEarpieceActive) {
+      voiceEarpieceActive = false
+      applyVoicePlaybackAudioRoute(false)
+    } else {
+      releaseVoiceProximityWakeLock()
+    }
+  }
+
+  private fun releaseVoiceProximityWakeLock() {
+    try {
+      if (voiceProximityWakeLock?.isHeld == true) {
+        voiceProximityWakeLock?.release()
+      }
+    } catch (_: Throwable) {
+    }
+    voiceProximityWakeLock = null
+  }
+
+  private fun applyVoicePlaybackAudioRoute(earpiece: Boolean) {
+    if (isAudioCallSessionActive) return
+    try {
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      if (earpiece) {
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        applySpeakerRoute(am, false)
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (voiceProximityWakeLock == null && pm.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+          voiceProximityWakeLock = pm.newWakeLock(
+            PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+            "Chatter::VoiceMessageProximity"
+          )
+        }
+        if (voiceProximityWakeLock?.isHeld == false) {
+          voiceProximityWakeLock?.acquire(5 * 60 * 1000L)
+        }
+      } else {
+        releaseVoiceProximityWakeLock()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          am.clearCommunicationDevice()
+        }
+        @Suppress("DEPRECATION")
+        am.isSpeakerphoneOn = false
+        am.mode = AudioManager.MODE_NORMAL
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  @Synchronized
+  private fun playVoiceFileInternal(uriOrId: String, startPositionMs: Int, speed: Float): Boolean {
+    stopVoicePlaybackInternal()
+    val file = resolveVoiceFile(uriOrId)
+    if (!file.exists() || file.length() <= 0L) return false
+
+    val safeSpeed = speed.coerceIn(0.5f, 2.5f)
+    voicePlaybackSpeed = safeSpeed
+    voicePlaybackCompleted = false
+
+    return try {
+      val player = MediaPlayer().apply {
+        setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        )
+        setDataSource(file.absolutePath)
+        prepare()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          try {
+            playbackParams = PlaybackParams().setSpeed(safeSpeed)
+          } catch (_: Throwable) {
+          }
+        }
+        if (startPositionMs > 0 && startPositionMs < duration) {
+          seekTo(startPositionMs)
+        }
+        setOnCompletionListener {
+          voicePlaybackCompleted = true
+          stopVoiceProximityMonitoring()
+        }
+        setOnErrorListener { _, _, _ ->
+          voicePlaybackCompleted = true
+          stopVoicePlaybackInternal()
+          true
+        }
+        start()
+      }
+      voicePlayer = player
+      voicePlaybackUri = Uri.fromFile(file).toString()
+      startVoiceProximityMonitoring()
+      true
+    } catch (_: Throwable) {
+      stopVoicePlaybackInternal()
+      false
+    }
+  }
+
+  @Synchronized
+  private fun pauseVoicePlaybackInternal(): Boolean {
+    val player = voicePlayer ?: return false
+    return try {
+      if (player.isPlaying) {
+        player.pause()
+      }
+      stopVoiceProximityMonitoring()
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  @Synchronized
+  private fun resumeVoicePlaybackInternal(): Boolean {
+    val player = voicePlayer ?: return false
+    return try {
+      voicePlaybackCompleted = false
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        try {
+          player.playbackParams = PlaybackParams().setSpeed(voicePlaybackSpeed)
+        } catch (_: Throwable) {
+        }
+      }
+      if (!player.isPlaying) {
+        player.start()
+      }
+      startVoiceProximityMonitoring()
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  @Synchronized
+  private fun seekVoicePlaybackInternal(positionMs: Int): Boolean {
+    val player = voicePlayer ?: return false
+    return try {
+      val clamped = positionMs.coerceIn(0, player.duration.coerceAtLeast(0))
+      player.seekTo(clamped)
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  @Synchronized
+  private fun setVoicePlaybackSpeedInternal(speed: Float): Boolean {
+    val safeSpeed = speed.coerceIn(0.5f, 2.5f)
+    voicePlaybackSpeed = safeSpeed
+    val player = voicePlayer ?: return true
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val wasPlaying = player.isPlaying
+        player.playbackParams = PlaybackParams().setSpeed(safeSpeed)
+        if (!wasPlaying && player.isPlaying) {
+          player.pause()
+        }
+      }
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  @Synchronized
+  private fun stopVoicePlaybackInternal() {
+    val player = voicePlayer
+    voicePlayer = null
+    voicePlaybackUri = null
+    if (player != null) {
+      try {
+        if (player.isPlaying) player.stop()
+      } catch (_: Throwable) {
+      }
+      try {
+        player.release()
+      } catch (_: Throwable) {
+      }
+    }
+    stopVoiceProximityMonitoring()
+  }
+
+  private fun getVoicePlaybackStatusInternal(): Map<String, Any> {
+    val player = voicePlayer
+    if (player == null) {
+      return mapOf(
+        "isPlaying" to false,
+        "positionMs" to 0,
+        "durationMs" to 0,
+        "uri" to (voicePlaybackUri ?: ""),
+        "completed" to voicePlaybackCompleted
+      )
+    }
+    return try {
+      val playing = player.isPlaying
+      val pos = player.currentPosition.coerceAtLeast(0)
+      val dur = player.duration.coerceAtLeast(0)
+      mapOf(
+        "isPlaying" to playing,
+        "positionMs" to pos,
+        "durationMs" to dur,
+        "uri" to (voicePlaybackUri ?: ""),
+        "completed" to voicePlaybackCompleted
+      )
+    } catch (_: Throwable) {
+      mapOf(
+        "isPlaying" to false,
+        "positionMs" to 0,
+        "durationMs" to 0,
+        "uri" to (voicePlaybackUri ?: ""),
+        "completed" to voicePlaybackCompleted
+      )
+    }
+  }
+
+  private fun saveVoiceBase64Internal(messageId: String, dataBase64: String): String {
+    if (messageId.isBlank() || dataBase64.isBlank()) return ""
+    return try {
+      val cleaned = if (dataBase64.contains(",")) dataBase64.substringAfterLast(",") else dataBase64
+      val bytes = Base64.decode(cleaned, Base64.DEFAULT)
+      if (bytes.isEmpty()) return ""
+      val file = resolveVoiceFile(messageId)
+      file.parentFile?.mkdirs()
+      FileOutputStream(file).use { it.write(bytes) }
+      Uri.fromFile(file).toString()
+    } catch (_: Throwable) {
+      ""
+    }
+  }
+
+  private fun readVoiceBase64Internal(uriOrId: String): String {
+    val file = resolveVoiceFile(uriOrId)
+    if (!file.exists() || file.length() <= 0L) return ""
+    return try {
+      Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+    } catch (_: Throwable) {
+      ""
+    }
+  }
+
+  private fun voiceFileExistsInternal(uriOrId: String): Boolean {
+    if (uriOrId.isBlank()) return false
+    return try {
+      val file = resolveVoiceFile(uriOrId)
+      file.exists() && file.length() > 0L
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun deleteVoiceFileInternal(uriOrId: String): Boolean {
+    if (uriOrId.isBlank()) return false
+    return try {
+      val file = resolveVoiceFile(uriOrId)
+      val targetUri = Uri.fromFile(file).toString()
+      if (voicePlaybackUri == targetUri) {
+        stopVoicePlaybackInternal()
+      }
+      if (file.exists()) file.delete() else true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun clearAllVoiceFilesInternal(): Boolean {
+    cancelVoiceRecordingInternal()
+    stopVoicePlaybackInternal()
+    return try {
+      val dir = getVoiceDir()
+      dir.listFiles()?.forEach { child ->
+        try {
+          child.delete()
+        } catch (_: Throwable) {
+        }
+      }
+      true
+    } catch (_: Throwable) {
+      false
     }
   }
 }

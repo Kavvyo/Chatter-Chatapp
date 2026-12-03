@@ -117,6 +117,46 @@ export function syncNativeSessionConfig(config: {
   }
 }
 
+export interface NativeBackgroundVoicePayload {
+  messageId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar: string;
+  durationMs: number;
+  waveform: string;
+  localUri: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+export async function consumePendingBackgroundVoices(): Promise<NativeBackgroundVoicePayload[]> {
+  if (!nativeModule?.consumePendingBackgroundVoices) return [];
+  try {
+    const items = await nativeModule.consumePendingBackgroundVoices();
+    return Array.isArray(items) ? (items as NativeBackgroundVoicePayload[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeBackgroundVoiceDownloaded(
+  listener: (payload: NativeBackgroundVoicePayload) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onBackgroundVoiceDownloaded', (payload: any) => {
+    if (payload?.messageId && payload?.senderId) {
+      listener(payload as NativeBackgroundVoicePayload);
+    }
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
 export async function consumePendingAutoClearBefore(): Promise<string> {
   if (!nativeModule?.consumePendingAutoClearBefore) return '';
   try {

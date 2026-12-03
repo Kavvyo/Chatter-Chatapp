@@ -15,6 +15,8 @@ import {
     setDisappearCache,
     cancelPendingForConversation,
     cancelPendingForUser,
+    cancelPendingMessageById,
+    updatePendingMessageText,
     getPendingMessagesForUser,
 } from "../lib/messageService.js";
 import ConversationClear, { getConversationPairKey } from "../models/conversationClear.model.js";
@@ -25,14 +27,27 @@ import {
     getLatestPendingStickersForUser,
     relayOrQueueSticker,
 } from "../lib/stickerRelay.js";
-import { sendNewMessagePush } from "../lib/pushNotifications.js";
+import PendingSticker from "../models/pendingSticker.model.js";
+import {
+    acknowledgePendingVoice,
+    cleanupPendingVoicesForPair,
+    cleanupPendingVoicesForUser,
+    deleteVoiceMessageEverywhere,
+    getLatestPendingVoicesForUser,
+    relayOrQueueVoice,
+} from "../lib/voiceRelay.js";
+import PendingVoice from "../models/pendingVoice.model.js";
+import { sendNewMessagePush, sendVoiceMessagePush } from "../lib/pushNotifications.js";
 import { getUserPrivacy, sanitizeUserForPeer } from "../lib/privacy.js";
+import { getBlockedPeerIdsForUser, isBlockedBetween, toObjectIdList } from "../lib/block.helper.js";
 
 export const getUserForSidebar = async (req, res) => {
     try {
         const loggedInUserId = req.user._id;
+        const blockedSet = await getBlockedPeerIdsForUser(loggedInUserId);
+        const excludedIds = [loggedInUserId, ...toObjectIdList(blockedSet)];
         const filterdUsers = await User.find({
-            _id: { $ne: loggedInUserId },
+            _id: { $nin: excludedIds },
             isPublic: { $ne: false },
         }).select("-password");
         res.status(200).json(filterdUsers.map(sanitizeUserForPeer));
@@ -48,6 +63,10 @@ export const getMessages = async (req, res) => {
         const { after, before, limit } = req.query;
         const myId = req.user._id;
         const now = new Date();
+
+        if (await isBlockedBetween(myId, userToChatId)) {
+            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
+        }
 
         // Background delivery confirmation + expired purge
         markMessagesDelivered(myId, io, userToChatId);
@@ -177,8 +196,12 @@ export const getMessages = async (req, res) => {
 export const sendMessages = async (req, res) => {
     try {
         const {text, image} = req.body;
-        const {id: receiverId} = req.params;
+        const { id: receiverId } = req.params;
         const senderId = req.user._id;
+
+        if (await isBlockedBetween(senderId, receiverId)) {
+            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
+        }
 
         const areFriends = await checkAreFriends(senderId, receiverId);
         if (!areFriends) {
@@ -296,6 +319,282 @@ export const sendStickerHttp = async (req, res) => {
     }
 };
 
+export const sendVoiceHttp = async (req, res) => {
+    try {
+        const senderId = req.user._id;
+        const { id: targetId } = req.params;
+        const {
+            messageId,
+            durationMs,
+            waveform,
+            mimeType,
+            dataBase64,
+            createdAt,
+        } = req.body || {};
+
+        const isTargetOnline = Boolean(getReciverSocketId(targetId));
+        const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
+        const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
+        const result = await relayOrQueueVoice({
+            senderId,
+            targetId,
+            messageId,
+            durationMs,
+            waveform,
+            mimeType,
+            dataBase64,
+            createdAt,
+            expiresAt,
+            io,
+            isTargetOnline,
+        });
+
+        if (result?.ok && !isTargetOnline && req.user) {
+            User.findById(targetId)
+                .select("expoPushToken muteAllNotifications")
+                .lean()
+                .then((target) => {
+                    if (target?.expoPushToken) {
+                        sendVoiceMessagePush({
+                            expoPushToken: target.expoPushToken,
+                            senderId,
+                            senderName: req.user.fullName || "New voice message",
+                            senderAvatar: req.user.profilePic || "",
+                            messageId: result.messageId,
+                            durationMs,
+                            waveform,
+                            mimeType,
+                            createdAt,
+                            expiresAt: result.expiresAt || "",
+                        });
+                    }
+                })
+                .catch(() => {});
+        }
+
+        return res.status(result.status || 200).json(result);
+    } catch (error) {
+        console.log("Error in sendVoiceHttp:", error.message);
+        return res.status(500).json({ ok: false, message: "Internal Server Error" });
+    }
+};
+
+export const downloadPendingVoice = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const { messageId } = req.params;
+        if (!messageId) {
+            return res.status(400).json({ message: "Missing voice messageId" });
+        }
+
+        const doc = await PendingVoice.findOne({
+            messageId: messageId.toString(),
+            status: "pending",
+            $or: [{ to: userId }, { from: userId }],
+        }).lean();
+
+        if (!doc || !doc.audioBuffer) {
+            return res.status(404).json({ message: "Voice message expired or already collected" });
+        }
+
+        const nowMs = Date.now();
+        if (
+            (doc.expiresAt && new Date(doc.expiresAt).getTime() <= nowMs) ||
+            (doc.cloudExpiresAt && new Date(doc.cloudExpiresAt).getTime() <= nowMs)
+        ) {
+            return res.status(410).json({ message: "Voice message expired" });
+        }
+
+        const rawBuf = Buffer.isBuffer(doc.audioBuffer)
+            ? doc.audioBuffer
+            : Buffer.from(doc.audioBuffer.buffer || doc.audioBuffer);
+
+        res.setHeader("Content-Type", doc.mimeType || "audio/mp4");
+        res.setHeader("Content-Length", String(rawBuf.length));
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(200).send(rawBuf);
+    } catch (error) {
+        console.log("Error in downloadPendingVoice:", error.message);
+        return res.status(500).json({ message: "Internal Server Error" });
+    }
+};
+
+export const ackPendingVoiceHttp = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const { messageId } = req.params;
+        if (!messageId) {
+            return res.status(400).json({ ok: false, message: "Missing messageId" });
+        }
+        await acknowledgePendingVoice(messageId, userId, io);
+        return res.status(200).json({ ok: true });
+    } catch (error) {
+        console.log("Error in ackPendingVoiceHttp:", error.message);
+        return res.status(500).json({ ok: false, message: "Internal Server Error" });
+    }
+};
+
+export const deleteVoiceMessageHttp = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const { messageId } = req.params;
+        const peerId = req.query?.peerId || req.body?.peerId || null;
+        if (!messageId) {
+            return res.status(400).json({ ok: false, message: "Missing messageId" });
+        }
+        const result = await deleteVoiceMessageEverywhere({
+            messageId,
+            actorId: userId,
+            peerId,
+            io,
+        });
+        return res.status(200).json(result);
+    } catch (error) {
+        console.log("Error in deleteVoiceMessageHttp:", error.message);
+        return res.status(500).json({ ok: false, message: "Internal Server Error" });
+    }
+};
+
+export const editMessage = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const myIdStr = myId.toString();
+        const { messageId } = req.params;
+        const rawText = req.body?.text;
+        const cleanText = typeof rawText === "string" ? rawText.trim() : "";
+
+        if (!messageId || !cleanText) {
+            return res.status(400).json({ ok: false, message: "Message text cannot be empty" });
+        }
+        if (cleanText.length > 2000) {
+            return res.status(400).json({ ok: false, message: "Message text is too long" });
+        }
+
+        const editedAt = new Date();
+        const editedAtIso = editedAt.toISOString();
+
+        // Update write-behind pending doc if still in memory
+        const pendingUpdated = updatePendingMessageText(messageId, myId, cleanText, editedAt);
+
+        let updatedDoc = null;
+        if (mongoose.Types.ObjectId.isValid(messageId)) {
+            updatedDoc = await Message.findOneAndUpdate(
+                { _id: messageId, senderId: myId },
+                { $set: { text: cleanText, isEdited: true, editedAt } },
+                { new: true }
+            ).lean();
+        }
+
+        if (!updatedDoc && !pendingUpdated) {
+            return res.status(404).json({ ok: false, message: "Message not found or cannot be edited" });
+        }
+
+        const receiverId = (updatedDoc?.receiverId || pendingUpdated?.receiverId)?.toString();
+        const payload = {
+            messageId: messageId.toString(),
+            text: cleanText,
+            isEdited: true,
+            editedAt: editedAtIso,
+        };
+
+        if (receiverId) {
+            io.to(receiverId).emit("messageEdited", { ...payload, peerId: myIdStr });
+            io.to(myIdStr).emit("messageEdited", { ...payload, peerId: receiverId });
+        }
+
+        return res.status(200).json({ ok: true, ...payload });
+    } catch (error) {
+        console.log("Error in editMessage:", error.message);
+        return res.status(500).json({ ok: false, message: "Internal Server Error" });
+    }
+};
+
+export const deleteSingleMessage = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const myIdStr = myId.toString();
+        const { messageId } = req.params;
+        const requestedPeerId = req.query?.peerId || req.body?.peerId || null;
+
+        if (!messageId) {
+            return res.status(400).json({ ok: false, message: "Missing messageId" });
+        }
+
+        const cleanId = messageId.toString();
+        const cancelledDoc = cancelPendingMessageById(cleanId);
+        let peerId = requestedPeerId ? requestedPeerId.toString() : null;
+
+        if (cancelledDoc) {
+            const s = cancelledDoc.senderId?.toString();
+            const r = cancelledDoc.receiverId?.toString();
+            peerId = s === myIdStr ? r : s;
+        }
+
+        if (mongoose.Types.ObjectId.isValid(cleanId)) {
+            const deleted = await Message.findOneAndDelete({
+                _id: cleanId,
+                $or: [{ senderId: myId }, { receiverId: myId }],
+            })
+                .select("senderId receiverId")
+                .lean();
+
+            if (deleted) {
+                const s = deleted.senderId?.toString();
+                const r = deleted.receiverId?.toString();
+                peerId = s === myIdStr ? r : s;
+            }
+            if (cancelledDoc) {
+                setTimeout(() => {
+                    Message.deleteOne({ _id: cleanId }).catch(() => {});
+                }, 500);
+            }
+        } else {
+            // Local-only sticker or voice message: also clear any uncollected cloud copy
+            const [deletedSticker, deletedVoice] = await Promise.all([
+                PendingSticker.findOneAndDelete({
+                    messageId: cleanId,
+                    $or: [{ from: myId }, { to: myId }],
+                })
+                    .select("from to")
+                    .lean()
+                    .catch(() => null),
+                PendingVoice.findOneAndDelete({
+                    messageId: cleanId,
+                    $or: [{ from: myId }, { to: myId }],
+                })
+                    .select("from to")
+                    .lean()
+                    .catch(() => null),
+            ]);
+            const found = deletedSticker || deletedVoice;
+            if (!peerId && found) {
+                const f = found.from?.toString();
+                const t = found.to?.toString();
+                peerId = f === myIdStr ? t : f;
+            }
+        }
+
+        if (peerId) {
+            io.to(peerId).emit("messageDeleted", {
+                messageId: cleanId,
+                peerId: myIdStr,
+                deletedBy: myIdStr,
+            });
+            io.to(myIdStr).emit("messageDeleted", {
+                messageId: cleanId,
+                peerId,
+                deletedBy: myIdStr,
+            });
+        }
+
+        return res.status(200).json({ ok: true, messageId: cleanId, peerId });
+    } catch (error) {
+        console.log("Error in deleteSingleMessage:", error.message);
+        return res.status(500).json({ ok: false, message: "Internal Server Error" });
+    }
+};
+
 export const deleteAllMessages = async (req, res) => {
     try {
         const {id: receiverId} = req.params;
@@ -314,6 +613,7 @@ export const deleteAllMessages = async (req, res) => {
                 ]
             }),
             cleanupPendingStickersForPair(myId, receiverId),
+            cleanupPendingVoicesForPair(myId, receiverId),
             ConversationClear.findOneAndUpdate(
                 { participantsKey: pairKey },
                 {
@@ -378,7 +678,7 @@ export const deleteAllUserConversations = async (req, res) => {
 
         const inFlightIds = cancelPendingForUser(myId);
 
-        const [msgPeers, friendships, stickerPeers] = await Promise.all([
+        const [msgPeers, friendships, stickerPeers, voicePeers] = await Promise.all([
             Message.find(msgFilter).select("senderId receiverId").lean(),
             Friendship.find({
                 $or: [{ requester: myId }, { recipient: myId }],
@@ -387,6 +687,7 @@ export const deleteAllUserConversations = async (req, res) => {
                 .select("requester recipient")
                 .lean(),
             cleanupPendingStickersForUser(myId, beforeDate),
+            cleanupPendingVoicesForUser(myId, beforeDate),
         ]);
 
         const peerIdSet = new Set();
@@ -404,6 +705,9 @@ export const deleteAllUserConversations = async (req, res) => {
         }
         for (const sp of stickerPeers) {
             if (sp && sp !== myIdStr) peerIdSet.add(sp);
+        }
+        for (const vp of voicePeers) {
+            if (vp && vp !== myIdStr) peerIdSet.add(vp);
         }
 
         const peerIds = Array.from(peerIdSet);
@@ -465,15 +769,21 @@ function toSummaryMessage(doc) {
         ...(doc.isSticker ? { isSticker: true } : {}),
         ...(doc.stickerHash ? { stickerHash: doc.stickerHash } : {}),
         ...(doc.isAnimated !== undefined ? { isAnimated: Boolean(doc.isAnimated) } : {}),
+        ...(doc.isVoice ? { isVoice: true } : {}),
+        ...(doc.voiceDurationMs !== undefined ? { voiceDurationMs: Number(doc.voiceDurationMs) || 0 } : {}),
+        ...(Array.isArray(doc.voiceWaveform) ? { voiceWaveform: doc.voiceWaveform } : {}),
         delivered: Boolean(doc.delivered),
         read: Boolean(doc.read),
+        ...(doc.isEdited ? { isEdited: true } : {}),
+        ...(doc.editedAt ? { editedAt: new Date(doc.editedAt).toISOString() } : {}),
         expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,
         createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
     };
 }
 
-async function buildConversationSummaries(userId, clearDocs, now = new Date()) {
+async function buildConversationSummaries(userId, clearDocs, now = new Date(), blockedSet = null) {
     const myIdStr = userId.toString();
+    const resolvedBlocked = blockedSet || (await getBlockedPeerIdsForUser(userId));
     const clearCutoffByPeer = {};
     for (const doc of clearDocs || []) {
         const peer = doc.participants?.find((p) => p.toString() !== myIdStr);
@@ -490,7 +800,7 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date()) {
         ],
     };
 
-    const [latestDbPerPeer, pendingStickersByPeer] = await Promise.all([
+    const [latestDbPerPeer, pendingStickersByPeer, pendingVoicesByPeer] = await Promise.all([
         Message.aggregate([
             {
                 $match: {
@@ -511,11 +821,12 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date()) {
             },
         ]),
         getLatestPendingStickersForUser(userId, now),
+        getLatestPendingVoicesForUser(userId, now),
     ]);
 
     const lastMessages = {};
     const considerCandidate = (peerId, rawMsg) => {
-        if (!peerId || peerId === myIdStr) return;
+        if (!peerId || peerId === myIdStr || resolvedBlocked.has(peerId)) return;
         const formatted = toSummaryMessage(rawMsg);
         if (!formatted) return;
 
@@ -537,6 +848,10 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date()) {
 
     for (const [peerId, stickerMsg] of Object.entries(pendingStickersByPeer || {})) {
         considerCandidate(peerId, stickerMsg);
+    }
+
+    for (const [peerId, voiceMsg] of Object.entries(pendingVoicesByPeer || {})) {
+        considerCandidate(peerId, voiceMsg);
     }
 
     for (const pendingMsg of getPendingMessagesForUser(userId, now)) {
@@ -575,14 +890,18 @@ export const getConversations = async (req, res) => {
         markMessagesDelivered(req.user._id, io);
         purgeExpiredMessagesNow();
 
-        const clearDocs = await ConversationClear.find({ participants: userId })
-            .select("participants clearedAt")
-            .lean();
-        const { lastMessages, peers } = await buildConversationSummaries(userId, clearDocs, now);
+        const [clearDocs, blockedSet] = await Promise.all([
+            ConversationClear.find({ participants: userId })
+                .select("participants clearedAt")
+                .lean(),
+            getBlockedPeerIdsForUser(userId),
+        ]);
+        const { lastMessages, peers } = await buildConversationSummaries(userId, clearDocs, now, blockedSet);
 
         res.status(200).json({
             lastMessages,
             peers,
+            blockedPeerIds: Array.from(blockedSet),
             serverNow: new Date().toISOString(),
         });
     } catch (error) {
@@ -600,8 +919,12 @@ export const unreadCounts = async (req, res) => {
         markMessagesDelivered(req.user._id, io);
         purgeExpiredMessagesNow();
 
+        const blockedSet = await getBlockedPeerIdsForUser(userId);
+        const blockedObjectIds = toObjectIdList(blockedSet);
+
         const unreadFilter = {
             receiverId: userId,
+            ...(blockedObjectIds.length > 0 ? { senderId: { $nin: blockedObjectIds } } : {}),
             read: false,
             $or: [
                 { expiresAt: null },
@@ -629,7 +952,7 @@ export const unreadCounts = async (req, res) => {
             const clears = {};
             for (const doc of clearDocs) {
                 const peer = doc.participants.find((p) => p.toString() !== myIdStr);
-                if (peer && doc.clearedAt) {
+                if (peer && doc.clearedAt && !blockedSet.has(peer.toString())) {
                     clears[peer.toString()] = doc.clearedAt.toISOString();
                 }
             }
@@ -637,20 +960,21 @@ export const unreadCounts = async (req, res) => {
             const disappears = {};
             for (const doc of settingDocs) {
                 const peer = doc.participants.find((p) => p.toString() !== myIdStr);
-                if (peer) {
+                if (peer && !blockedSet.has(peer.toString())) {
                     disappears[peer.toString()] = Number(doc.disappearAfterMs) || 0;
                 }
             }
 
             let summaryPayload = {};
             if (includeLastMessages) {
-                summaryPayload = await buildConversationSummaries(userId, clearDocs, now);
+                summaryPayload = await buildConversationSummaries(userId, clearDocs, now, blockedSet);
             }
 
             return res.json({
                 counts,
                 clears,
                 disappears,
+                blockedPeerIds: Array.from(blockedSet),
                 ...summaryPayload,
                 serverNow: new Date().toISOString(),
             });
@@ -697,6 +1021,10 @@ export const setDisappearingSetting = async (req, res) => {
 
         if (!ALLOWED_DISAPPEAR_DURATIONS_MS.has(resolvedMs)) {
             return res.status(400).json({ message: "Invalid disappearing duration (use Off, 1hr, 5hrs, or 24hrs)" });
+        }
+
+        if (await isBlockedBetween(myId, peerId)) {
+            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
         }
 
         const areFriends = await checkAreFriends(myId, peerId);

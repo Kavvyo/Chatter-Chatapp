@@ -16,12 +16,14 @@ import { useChatStore } from '../store/useChatStore';
 import { useFriendsStore } from '../store/useFriendsStore';
 import { useStickerStore } from '../store/useStickerStore';
 import { usePrivacyStore } from '../store/usePrivacyStore';
+import { useNotesStore } from '../store/useNotesStore';
 import { useToastStore } from '../store/useToastStore';
-import { setScreenshotProtection } from '../lib/callAudio';
+import { getActiveAppPreset, setScreenshotProtection } from '../lib/callAudio';
 import { setupCallNotificationListeners } from '../lib/notifications';
 import {
   consumePendingCallActions,
   shouldBypassInitialBiometricLock,
+  subscribeBackgroundVoiceDownloaded,
   subscribeNativeCallActions,
   subscribeNativeCallControls,
   subscribeNativeIncomingCalls,
@@ -56,7 +58,7 @@ export default function RootLayout() {
   const isCallActiveOrRinging = useCallStore((s) => s.callActive || s.receivingCall);
   const isNotesModeActive = Platform.OS === 'android' && appPreset === 'notes';
   const showNotesDisguise = Boolean(
-    isNotesModeActive && isPrivacyLoaded && !notesVaultUnlocked && !isCallActiveOrRinging
+    isNotesModeActive && !notesVaultUnlocked && !isCallActiveOrRinging
   );
   const callPeerUser = useCallStore((s) => s.targetUser);
   const callPeerId = useCallStore((s) => s.targetUser?._id || s.caller);
@@ -74,6 +76,10 @@ export default function RootLayout() {
 
   // Load theme, privacy, stickers, and check authentication, immediately dismissing native splash screen
   useEffect(() => {
+    if (Platform.OS === 'android' && getActiveAppPreset() === 'notes') {
+      useNotesStore.getState().loadNotes();
+      SplashScreen.hideAsync().catch(() => {});
+    }
     Promise.all([loadTheme(), loadPrivacy()]).finally(() => {
       SplashScreen.hideAsync().catch(() => {});
     });
@@ -330,6 +336,9 @@ export default function RootLayout() {
 
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
     const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
+    const unsubBgVoice = subscribeBackgroundVoiceDownloaded((payload) => {
+      useChatStore.getState().ingestNativeBackgroundVoice(payload);
+    });
     const unsubControls = subscribeNativeCallControls((control) => {
       const callStore = useCallStore.getState();
       if (control === 'toggle_mic') {
@@ -341,11 +350,13 @@ export default function RootLayout() {
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
     });
+    useChatStore.getState().hydrateBackgroundVoices();
 
     return () => {
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
+      unsubBgVoice();
       unsubControls();
     };
   }, [authUser?._id]);
@@ -422,7 +433,12 @@ export default function RootLayout() {
       <View style={[styles.root, { backgroundColor: showNotesDisguise ? '#ffffff' : theme.base100 }]}>
         <StatusBar style={showNotesDisguise ? 'dark' : theme.isDark ? 'light' : 'dark'} />
         <NavigationBar style={showNotesDisguise ? 'dark' : theme.isDark ? 'light' : 'dark'} />
-        <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: theme.base100 } }}>
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            contentStyle: { backgroundColor: showNotesDisguise ? '#ffffff' : theme.base100 },
+          }}
+        >
           <Stack.Screen name="index" options={{ headerShown: false }} />
           <Stack.Screen name="(auth)" options={{ headerShown: false }} />
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />

@@ -2,9 +2,19 @@ import { Server } from 'socket.io';
 import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 import { AccessToken } from 'livekit-server-sdk';
 import User from '../models/user.model.js';
-import { sendCallCancelledPush, sendIncomingCallPush, sendMissedCallPush, sendNewMessagePush } from './pushNotifications.js';
+import Message from '../models/message.model.js';
+import PendingSticker from '../models/pendingSticker.model.js';
+import PendingVoice from '../models/pendingVoice.model.js';
+import {
+    sendCallCancelledPush,
+    sendIncomingCallPush,
+    sendMissedCallPush,
+    sendNewMessagePush,
+    sendVoiceMessagePush,
+} from './pushNotifications.js';
 import { checkAreFriends } from './friendshipCache.js';
 import {
     relayOrQueueSticker,
@@ -12,16 +22,26 @@ import {
     acknowledgePendingSticker,
 } from './stickerRelay.js';
 import {
+    relayOrQueueVoice,
+    flushPendingVoicesForUser,
+    acknowledgePendingVoice,
+    deleteVoiceMessageEverywhere,
+    sweepExpiredPendingVoices,
+} from './voiceRelay.js';
+import {
     cacheUserPrivacy,
     getUserPrivacy,
     filterVisibleOnlineUserIds,
 } from './privacy.js';
+import { getBlockedPeerIdsForUser, isBlockedBetween } from './block.helper.js';
 import {
     buildMessagePayload,
     persistMessageInBackground,
     markConversationReadFast,
     markMessagesDelivered,
     getDisappearDurationMs,
+    cancelPendingMessageById,
+    updatePendingMessageText,
 } from './messageService.js';
 
 async function generateCallToken(identity, name, roomName) {
@@ -143,9 +163,35 @@ export function getReciverSocketId(userId) {
     return null;
 }
 
-export function broadcastOnlineUsers() {
-    io.emit("getOnlineUsers", filterVisibleOnlineUserIds(userSocketsMap));
+export async function broadcastOnlineUsers() {
+    const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
+    const connectedUserIds = Array.from(userSocketsMap.keys());
+    await Promise.all(
+        connectedUserIds.map(async (uid) => {
+            try {
+                const blockedSet = await getBlockedPeerIdsForUser(uid);
+                const filtered =
+                    blockedSet.size > 0
+                        ? visibleAll.filter((id) => !blockedSet.has(id))
+                        : visibleAll;
+                io.to(uid).emit("getOnlineUsers", filtered);
+            } catch {
+                io.to(uid).emit("getOnlineUsers", visibleAll);
+            }
+        })
+    );
 }
+
+function isUserSocketOnline(userId) {
+    if (!userId) return false;
+    const sockets = userSocketsMap.get(userId.toString());
+    return Boolean(sockets && sockets.size > 0);
+}
+
+// Periodically purge offline voice messages older than 3 days from cloud and notify online senders
+setInterval(() => {
+    sweepExpiredPendingVoices(io, isUserSocketOnline).catch(() => {});
+}, 15 * 60 * 1000).unref();
 
 io.on("connection", (socket) => {
     console.log("A user connected", socket.id);
@@ -169,20 +215,21 @@ io.on("connection", (socket) => {
                 broadcastOnlineUsers();
             });
         markMessagesDelivered(uid, io);
+        flushPendingVoicesForUser(uid, io, isUserSocketOnline);
     } else {
         broadcastOnlineUsers();
     }
 
-    socket.on("typing", ({ to }) => {
-        if (to) {
-            io.to(to.toString()).emit("typing", { from: socket.userId });
-        }
+    socket.on("typing", async ({ to }) => {
+        if (!to || !socket.userId) return;
+        if (await isBlockedBetween(socket.userId, to)) return;
+        io.to(to.toString()).emit("typing", { from: socket.userId });
     });
     
-    socket.on("stopTyping", ({ to }) => {
-        if (to) {
-            io.to(to.toString()).emit("stopTyping", { from: socket.userId });
-        }
+    socket.on("stopTyping", async ({ to }) => {
+        if (!to || !socket.userId) return;
+        if (await isBlockedBetween(socket.userId, to)) return;
+        io.to(to.toString()).emit("stopTyping", { from: socket.userId });
     });
 
     // Fast WebSocket-first text message relay with silent background MongoDB persistence
@@ -191,6 +238,10 @@ io.on("connection", (socket) => {
             const senderId = socket.userId;
             if (!senderId || !to) {
                 if (typeof ack === "function") ack({ ok: false, message: "Invalid sender or recipient" });
+                return;
+            }
+            if (await isBlockedBetween(senderId, to)) {
+                if (typeof ack === "function") ack({ ok: false, blocked: true, message: "This user is unavailable." });
                 return;
             }
 
@@ -264,9 +315,140 @@ io.on("connection", (socket) => {
     socket.on("markAsRead", async ({ to, messageIds } = {}) => {
         try {
             if (!socket.userId || !to) return;
+            if (await isBlockedBetween(socket.userId, to)) return;
             await markConversationReadFast(to.toString(), socket.userId, io, messageIds);
         } catch {
             // Safe fallback on next poll/open
+        }
+    });
+
+    // Fast WebSocket message edit (sender only)
+    socket.on("editMessage", async ({ messageId, text, to } = {}, ack) => {
+        try {
+            const senderId = socket.userId;
+            const cleanText = typeof text === "string" ? text.trim() : "";
+            if (!senderId || !messageId || !cleanText || cleanText.length > 2000) {
+                if (typeof ack === "function") ack({ ok: false, message: "Invalid edit request" });
+                return;
+            }
+            if (to && (await isBlockedBetween(senderId, to))) {
+                if (typeof ack === "function") ack({ ok: false, blocked: true, message: "This user is unavailable." });
+                return;
+            }
+            const cleanId = messageId.toString();
+            const editedAt = new Date();
+            const editedAtIso = editedAt.toISOString();
+
+            const pendingUpdated = updatePendingMessageText(cleanId, senderId, cleanText, editedAt);
+            let updatedDoc = null;
+            if (mongoose.Types.ObjectId.isValid(cleanId)) {
+                updatedDoc = await Message.findOneAndUpdate(
+                    { _id: cleanId, senderId },
+                    { $set: { text: cleanText, isEdited: true, editedAt } },
+                    { new: true }
+                ).lean();
+            }
+
+            if (!updatedDoc && !pendingUpdated) {
+                if (typeof ack === "function") ack({ ok: false, message: "Message not found" });
+                return;
+            }
+
+            const targetId = (updatedDoc?.receiverId || pendingUpdated?.receiverId || to)?.toString();
+            const payload = {
+                messageId: cleanId,
+                text: cleanText,
+                isEdited: true,
+                editedAt: editedAtIso,
+            };
+
+            if (targetId) {
+                io.to(targetId).emit("messageEdited", { ...payload, peerId: senderId });
+                io.to(senderId).emit("messageEdited", { ...payload, peerId: targetId });
+            }
+            if (typeof ack === "function") ack({ ok: true, ...payload });
+        } catch (err) {
+            if (typeof ack === "function") {
+                ack({ ok: false, message: err?.message || "Failed to edit message" });
+            }
+        }
+    });
+
+    // Fast WebSocket single message delete (cloud + peer device sync)
+    socket.on("deleteMessage", async ({ messageId, to } = {}, ack) => {
+        try {
+            const actorId = socket.userId;
+            if (!actorId || !messageId) {
+                if (typeof ack === "function") ack({ ok: false });
+                return;
+            }
+            const cleanId = messageId.toString();
+            const cancelledDoc = cancelPendingMessageById(cleanId);
+            let peerId = to ? to.toString() : null;
+
+            if (cancelledDoc) {
+                const s = cancelledDoc.senderId?.toString();
+                const r = cancelledDoc.receiverId?.toString();
+                peerId = s === actorId ? r : s;
+            }
+
+            if (mongoose.Types.ObjectId.isValid(cleanId)) {
+                const deleted = await Message.findOneAndDelete({
+                    _id: cleanId,
+                    $or: [{ senderId: actorId }, { receiverId: actorId }],
+                })
+                    .select("senderId receiverId")
+                    .lean();
+                if (deleted) {
+                    const s = deleted.senderId?.toString();
+                    const r = deleted.receiverId?.toString();
+                    peerId = s === actorId ? r : s;
+                }
+                if (cancelledDoc) {
+                    setTimeout(() => {
+                        Message.deleteOne({ _id: cleanId }).catch(() => {});
+                    }, 500);
+                }
+            } else {
+                const [deletedSticker, deletedVoice] = await Promise.all([
+                    PendingSticker.findOneAndDelete({
+                        messageId: cleanId,
+                        $or: [{ from: actorId }, { to: actorId }],
+                    })
+                        .select("from to")
+                        .lean()
+                        .catch(() => null),
+                    PendingVoice.findOneAndDelete({
+                        messageId: cleanId,
+                        $or: [{ from: actorId }, { to: actorId }],
+                    })
+                        .select("from to")
+                        .lean()
+                        .catch(() => null),
+                ]);
+                const found = deletedSticker || deletedVoice;
+                if (!peerId && found) {
+                    const f = found.from?.toString();
+                    const t = found.to?.toString();
+                    peerId = f === actorId ? t : f;
+                }
+            }
+
+            if (peerId) {
+                io.to(peerId).emit("messageDeleted", {
+                    messageId: cleanId,
+                    peerId: actorId,
+                    deletedBy: actorId,
+                });
+                io.to(actorId).emit("messageDeleted", {
+                    messageId: cleanId,
+                    peerId,
+                    deletedBy: actorId,
+                });
+            }
+            if (typeof ack === "function") ack({ ok: true, messageId: cleanId, peerId });
+        } catch {
+            if (typeof ack === "function") ack({ ok: false });
         }
     });
 
@@ -276,15 +458,139 @@ io.on("connection", (socket) => {
     });
 
     socket.on("requestOnlineUsers", async () => {
+        const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
         if (socket.userId) {
             await getUserPrivacy(socket.userId).catch(() => {});
+            const blockedSet = await getBlockedPeerIdsForUser(socket.userId);
+            const filtered =
+                blockedSet.size > 0
+                    ? visibleAll.filter((id) => !blockedSet.has(id))
+                    : visibleAll;
+            socket.emit("getOnlineUsers", filtered);
+            return;
         }
-        socket.emit("getOnlineUsers", filterVisibleOnlineUserIds(userSocketsMap));
+        socket.emit("getOnlineUsers", visibleAll);
     });
 
     socket.on("syncPendingStickers", () => {
         if (socket.userId) {
             flushPendingStickersForUser(socket.userId, io);
+        }
+    });
+
+    socket.on("syncPendingVoices", () => {
+        if (socket.userId) {
+            flushPendingVoicesForUser(socket.userId, io, isUserSocketOnline);
+        }
+    });
+
+    // Reliable P2P voice relay with 3-day temporary cloud mailbox + background FCM download when offline
+    socket.on("sendVoice", async (payload = {}, ack) => {
+        try {
+            const senderId = socket.userId;
+            const {
+                to,
+                messageId,
+                durationMs,
+                waveform,
+                mimeType,
+                dataBase64,
+                createdAt,
+            } = payload;
+            const targetId = to ? to.toString() : "";
+            const isTargetOnline = isUserSocketOnline(targetId);
+            const disappearAfterMs = senderId && targetId
+                ? await getDisappearDurationMs(senderId, targetId)
+                : 0;
+            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
+            const result = await relayOrQueueVoice({
+                senderId,
+                targetId,
+                messageId,
+                durationMs,
+                waveform,
+                mimeType,
+                dataBase64,
+                createdAt,
+                expiresAt,
+                io,
+                isTargetOnline,
+                excludeSenderSocket: socket,
+            });
+
+            if (typeof ack === "function") {
+                ack(result);
+            }
+
+            if (result?.ok && !isTargetOnline && targetId && senderId) {
+                Promise.all([
+                    User.findById(senderId).select("fullName profilePic").lean(),
+                    User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
+                ])
+                    .then(([sender, target]) => {
+                        if (target?.expoPushToken) {
+                            sendVoiceMessagePush({
+                                expoPushToken: target.expoPushToken,
+                                senderId,
+                                senderName: sender?.fullName || "New voice message",
+                                senderAvatar: sender?.profilePic || "",
+                                messageId: result.messageId,
+                                durationMs,
+                                waveform,
+                                mimeType,
+                                createdAt,
+                                expiresAt: result.expiresAt || "",
+                            });
+                        }
+                    })
+                    .catch(() => {});
+            }
+        } catch (err) {
+            if (typeof ack === "function") {
+                ack({ ok: false, message: err?.message || "Failed to relay voice message" });
+            }
+        }
+    });
+
+    socket.on("voiceDelivered", ({ to, messageId } = {}) => {
+        if (!socket.userId || !messageId) return;
+        acknowledgePendingVoice(messageId, socket.userId, io);
+        if (to) {
+            io.to(to.toString()).emit("voiceDelivered", {
+                peerId: socket.userId.toString(),
+                messageId: messageId.toString(),
+            });
+        }
+    });
+
+    socket.on("voiceRead", ({ to, messageIds } = {}) => {
+        if (!socket.userId || !to || !Array.isArray(messageIds) || messageIds.length === 0) return;
+        const cleanIds = messageIds.map((id) => id?.toString()).filter(Boolean);
+        if (cleanIds.length === 0) return;
+        cleanIds.forEach((id) => acknowledgePendingVoice(id, socket.userId, io));
+        io.to(to.toString()).emit("messageRead", {
+            readerId: socket.userId.toString(),
+            messages: cleanIds.map((_id) => ({ _id })),
+            messageIds: cleanIds,
+        });
+    });
+
+    socket.on("deleteVoiceMessage", async ({ messageId, to } = {}, ack) => {
+        try {
+            if (!socket.userId || !messageId) {
+                if (typeof ack === "function") ack({ ok: false });
+                return;
+            }
+            const res = await deleteVoiceMessageEverywhere({
+                messageId,
+                actorId: socket.userId,
+                peerId: to,
+                io,
+            });
+            if (typeof ack === "function") ack(res);
+        } catch {
+            if (typeof ack === "function") ack({ ok: false });
         }
     });
 
@@ -389,11 +695,23 @@ io.on("connection", (socket) => {
                     userSocketsMap.delete(uid);
                     const lastSeen = new Date();
                     User.findByIdAndUpdate(uid, { lastSeen }).catch(() => {});
-                    const priv = await getUserPrivacy(uid).catch(() => null);
-                    io.emit("userLastSeen", {
+                    const [priv, blockedSet] = await Promise.all([
+                        getUserPrivacy(uid).catch(() => null),
+                        getBlockedPeerIdsForUser(uid).catch(() => new Set()),
+                    ]);
+                    const lastSeenPayload = {
                         userId: uid,
                         lastSeen: priv?.hideLastSeen ? null : lastSeen.toISOString(),
-                    });
+                    };
+                    if (blockedSet.size === 0) {
+                        io.emit("userLastSeen", lastSeenPayload);
+                    } else {
+                        for (const otherUid of userSocketsMap.keys()) {
+                            if (!blockedSet.has(otherUid)) {
+                                io.to(otherUid).emit("userLastSeen", lastSeenPayload);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -413,15 +731,23 @@ io.on("connection", (socket) => {
             return;
         }
 
-        const isOnline = userSocketsMap.has(targetId) && userSocketsMap.get(targetId).size > 0;
-        let targetUserDoc = null;
-        try {
-            targetUserDoc = await User.findById(targetId)
-                .select("expoPushToken screenshotPrivacy muteAllNotifications")
-                .lean();
-        } catch {
-            targetUserDoc = null;
+        if (await isBlockedBetween(callerId, targetId)) {
+            socket.emit("callFailed", { reason: "offline", message: "User is unavailable" });
+            if (typeof ack === "function") ack({ ok: false, reason: "blocked" });
+            return;
         }
+
+        const isOnline = userSocketsMap.has(targetId) && userSocketsMap.get(targetId).size > 0;
+        const [targetUserDoc, callerAuth, receiverAuth, callerPrivacy] = await Promise.all([
+            User.findById(targetId)
+                .select("expoPushToken screenshotPrivacy muteAllNotifications")
+                .lean()
+                .catch(() => null),
+            generateCallToken(callerId, name, roomName),
+            generateCallToken(targetId, receiverName || "User", roomName),
+            getUserPrivacy(callerId),
+        ]);
+
         const targetMuted = Boolean(targetUserDoc?.muteAllNotifications);
         const targetPushToken = targetMuted ? "" : (targetUserDoc?.expoPushToken || "");
         const targetScreenshotPrivacy = targetUserDoc
@@ -434,12 +760,6 @@ io.on("connection", (socket) => {
             return;
         }
 
-        // Sign both caller & receiver LiveKit JWT tokens and fetch caller privacy in parallel
-        const [callerAuth, receiverAuth, callerPrivacy] = await Promise.all([
-            generateCallToken(callerId, name, roomName),
-            generateCallToken(targetId, receiverName || "User", roomName),
-            getUserPrivacy(callerId),
-        ]);
         const callerScreenshotPrivacy = callerPrivacy?.screenshotPrivacy !== false;
         const signalToken = createCallSignalToken(callerId, targetId, roomName);
 

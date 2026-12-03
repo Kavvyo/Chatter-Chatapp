@@ -1,13 +1,16 @@
 import React, { useEffect } from 'react';
-import { View, ActivityIndicator, StyleSheet } from 'react-native';
+import { View, ActivityIndicator, StyleSheet, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useAuthStore } from '../store/useAuthStore';
+import { usePrivacyStore } from '../store/usePrivacyStore';
 import { useThemeStore } from '../store/useThemeStore';
 
 export default function Index() {
   const { authUser, isCheckingAuth } = useAuthStore();
+  const { appPreset, notesVaultUnlocked } = usePrivacyStore();
   const { theme } = useThemeStore();
   const router = useRouter();
+  const hideChatterLoader = Platform.OS === 'android' && appPreset === 'notes' && !notesVaultUnlocked;
 
   useEffect(() => {
     if (!isCheckingAuth) {
@@ -22,8 +25,8 @@ export default function Index() {
   }, [authUser, isCheckingAuth]);
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.base100 }]}>
-      <ActivityIndicator size="large" color={theme.primary} />
+    <View style={[styles.container, { backgroundColor: hideChatterLoader ? '#ffffff' : theme.base100 }]}>
+      {!hideChatterLoader && <ActivityIndicator size="large" color={theme.primary} />}
     </View>
   );
 }

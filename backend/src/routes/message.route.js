@@ -1,6 +1,24 @@
 import express from 'express';
 import { protectRoute } from '../middleware/auth.middleware.js';
-import { deleteAllMessages, deleteAllUserConversations, getConversations, getDisappearingSetting, getMessages, getUserForSidebar, markMessagesAsRead, sendMessages, sendStickerHttp, setDisappearingSetting, unreadCounts } from '../controllers/message.controller.js';
+import {
+  ackPendingVoiceHttp,
+  deleteAllMessages,
+  deleteAllUserConversations,
+  deleteSingleMessage,
+  deleteVoiceMessageHttp,
+  downloadPendingVoice,
+  editMessage,
+  getConversations,
+  getDisappearingSetting,
+  getMessages,
+  getUserForSidebar,
+  markMessagesAsRead,
+  sendMessages,
+  sendStickerHttp,
+  sendVoiceHttp,
+  setDisappearingSetting,
+  unreadCounts,
+} from '../controllers/message.controller.js';
 
 const router = express.Router();
 
@@ -8,15 +26,21 @@ router.get("/users", protectRoute, getUserForSidebar);
 router.get("/conversations", protectRoute, getConversations);
 router.get("/unreadcounts", protectRoute, unreadCounts);
 router.get("/disappearing/:id", protectRoute, getDisappearingSetting);
+router.get("/voice/:messageId", protectRoute, downloadPendingVoice);
 router.get("/:id", protectRoute, getMessages);
 
 router.post('/send/:id', protectRoute, sendMessages);
 router.post('/sticker/:id', protectRoute, sendStickerHttp);
+router.post('/voice/:messageId/ack', protectRoute, ackPendingVoiceHttp);
+router.post('/voice/:id', protectRoute, sendVoiceHttp);
 router.post('/clear-all', protectRoute, deleteAllUserConversations);
 
 router.put('/read/:id', protectRoute, markMessagesAsRead);
 router.put('/disappearing/:id', protectRoute, setDisappearingSetting);
+router.put('/edit/:messageId', protectRoute, editMessage);
 
+router.delete('/voice/:messageId', protectRoute, deleteVoiceMessageHttp);
+router.delete('/item/:messageId', protectRoute, deleteSingleMessage);
 router.delete('/clear-all', protectRoute, deleteAllUserConversations);
 router.delete('/deleteAll/:id', protectRoute, deleteAllMessages);
 

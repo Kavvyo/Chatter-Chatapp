@@ -10,6 +10,7 @@ import {
   TouchableOpacity,
   Modal,
   Pressable,
+  Vibration,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -21,15 +22,17 @@ import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { ChatHeader } from '../../components/chat/ChatHeader';
 import { MessageBubble } from '../../components/chat/MessageBubble';
+import { MessageActionModal } from '../../components/chat/MessageActionModal';
 import { MessageInput } from '../../components/chat/MessageInput';
 import { TypingIndicator } from '../../components/chat/TypingIndicator';
+import { useVoicePlayerStore } from '../../lib/voiceMessages';
 import Avatar from '../../components/ui/Avatar';
 
 export default function ChatConversationScreen() {
   const { id, unreadCount: paramUnreadCount } = useLocalSearchParams<{ id: string; unreadCount?: string }>();
   const router = useRouter();
   const { theme } = useThemeStore();
-  const { authUser, socket } = useAuthStore();
+  const { authUser, blockedPeerIds } = useAuthStore();
   const {
     messages,
     getMessages,
@@ -50,6 +53,7 @@ export default function ChatConversationScreen() {
   const { friends, unfriendUser } = useFriendsStore();
   const { showAlert, showToast } = useToastStore();
   const [menuVisible, setMenuVisible] = useState(false);
+  const [actionTarget, setActionTarget] = useState<{ message: Message; isSender: boolean } | null>(null);
 
   const flatListRef = useRef<FlatList<Message>>(null);
   const initialUnreadCountRef = useRef<number>(
@@ -62,6 +66,14 @@ export default function ChatConversationScreen() {
 
   // Inverted list expects [newest, ..., oldest] so recent messages anchor at bottom in 0ms
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
+
+  // Automatically close chat screen if peer becomes mutually blocked
+  useEffect(() => {
+    if (id && blockedPeerIds.includes(String(id))) {
+      setSelectedUser(null);
+      router.back();
+    }
+  }, [id, blockedPeerIds, setSelectedUser, router]);
 
   // Sync selected user from id if missing
   useEffect(() => {
@@ -95,6 +107,7 @@ export default function ChatConversationScreen() {
     }
 
     return () => {
+      useVoicePlayerStore.getState().stop();
       if (id && useChatStore.getState().selectedUser?._id === id) {
         setSelectedUser(null);
       }
@@ -226,6 +239,17 @@ export default function ChatConversationScreen() {
     );
   };
 
+  const handleLongPressMessage = useCallback((message: Message, isSender: boolean) => {
+    if (Platform.OS === 'android') {
+      try {
+        Vibration.vibrate(14);
+      } catch {
+        // ignore
+      }
+    }
+    setActionTarget({ message, isSender });
+  }, []);
+
   const renderItem = useCallback(
     ({ item }: { item: Message }) => {
       const isFirstUnread = item._id === firstUnreadId;
@@ -253,11 +277,12 @@ export default function ChatConversationScreen() {
             message={item}
             isSender={item.senderId === authUser?._id}
             senderAvatar={selectedUser?.profilePic}
+            onLongPress={handleLongPressMessage}
           />
         </View>
       );
     },
-    [authUser?._id, selectedUser?.profilePic, firstUnreadId, theme]
+    [authUser?._id, selectedUser?.profilePic, firstUnreadId, theme, handleLongPressMessage]
   );
 
   return (
@@ -336,6 +361,14 @@ export default function ChatConversationScreen() {
         {/* Bottom Input Field */}
         <MessageInput />
       </KeyboardAvoidingView>
+
+      <MessageActionModal
+        visible={Boolean(actionTarget)}
+        message={actionTarget?.message || null}
+        isSender={Boolean(actionTarget?.isSender)}
+        peerId={id ? String(id) : ''}
+        onClose={() => setActionTarget(null)}
+      />
 
       <Modal
         visible={menuVisible}

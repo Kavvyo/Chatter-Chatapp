@@ -1,6 +1,7 @@
 import cloudinary from "./cloudinary.js";
 import PendingSticker from "../models/pendingSticker.model.js";
 import { checkAreFriends } from "./friendshipCache.js";
+import { getBlockedPeerIdsForUser, isBlockedBetween } from "./block.helper.js";
 
 // Base64 expansion adds ~33%, so 2.6M chars covers up to ~1.9 MB binary stickers cleanly.
 export const MAX_STICKER_BASE64_CHARS = 2_600_000;
@@ -121,6 +122,10 @@ export async function relayOrQueueSticker({
   const fromId = senderId.toString();
   const toId = targetId.toString();
 
+  if (await isBlockedBetween(fromId, toId)) {
+    return { status: 403, ok: false, message: "This user is unavailable." };
+  }
+
   const areFriends = await checkAreFriends(fromId, toId);
   if (!areFriends) {
     return { status: 403, ok: false, message: "You must be friends to send stickers." };
@@ -208,7 +213,10 @@ export async function flushPendingStickersForUser(userId, io) {
   if (!userId || !io) return;
   const uid = userId.toString();
   try {
-    const queued = await PendingSticker.find({ to: uid }).sort({ createdAt: 1 }).limit(40).lean();
+    const [queued, blockedSet] = await Promise.all([
+      PendingSticker.find({ to: uid }).sort({ createdAt: 1 }).limit(40).lean(),
+      getBlockedPeerIdsForUser(uid),
+    ]);
     if (!queued.length) return;
 
     const nowMs = Date.now();
@@ -216,6 +224,7 @@ export async function flushPendingStickersForUser(userId, io) {
     const idsWithoutCloudinary = [];
 
     for (const item of queued) {
+      if (blockedSet.has(item.from?.toString())) continue;
       if (item.expiresAt && new Date(item.expiresAt).getTime() <= nowMs) {
         expiredIds.push(item._id);
         if (item.cloudinaryPublicId) {
@@ -261,21 +270,24 @@ export async function getLatestPendingStickersForUser(userId, now = new Date()) 
   if (!userId) return {};
   const uid = userId.toString();
   try {
-    const docs = await PendingSticker.find({
-      $and: [
-        { $or: [{ to: userId }, { from: userId }] },
-        {
-          $or: [
-            { expiresAt: null },
-            { expiresAt: { $exists: false } },
-            { expiresAt: { $gt: now } },
-          ],
-        },
-      ],
-    })
-      .select("to from messageId stickerHash isAnimated expiresAt clientCreatedAt createdAt")
-      .sort({ createdAt: -1 })
-      .lean();
+    const [docs, blockedSet] = await Promise.all([
+      PendingSticker.find({
+        $and: [
+          { $or: [{ to: userId }, { from: userId }] },
+          {
+            $or: [
+              { expiresAt: null },
+              { expiresAt: { $exists: false } },
+              { expiresAt: { $gt: now } },
+            ],
+          },
+        ],
+      })
+        .select("to from messageId stickerHash isAnimated expiresAt clientCreatedAt createdAt")
+        .sort({ createdAt: -1 })
+        .lean(),
+      getBlockedPeerIdsForUser(uid),
+    ]);
 
     const byPeer = {};
     for (const doc of docs) {
@@ -283,7 +295,7 @@ export async function getLatestPendingStickersForUser(userId, now = new Date()) 
       const toId = doc.to?.toString();
       if (!fromId || !toId) continue;
       const peerId = fromId === uid ? toId : fromId;
-      if (!peerId || peerId === uid) continue;
+      if (!peerId || peerId === uid || blockedSet.has(peerId)) continue;
 
       const createdIso = doc.clientCreatedAt || doc.createdAt?.toISOString() || now.toISOString();
       const msgTs = new Date(createdIso).getTime() || 0;
