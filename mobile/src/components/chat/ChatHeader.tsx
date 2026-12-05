@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { ChevronLeft, Phone, Video, EllipsisVertical } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
@@ -46,9 +46,23 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
   );
   const callUser = useCallStore((s) => s.callUser);
   const theme = useThemeStore((s) => s.theme);
+  const [showConnectingStatus, setShowConnectingStatus] = useState(false);
+
+  useEffect(() => {
+    if (isSocketConnected) {
+      setShowConnectingStatus(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setShowConnectingStatus(true);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [isSocketConnected]);
 
   const isOnline = isPeerOnline;
-  const offlineLabel = !isSocketConnected ? 'Connecting...' : formatLastSeen(lastSeenIso);
+  const offlineLabel = showConnectingStatus && !isSocketConnected
+    ? 'Connecting...'
+    : formatLastSeen(lastSeenIso);
   const disappearSuffix = activeDisappearMs > 0 ? ` • ${Math.round(activeDisappearMs / 3600000)}h timer` : '';
   const surfaceBtnBg = theme.isDark ? 'rgba(255,255,255,0.07)' : theme.base200;
   const dividerColor = theme.isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.06)';
@@ -82,7 +96,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
             style={[
               styles.status,
               {
-                color: !isSocketConnected
+                color: showConnectingStatus && !isSocketConnected
                   ? theme.baseContentMuted
                   : isTyping
                   ? theme.primary
@@ -92,7 +106,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
               },
             ]}
           >
-            {!isSocketConnected
+            {showConnectingStatus && !isSocketConnected
               ? 'Connecting...'
               : isTyping
               ? typingActivity === 'recording'
@@ -102,7 +116,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
               ? isOnline
                 ? `Active now${disappearSuffix}`
                 : `${offlineLabel}${disappearSuffix}`
-              : 'Connecting...'}
+              : 'Offline'}
           </Text>
         </View>
       </View>

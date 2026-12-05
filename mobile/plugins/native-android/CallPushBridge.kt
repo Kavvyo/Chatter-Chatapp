@@ -106,7 +106,11 @@ object CallPushBridge {
   const val KEY_LAST_BACKGROUNDED_AT_MS = "last_backgrounded_at_ms"
   const val KEY_IGNORE_EXTERNAL_ACTIVITY_UNTIL_MS = "ignore_external_activity_until_ms"
   const val KEY_PENDING_BG_VOICES = "pending_bg_voices_json"
+  const val KEY_PENDING_BG_MESSAGES = "pending_bg_messages_json"
+  const val KEY_NOTIF_HISTORY_PREFIX = "notif_hist_"
   const val VOICE_CHANNEL_ID = "chat_messages"
+  const val CHAT_MESSAGES_CHANNEL_ID = "chat_messages"
+  const val EXTRA_OPEN_CHAT_PEER_ID = "chatter_open_chat_peer_id"
 
   const val EXTRA_CALL_ACTION = "chatter_call_action"
   const val EXTRA_CALLER_ID = "chatter_caller_id"
@@ -194,6 +198,9 @@ object CallPushBridge {
 
   @Volatile
   private var autoCloseHandledAtMs: Long = 0L
+
+  @Volatile
+  private var pendingOpenChatPeerId: String? = null
 
   private fun prefs(context: Context) =
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -417,7 +424,16 @@ object CallPushBridge {
     } catch (_: Throwable) {
     }
     try {
-      prefs(context).edit().remove(KEY_PENDING_BG_VOICES).apply()
+      val p = prefs(context)
+      val edit = p.edit()
+        .remove(KEY_PENDING_BG_VOICES)
+        .remove(KEY_PENDING_BG_MESSAGES)
+      for (k in p.all.keys) {
+        if (k.startsWith(KEY_NOTIF_HISTORY_PREFIX)) {
+          edit.remove(k)
+        }
+      }
+      edit.apply()
       val voiceDir = File(context.applicationContext.filesDir, "chatter_voice")
       voiceDir.listFiles()?.forEach { child ->
         try {
@@ -880,9 +896,12 @@ object CallPushBridge {
     val canDirectLaunchOverApps =
       Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
 
+    if (fullScreenEnabled) {
+      wakeScreenBrieflyIfNeeded(context)
+    }
+
     var launchedDirectly = false
     if (fullScreenEnabled && canDirectLaunchOverApps) {
-      wakeScreenBrieflyIfNeeded(context)
       try {
         context.startActivity(fullScreenIntent)
         launchedDirectly = true
@@ -1156,7 +1175,19 @@ object CallPushBridge {
   fun handleCallIntent(context: Context, intent: Intent?) {
     if (intent == null) return
     val action = intent.getStringExtra(EXTRA_CALL_ACTION)?.trim().orEmpty()
-    if (action.isEmpty()) return
+    if (action.isEmpty()) {
+      val openPeerId = (
+        intent.getStringExtra(EXTRA_OPEN_CHAT_PEER_ID)?.trim().orEmpty()
+          .ifEmpty { intent.getStringExtra("senderId")?.trim().orEmpty() }
+      )
+      if (openPeerId.isNotEmpty()) {
+        intent.removeExtra(EXTRA_OPEN_CHAT_PEER_ID)
+        intent.removeExtra("senderId")
+        clearChatNotifications(context, openPeerId)
+        dispatchOpenChat(openPeerId)
+      }
+      return
+    }
 
     val callerId = intent.getStringExtra(EXTRA_CALLER_ID)?.trim().orEmpty()
     if (callerId.isEmpty()) return
@@ -1423,6 +1454,358 @@ object CallPushBridge {
         .build()
 
       nm.notify(messageId.hashCode(), notif)
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun chatNotificationIdForPeer(peerId: String): Int =
+    10_000 + ((peerId.hashCode() and 0x7FFFFFFF) % 50_000)
+
+  private fun ensureChatMessagesChannel(nm: NotificationManager) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val existing = nm.getNotificationChannel(CHAT_MESSAGES_CHANNEL_ID)
+    if (existing != null) return
+
+    val defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+    val attrs = AudioAttributes.Builder()
+      .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build()
+
+    val channel = NotificationChannel(
+      CHAT_MESSAGES_CHANNEL_ID,
+      "Messages",
+      NotificationManager.IMPORTANCE_HIGH
+    ).apply {
+      description = "Incoming chat messages"
+      lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      enableVibration(true)
+      vibrationPattern = longArrayOf(0, 220, 120, 220)
+      setSound(defaultSound, attrs)
+    }
+    nm.createNotificationChannel(channel)
+  }
+
+  private fun dispatchOpenChat(peerId: String) {
+    if (peerId.isBlank()) return
+    val ctx = reactContextRef
+    if (ctx != null && ctx.hasActiveReactInstance()) {
+      pendingOpenChatPeerId = null
+      ctx.runOnUiQueueThread {
+        try {
+          if (ctx.hasActiveReactInstance()) {
+            val map = Arguments.createMap().apply {
+              putString("peerId", peerId)
+            }
+            ctx
+              .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+              .emit("onOpenChatFromNotification", map)
+          } else {
+            pendingOpenChatPeerId = peerId
+          }
+        } catch (_: Throwable) {
+          pendingOpenChatPeerId = peerId
+        }
+      }
+    } else {
+      pendingOpenChatPeerId = peerId
+    }
+  }
+
+  fun consumePendingOpenChatPeerId(): String {
+    val value = pendingOpenChatPeerId.orEmpty()
+    pendingOpenChatPeerId = null
+    return value
+  }
+
+  /**
+   * WhatsApp-style background message delivery:
+   * 1. Persists the message synchronously onto device storage (SharedPreferences) before FCM ends.
+   * 2. Emits live to React Native if JS runtime is active.
+   * 3. ACKs delivery over native HTTP so sender immediately receives double grey ticks (✓✓).
+   * 4. Posts a grouped Android MessagingStyle notification when app is backgrounded/killed.
+   */
+  fun handleBackgroundMessage(context: Context, payload: Map<String, String>) {
+    val appCtx = context.applicationContext
+    val messageId = payload["messageId"].orEmpty().trim()
+    val senderId = payload["senderId"].orEmpty().trim()
+    if (messageId.isEmpty() || senderId.isEmpty()) return
+
+    val senderName = payload["senderName"].orEmpty().ifBlank { "New message" }
+    val senderAvatar = payload["senderAvatar"].orEmpty()
+    val text = payload["text"].orEmpty()
+    val image = payload["image"].orEmpty()
+    val hasImage = payload["hasImage"] == "true" || image.isNotEmpty()
+    val isSticker = payload["isSticker"] == "true"
+    val truncated = payload["truncated"] == "true"
+    val seq = payload["seq"]?.toLongOrNull() ?: 0L
+    val createdAt = payload["createdAt"].orEmpty().ifBlank { toIsoUtc(System.currentTimeMillis()) }
+    val expiresAt = payload["expiresAt"].orEmpty()
+    val replyTo = payload["replyTo"].orEmpty()
+    val previewBody = payload["previewBody"].orEmpty().ifBlank {
+      when {
+        isSticker -> "Sent you a sticker"
+        hasImage -> if (text.isNotBlank()) "Photo: ${text.take(90)}" else "Sent you a photo"
+        text.isNotBlank() -> text.take(120)
+        else -> "Sent a message"
+      }
+    }
+
+    val entry = JSONObject().apply {
+      put("messageId", messageId)
+      put("senderId", senderId)
+      put("senderName", senderName)
+      put("senderAvatar", senderAvatar)
+      put("text", text)
+      put("image", image)
+      put("hasImage", hasImage)
+      put("isSticker", isSticker)
+      put("truncated", truncated)
+      put("seq", seq)
+      put("createdAt", createdAt)
+      if (expiresAt.isNotEmpty()) put("expiresAt", expiresAt)
+      if (replyTo.isNotEmpty()) put("replyTo", replyTo)
+    }
+
+    // 1. Persist synchronously inside FCM wake window so killed-app launches have it at 0ms
+    if (!isSticker) {
+      appendPendingBackgroundMessage(appCtx, entry)
+    }
+
+    // 2. If React context is alive, hydrate JS store immediately
+    val ctx = reactContextRef
+    if (!isSticker && ctx != null && ctx.hasActiveReactInstance()) {
+      ctx.runOnUiQueueThread {
+        try {
+          if (ctx.hasActiveReactInstance()) {
+            ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+              .emit("onBackgroundMessageReceived", jsonToMessageWritableMap(entry))
+          }
+        } catch (_: Throwable) {
+        }
+      }
+    }
+
+    // 3. Post WhatsApp-style native MessagingStyle notification if not actively looking at app
+    val appPrefs = appCtx.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
+    val isNotesDisguise = appPrefs.getString("active_launcher_preset", "chatter") == "notes"
+    if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx) && !isNotesDisguise) {
+      showChatMessageNotification(
+        context = appCtx,
+        senderId = senderId,
+        senderName = senderName,
+        previewText = previewBody,
+        timestampMs = System.currentTimeMillis(),
+      )
+    }
+
+    // 4. Fire native HTTP delivery ACK so sender immediately gets double ticks (✓✓) while closed
+    if (!isSticker) {
+      networkExecutor.execute {
+        try {
+          val p = prefs(appCtx)
+          val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
+            ?: DEFAULT_API_URL
+          val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
+          if (authCookie.isBlank()) return@execute
+
+          val ackUrl = "$apiUrl/messages/ack-delivered"
+          val conn = (URL(ackUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Cookie", authCookie)
+          }
+          val body = JSONObject().apply {
+            put("senderId", senderId)
+            put("messageIds", JSONArray().put(messageId))
+          }.toString()
+          OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+          conn.responseCode
+          conn.disconnect()
+        } catch (_: Throwable) {
+        }
+      }
+    }
+  }
+
+  private fun appendPendingBackgroundMessage(context: Context, entry: JSONObject) {
+    synchronized(this) {
+      try {
+        val p = prefs(context)
+        val existingRaw = p.getString(KEY_PENDING_BG_MESSAGES, "[]").orEmpty()
+        val arr = try {
+          JSONArray(existingRaw)
+        } catch (_: Throwable) {
+          JSONArray()
+        }
+        val newId = entry.optString("messageId")
+        val filtered = JSONArray()
+        for (i in 0 until arr.length()) {
+          val item = arr.optJSONObject(i) ?: continue
+          if (item.optString("messageId") != newId) {
+            filtered.put(item)
+          }
+        }
+        filtered.put(entry)
+        val trimmed = JSONArray()
+        val start = (filtered.length() - 200).coerceAtLeast(0)
+        for (i in start until filtered.length()) {
+          trimmed.put(filtered.get(i))
+        }
+        p.edit().putString(KEY_PENDING_BG_MESSAGES, trimmed.toString()).commit()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun jsonToMessageWritableMap(obj: JSONObject): WritableMap {
+    val map = Arguments.createMap()
+    map.putString("messageId", obj.optString("messageId"))
+    map.putString("senderId", obj.optString("senderId"))
+    map.putString("senderName", obj.optString("senderName"))
+    map.putString("senderAvatar", obj.optString("senderAvatar"))
+    map.putString("text", obj.optString("text"))
+    map.putString("image", obj.optString("image"))
+    map.putBoolean("hasImage", obj.optBoolean("hasImage", false))
+    map.putBoolean("isSticker", obj.optBoolean("isSticker", false))
+    map.putBoolean("truncated", obj.optBoolean("truncated", false))
+    map.putDouble("seq", obj.optLong("seq", 0L).toDouble())
+    map.putString("createdAt", obj.optString("createdAt"))
+    map.putString("expiresAt", obj.optString("expiresAt"))
+    map.putString("replyTo", obj.optString("replyTo"))
+    return map
+  }
+
+  fun consumePendingBackgroundMessages(context: Context): WritableArray {
+    val out = Arguments.createArray()
+    synchronized(this) {
+      try {
+        val p = prefs(context)
+        val raw = p.getString(KEY_PENDING_BG_MESSAGES, "").orEmpty()
+        if (raw.isBlank()) return out
+        p.edit().remove(KEY_PENDING_BG_MESSAGES).apply()
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          out.pushMap(jsonToMessageWritableMap(obj))
+        }
+      } catch (_: Throwable) {
+      }
+    }
+    return out
+  }
+
+  private fun showChatMessageNotification(
+    context: Context,
+    senderId: String,
+    senderName: String,
+    previewText: String,
+    timestampMs: Long,
+  ) {
+    try {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      ensureChatMessagesChannel(nm)
+
+      val histKey = KEY_NOTIF_HISTORY_PREFIX + senderId
+      val p = prefs(context)
+      val historyArr = synchronized(this) {
+        val existingRaw = p.getString(histKey, "[]").orEmpty()
+        val arr = try {
+          JSONArray(existingRaw)
+        } catch (_: Throwable) {
+          JSONArray()
+        }
+        arr.put(
+          JSONObject().apply {
+            put("text", previewText)
+            put("ts", timestampMs)
+          }
+        )
+        val trimmed = JSONArray()
+        val start = (arr.length() - 6).coerceAtLeast(0)
+        for (i in start until arr.length()) {
+          trimmed.put(arr.get(i))
+        }
+        p.edit().putString(histKey, trimmed.toString()).apply()
+        trimmed
+      }
+
+      val openIntent = Intent(context, MainActivity::class.java).apply {
+        addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
+        putExtra(EXTRA_OPEN_CHAT_PEER_ID, senderId)
+        putExtra("senderId", senderId)
+      }
+      val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val notifId = chatNotificationIdForPeer(senderId)
+      val pendingOpen = PendingIntent.getActivity(context, notifId, openIntent, piFlags)
+
+      val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }
+        ?: android.R.drawable.stat_notify_chat
+
+      val mePerson = Person.Builder().setName("Me").build()
+      val senderPerson = Person.Builder()
+        .setKey(senderId)
+        .setName(senderName)
+        .setImportant(true)
+        .build()
+
+      val style = NotificationCompat.MessagingStyle(mePerson)
+      for (i in 0 until historyArr.length()) {
+        val item = historyArr.optJSONObject(i) ?: continue
+        val line = item.optString("text", "")
+        val ts = item.optLong("ts", timestampMs)
+        if (line.isNotEmpty()) {
+          style.addMessage(line, ts, senderPerson)
+        }
+      }
+
+      val notif = NotificationCompat.Builder(context, CHAT_MESSAGES_CHANNEL_ID)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(senderName)
+        .setContentText(previewText)
+        .setStyle(style)
+        .setAutoCancel(true)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setContentIntent(pendingOpen)
+        .build()
+
+      nm.notify(notifId, notif)
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun clearChatNotifications(context: Context, peerId: String?) {
+    try {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      val p = prefs(context)
+      if (!peerId.isNullOrBlank()) {
+        val cleanId = peerId.trim()
+        nm.cancel(chatNotificationIdForPeer(cleanId))
+        p.edit().remove(KEY_NOTIF_HISTORY_PREFIX + cleanId).apply()
+      } else {
+        val edit = p.edit()
+        for (k in p.all.keys) {
+          if (k.startsWith(KEY_NOTIF_HISTORY_PREFIX)) {
+            val pid = k.removePrefix(KEY_NOTIF_HISTORY_PREFIX)
+            if (pid.isNotEmpty()) {
+              nm.cancel(chatNotificationIdForPeer(pid))
+            }
+            edit.remove(k)
+          }
+        }
+        edit.apply()
+      }
     } catch (_: Throwable) {
     }
   }

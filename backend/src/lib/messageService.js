@@ -397,22 +397,21 @@ export async function createDurableMessage({
     expiresAt,
   });
 
-  // Start durable DB write immediately
-  const persistPromise = Promise.all([
-    Message.create(doc),
-    Conversation.updateOne(
-      { participantsKey },
-      {
-        $max: { lastSeq: seq },
-        $set: { lastMessageAt: now },
-        $setOnInsert: { participants },
-      },
-      { upsert: true }
-    ),
-  ]);
+  // Start durable primary message write immediately; update Conversation.$max.lastSeq
+  // asynchronously in parallel so single-tick sender ACK never blocks on secondary metadata write.
+  const messageWritePromise = Message.create(doc);
+  Conversation.updateOne(
+    { participantsKey },
+    {
+      $max: { lastSeq: seq },
+      $set: { lastMessageAt: now },
+      $setOnInsert: { participants },
+    },
+    { upsert: true }
+  ).catch(() => {});
 
   // Low-latency WhatsApp relay: push live to online receiver IN PARALLEL with DB write (~15-35ms),
-  // while still awaiting `persistPromise` BEFORE returning single-tick ACK to sender!
+  // while still awaiting durable `Message.create` BEFORE returning single-tick ACK to sender!
   if (typeof onReadyToBroadcast === "function") {
     try {
       onReadyToBroadcast(wire);
@@ -422,7 +421,7 @@ export async function createDurableMessage({
   }
 
   try {
-    await persistPromise;
+    await messageWritePromise;
     return { doc, wire, deduplicated: false, broadcasted: typeof onReadyToBroadcast === "function" };
   } catch (err) {
     // Durable L2 idempotency hit on (senderId, localId) after server restart / multi-instance race

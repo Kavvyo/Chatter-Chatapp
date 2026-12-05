@@ -5,11 +5,12 @@ import cloudinary, {
     uploadChatImageBuffer,
     uploadChatImageDataUri,
 } from "../lib/cloudinary.js";
-import { getReciverSocketId, hasActiveMobileSocket, io } from "../lib/socket.js";
+import { getReciverSocketId, hasForegroundMobileSocket, io } from "../lib/socket.js";
 import Friendship from "../models/friendships.model.js";
 import mongoose from "mongoose";
 import { checkAreFriends } from "../lib/friendshipCache.js";
 import {
+    acknowledgeMessagesDelivered,
     createDurableMessage,
     markConversationReadFast,
     markMessagesDelivered,
@@ -108,31 +109,29 @@ export const getMessages = async (req, res) => {
             parsedUpdatedAfter && !Number.isNaN(parsedUpdatedAfter.getTime())
         );
 
-        // Helper: fetch edits, delivery/read receipt updates, and single-message delete tombstones
-        const fetchDeltaUpdates = async (convDoc) => {
-            if (!hasValidUpdatedAfter) {
-                return { updatedMessages: [], deletedIds: [] };
-            }
-            const updatedMessages = await Message.find({
-                ...baseFilter,
-                updatedAt: { $gt: parsedUpdatedAfter },
-            })
-                .sort({ updatedAt: 1, _id: 1 })
-                .limit(200)
-                .lean();
-
-            const deletedIds = Array.isArray(convDoc?.deletedTombstones)
-                ? convDoc.deletedTombstones
-                      .filter(
-                          (t) =>
-                              t?.messageId &&
-                              t?.deletedAt &&
-                              new Date(t.deletedAt).getTime() > parsedUpdatedAfter.getTime()
-                      )
-                      .map((t) => t.messageId.toString())
-                : [];
-            return { updatedMessages, deletedIds };
+        // Helper: extract single-message delete tombstones from Conversation doc in memory (0ms)
+        const extractDeletedIds = (convDoc) => {
+            if (!hasValidUpdatedAfter || !Array.isArray(convDoc?.deletedTombstones)) return [];
+            return convDoc.deletedTombstones
+                .filter(
+                    (t) =>
+                        t?.messageId &&
+                        t?.deletedAt &&
+                        new Date(t.deletedAt).getTime() > parsedUpdatedAfter.getTime()
+                )
+                .map((t) => t.messageId.toString());
         };
+
+        const queryUpdatedMessages = () =>
+            hasValidUpdatedAfter
+                ? Message.find({
+                      ...baseFilter,
+                      updatedAt: { $gt: parsedUpdatedAfter },
+                  })
+                      .sort({ updatedAt: 1, _id: 1 })
+                      .limit(200)
+                      .lean()
+                : Promise.resolve([]);
 
         // Preferred gap-free delta sync via monotonic per-conversation `afterSeq`
         const parsedAfterSeq =
@@ -140,7 +139,7 @@ export const getMessages = async (req, res) => {
                 ? Number.parseInt(afterSeq, 10)
                 : NaN;
         if (!Number.isNaN(parsedAfterSeq) && parsedAfterSeq >= 0) {
-            const [deltaMessages, clearDoc, convDoc, disappearAfterMs, peerPrivacy] =
+            const [deltaMessages, updatedMessages, clearDoc, convDoc, disappearAfterMs, peerPrivacy] =
                 await Promise.all([
                     Message.find({
                         participantsKey: pairKey,
@@ -154,6 +153,7 @@ export const getMessages = async (req, res) => {
                         .sort({ seq: 1, createdAt: 1, _id: 1 })
                         .limit(250)
                         .lean(),
+                    queryUpdatedMessages(),
                     ConversationClear.findOne({ participantsKey: pairKey })
                         .select("clearedAt")
                         .lean(),
@@ -165,7 +165,7 @@ export const getMessages = async (req, res) => {
                 ]);
 
             primePairSeq(pairKey, convDoc?.lastSeq);
-            const { updatedMessages, deletedIds } = await fetchDeltaUpdates(convDoc);
+            const deletedIds = extractDeletedIds(convDoc);
 
             return res.status(200).json({
                 messages: deltaMessages,
@@ -186,28 +186,36 @@ export const getMessages = async (req, res) => {
                 // Subtract 1ms so same-millisecond sibling messages are NEVER skipped across cursors
                 const safeAfterDate = new Date(afterDate.getTime() - 1);
                 if (req.query.syncMeta === "1") {
-                    const [deltaMessages, clearDoc, convDoc, serverCount, disappearAfterMs, peerPrivacy] =
-                        await Promise.all([
-                            Message.find({
-                                ...baseFilter,
-                                createdAt: { $gt: safeAfterDate },
-                            })
-                                .sort({ createdAt: 1, _id: 1 })
-                                .limit(250)
-                                .lean(),
-                            ConversationClear.findOne({ participantsKey: pairKey })
-                                .select("clearedAt")
-                                .lean(),
-                            Conversation.findOne({ participantsKey: pairKey })
-                                .select("lastSeq deletedTombstones")
-                                .lean(),
-                            Message.countDocuments(baseFilter),
-                            getDisappearDurationMs(myId, userToChatId),
-                            getUserPrivacy(userToChatId),
-                        ]);
+                    const [
+                        deltaMessages,
+                        updatedMessages,
+                        clearDoc,
+                        convDoc,
+                        serverCount,
+                        disappearAfterMs,
+                        peerPrivacy,
+                    ] = await Promise.all([
+                        Message.find({
+                            ...baseFilter,
+                            createdAt: { $gt: safeAfterDate },
+                        })
+                            .sort({ createdAt: 1, _id: 1 })
+                            .limit(250)
+                            .lean(),
+                        queryUpdatedMessages(),
+                        ConversationClear.findOne({ participantsKey: pairKey })
+                            .select("clearedAt")
+                            .lean(),
+                        Conversation.findOne({ participantsKey: pairKey })
+                            .select("lastSeq deletedTombstones")
+                            .lean(),
+                        Message.countDocuments(baseFilter),
+                        getDisappearDurationMs(myId, userToChatId),
+                        getUserPrivacy(userToChatId),
+                    ]);
 
                     primePairSeq(pairKey, convDoc?.lastSeq);
-            const { updatedMessages, deletedIds } = await fetchDeltaUpdates(convDoc);
+                    const deletedIds = extractDeletedIds(convDoc);
 
                     return res.status(200).json({
                         messages: deltaMessages,
@@ -389,7 +397,7 @@ export const sendMessages = async (req, res) => {
 
             const reciverSocketId = getReciverSocketId(receiverId);
             const isTargetOnline = Boolean(reciverSocketId);
-            const targetHasMobile = hasActiveMobileSocket(receiverId);
+            const targetHasForegroundMobile = hasForegroundMobileSocket(receiverId);
 
             const { wire: builtWire, deduplicated: dbDeduplicated, broadcasted } = await createDurableMessage({
                 senderId,
@@ -415,7 +423,7 @@ export const sendMessages = async (req, res) => {
                     io.to(senderId.toString()).emit("newMessage", builtWire);
                 }
 
-                if (!targetHasMobile && req.user) {
+                if (!targetHasForegroundMobile && req.user) {
                     User.findById(receiverId)
                         .select("expoPushToken muteAllNotifications")
                         .lean()
@@ -428,7 +436,12 @@ export const sendMessages = async (req, res) => {
                                     senderAvatar: req.user.profilePic || "",
                                     messageId: builtWire._id,
                                     text: cleanText || "",
+                                    image: imageUrl || "",
                                     hasImage: Boolean(imageUrl),
+                                    seq: builtWire.seq,
+                                    createdAt: builtWire.createdAt,
+                                    expiresAt: builtWire.expiresAt || "",
+                                    replyTo: builtWire.replyTo || null,
                                 });
                             }
                         })
@@ -468,7 +481,7 @@ export const sendStickerHttp = async (req, res) => {
         } = req.body || {};
 
         const isTargetOnline = Boolean(getReciverSocketId(targetId));
-        const targetHasMobile = hasActiveMobileSocket(targetId);
+        const targetHasForegroundMobile = hasForegroundMobileSocket(targetId);
         const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
         const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
@@ -488,7 +501,7 @@ export const sendStickerHttp = async (req, res) => {
             isTargetOnline,
         });
 
-        if (result?.ok && !result.deduplicated && !targetHasMobile && req.user) {
+        if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && req.user) {
             User.findById(targetId)
                 .select("expoPushToken muteAllNotifications")
                 .lean()
@@ -529,7 +542,7 @@ export const sendVoiceHttp = async (req, res) => {
         } = req.body || {};
 
         const isTargetOnline = Boolean(getReciverSocketId(targetId));
-        const targetHasMobile = hasActiveMobileSocket(targetId);
+        const targetHasForegroundMobile = hasForegroundMobileSocket(targetId);
         const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
         const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
@@ -548,7 +561,7 @@ export const sendVoiceHttp = async (req, res) => {
             isTargetOnline,
         });
 
-        if (result?.ok && !result.deduplicated && !targetHasMobile && req.user) {
+        if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && req.user) {
             User.findById(targetId)
                 .select("expoPushToken muteAllNotifications")
                 .lean()
@@ -615,6 +628,21 @@ export const downloadPendingVoice = async (req, res) => {
     } catch (error) {
         console.log("Error in downloadPendingVoice:", error.message);
         return res.status(500).json({ message: "Internal Server Error" });
+    }
+};
+
+export const ackMessagesDeliveredHttp = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const { messageIds, senderId } = req.body || {};
+        if (!Array.isArray(messageIds) || messageIds.length === 0) {
+            return res.status(400).json({ ok: false, message: "messageIds array is required" });
+        }
+        await acknowledgeMessagesDelivered(userId, messageIds, io, senderId || null);
+        return res.status(200).json({ ok: true });
+    } catch (error) {
+        console.log("Error in ackMessagesDeliveredHttp:", error.message);
+        return res.status(500).json({ ok: false, message: "Internal Server Error" });
     }
 };
 
@@ -976,7 +1004,82 @@ function toSummaryMessage(doc) {
     };
 }
 
-async function buildConversationSummaries(userId, clearDocs, now = new Date(), blockedSet = null) {
+const PEER_SUMMARY_CACHE_TTL_MS = 60 * 1000;
+const PEER_SUMMARY_CACHE_MAX = 5000;
+const peerSummaryCache = new Map(); // peerId -> { profile, expiresAtMs }
+
+async function loadSanitizedPeersCached(validPeerIds) {
+    const peers = {};
+    if (!validPeerIds || validPeerIds.length === 0) return peers;
+
+    const nowMs = Date.now();
+    const missingIds = [];
+    for (const id of validPeerIds) {
+        const cached = peerSummaryCache.get(id);
+        if (cached && cached.expiresAtMs > nowMs) {
+            peers[id] = cached.profile;
+        } else {
+            missingIds.push(id);
+        }
+    }
+
+    if (missingIds.length > 0) {
+        const peerDocs = await User.find({ _id: { $in: missingIds } }).select("-password").lean();
+        for (const doc of peerDocs) {
+            const sanitized = sanitizeUserForPeer(doc);
+            if (sanitized?._id) {
+                const pid = sanitized._id.toString();
+                peers[pid] = sanitized;
+                if (peerSummaryCache.size >= PEER_SUMMARY_CACHE_MAX && !peerSummaryCache.has(pid)) {
+                    const oldest = peerSummaryCache.keys().next().value;
+                    if (oldest) peerSummaryCache.delete(oldest);
+                }
+                peerSummaryCache.set(pid, {
+                    profile: sanitized,
+                    expiresAtMs: nowMs + PEER_SUMMARY_CACHE_TTL_MS,
+                });
+            }
+        }
+    }
+    return peers;
+}
+
+function queryLatestDbMessagesPerPeer(userId, now) {
+    const notExpiredFilter = {
+        $or: [
+            { expiresAt: null },
+            { expiresAt: { $exists: false } },
+            { expiresAt: { $gt: now } },
+        ],
+    };
+    return Message.aggregate([
+        {
+            $match: {
+                $and: [
+                    { $or: [{ senderId: userId }, { receiverId: userId }] },
+                    notExpiredFilter,
+                ],
+            },
+        },
+        { $sort: { createdAt: -1, _id: -1 } },
+        {
+            $group: {
+                _id: {
+                    $cond: [{ $eq: ["$senderId", userId] }, "$receiverId", "$senderId"],
+                },
+                lastMessage: { $first: "$$ROOT" },
+            },
+        },
+    ]).allowDiskUse(true);
+}
+
+async function buildConversationSummaries(
+    userId,
+    clearDocs,
+    now = new Date(),
+    blockedSet = null,
+    prefetched = null
+) {
     const myIdStr = userId.toString();
     const resolvedBlocked = blockedSet || (await getBlockedPeerIdsForUser(userId));
     const clearCutoffByPeer = {};
@@ -987,37 +1090,13 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date(), b
         }
     }
 
-    const notExpiredFilter = {
-        $or: [
-            { expiresAt: null },
-            { expiresAt: { $exists: false } },
-            { expiresAt: { $gt: now } },
-        ],
-    };
-
-    const [latestDbPerPeer, pendingStickersByPeer, pendingVoicesByPeer] = await Promise.all([
-        Message.aggregate([
-            {
-                $match: {
-                    $and: [
-                        { $or: [{ senderId: userId }, { receiverId: userId }] },
-                        notExpiredFilter,
-                    ],
-                },
-            },
-            { $sort: { createdAt: -1, _id: -1 } },
-            {
-                $group: {
-                    _id: {
-                        $cond: [{ $eq: ["$senderId", userId] }, "$receiverId", "$senderId"],
-                    },
-                    lastMessage: { $first: "$$ROOT" },
-                },
-            },
-        ]).allowDiskUse(true),
-        getLatestPendingStickersForUser(userId, now),
-        getLatestPendingVoicesForUser(userId, now),
-    ]);
+    const [latestDbPerPeer, pendingStickersByPeer, pendingVoicesByPeer] = prefetched
+        ? prefetched
+        : await Promise.all([
+              queryLatestDbMessagesPerPeer(userId, now),
+              getLatestPendingStickersForUser(userId, now),
+              getLatestPendingVoicesForUser(userId, now),
+          ]);
 
     const lastMessages = {};
     const considerCandidate = (peerId, rawMsg) => {
@@ -1038,6 +1117,9 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date(), b
 
     for (const entry of latestDbPerPeer) {
         const peerId = entry._id?.toString();
+        if (peerId && entry.lastMessage?.seq) {
+            primePairSeq(getConversationPairKey(userId, peerId), entry.lastMessage.seq);
+        }
         considerCandidate(peerId, entry.lastMessage);
     }
 
@@ -1055,18 +1137,7 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date(), b
     }
 
     const validPeerIds = Object.keys(lastMessages).filter((id) => mongoose.Types.ObjectId.isValid(id));
-    const peerDocs =
-        validPeerIds.length > 0
-            ? await User.find({ _id: { $in: validPeerIds } }).select("-password").lean()
-            : [];
-
-    const peers = {};
-    for (const doc of peerDocs) {
-        const sanitized = sanitizeUserForPeer(doc);
-        if (sanitized?._id) {
-            peers[sanitized._id.toString()] = sanitized;
-        }
-    }
+    const peers = await loadSanitizedPeersCached(validPeerIds);
 
     for (const pid of Object.keys(lastMessages)) {
         if (!peers[pid]) {
@@ -1085,13 +1156,22 @@ export const getConversations = async (req, res) => {
         markMessagesDelivered(req.user._id, io);
         purgeExpiredMessagesNow();
 
-        const [clearDocs, blockedSet] = await Promise.all([
+        const [clearDocs, blockedSet, latestDbPerPeer, pendingStickers, pendingVoices] = await Promise.all([
             ConversationClear.find({ participants: userId })
                 .select("participants clearedAt")
                 .lean(),
             getBlockedPeerIdsForUser(userId),
+            queryLatestDbMessagesPerPeer(userId, now),
+            getLatestPendingStickersForUser(userId, now),
+            getLatestPendingVoicesForUser(userId, now),
         ]);
-        const { lastMessages, peers } = await buildConversationSummaries(userId, clearDocs, now, blockedSet);
+        const { lastMessages, peers } = await buildConversationSummaries(
+            userId,
+            clearDocs,
+            now,
+            blockedSet,
+            [latestDbPerPeer, pendingStickers, pendingVoices]
+        );
 
         res.status(200).json({
             lastMessages,
@@ -1114,12 +1194,8 @@ export const unreadCounts = async (req, res) => {
         markMessagesDelivered(req.user._id, io);
         purgeExpiredMessagesNow();
 
-        const blockedSet = await getBlockedPeerIdsForUser(userId);
-        const blockedObjectIds = toObjectIdList(blockedSet);
-
-        const unreadFilter = {
+        const baseUnreadFilter = {
             receiverId: userId,
-            ...(blockedObjectIds.length > 0 ? { senderId: { $nin: blockedObjectIds } } : {}),
             read: false,
             $or: [
                 { expiresAt: null },
@@ -1131,9 +1207,20 @@ export const unreadCounts = async (req, res) => {
         if (req.query.includeClears === "1") {
             const myIdStr = req.user.id.toString();
             const includeLastMessages = req.query.includeLastMessages === "1";
-            const [counts, clearDocs, settingDocs] = await Promise.all([
+
+            // Execute ALL independent MongoDB queries in ONE single parallel batch (1 Atlas RTT instead of 4!)
+            const [
+                blockedSet,
+                rawCounts,
+                clearDocs,
+                settingDocs,
+                latestDbPerPeer,
+                pendingStickers,
+                pendingVoices,
+            ] = await Promise.all([
+                getBlockedPeerIdsForUser(userId),
                 Message.aggregate([
-                    { $match: unreadFilter },
+                    { $match: baseUnreadFilter },
                     { $group: { _id: "$senderId", count: { $sum: 1 } } }
                 ]),
                 ConversationClear.find({ participants: userId })
@@ -1142,7 +1229,12 @@ export const unreadCounts = async (req, res) => {
                 ConversationSetting.find({ participants: userId })
                     .select("participants disappearAfterMs")
                     .lean(),
+                includeLastMessages ? queryLatestDbMessagesPerPeer(userId, now) : Promise.resolve(null),
+                includeLastMessages ? getLatestPendingStickersForUser(userId, now) : Promise.resolve(null),
+                includeLastMessages ? getLatestPendingVoicesForUser(userId, now) : Promise.resolve(null),
             ]);
+
+            const counts = rawCounts.filter((c) => c?._id && !blockedSet.has(c._id.toString()));
 
             const clears = {};
             for (const doc of clearDocs) {
@@ -1156,13 +1248,27 @@ export const unreadCounts = async (req, res) => {
             for (const doc of settingDocs) {
                 const peer = doc.participants.find((p) => p.toString() !== myIdStr);
                 if (peer && !blockedSet.has(peer.toString())) {
-                    disappears[peer.toString()] = Number(doc.disappearAfterMs) || 0;
+                    const ms = Number(doc.disappearAfterMs) || 0;
+                    disappears[peer.toString()] = ms;
+                    setDisappearCache(userId, peer, ms);
                 }
             }
 
             let summaryPayload = {};
             if (includeLastMessages) {
-                summaryPayload = await buildConversationSummaries(userId, clearDocs, now, blockedSet);
+                summaryPayload = await buildConversationSummaries(
+                    userId,
+                    clearDocs,
+                    now,
+                    blockedSet,
+                    [latestDbPerPeer, pendingStickers, pendingVoices]
+                );
+                // Warm disappear cache with 0 for active peers without a custom timer so sendMessage avoids DB hit
+                for (const pid of Object.keys(summaryPayload.lastMessages || {})) {
+                    if (!(pid in disappears)) {
+                        setDisappearCache(userId, pid, 0);
+                    }
+                }
             }
 
             return res.json({
@@ -1175,12 +1281,16 @@ export const unreadCounts = async (req, res) => {
             });
         }
 
-        const unreadCounts = await Message.aggregate([
-            { $match: unreadFilter },
-            { $group: { _id: "$senderId", count: { $sum: 1 } } }
+        const [blockedSet, rawUnread] = await Promise.all([
+            getBlockedPeerIdsForUser(userId),
+            Message.aggregate([
+                { $match: baseUnreadFilter },
+                { $group: { _id: "$senderId", count: { $sum: 1 } } }
+            ]),
         ]);
+        const filteredUnread = rawUnread.filter((c) => c?._id && !blockedSet.has(c._id.toString()));
 
-        res.json(unreadCounts);
+        res.json(filteredUnread);
 
     } catch (error) {
         console.log("Error in Unreads counts:", error.message);

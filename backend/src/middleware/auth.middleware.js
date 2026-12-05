@@ -1,6 +1,30 @@
 import jwt from 'jsonwebtoken';
 import User from '../models/user.model.js';
 
+const AUTH_USER_CACHE_TTL_MS = 60 * 1000;
+const AUTH_USER_CACHE_MAX = 5000;
+const authUserCache = new Map(); // userId -> { user, expiresAtMs }
+
+export function invalidateAuthUserCache(userId) {
+    if (!userId) return;
+    authUserCache.delete(userId.toString());
+}
+
+export function setAuthUserCache(userDoc) {
+    if (!userDoc?._id) return;
+    const uid = userDoc._id.toString();
+    if (authUserCache.size >= AUTH_USER_CACHE_MAX && !authUserCache.has(uid)) {
+        const oldestKey = authUserCache.keys().next().value;
+        if (oldestKey) authUserCache.delete(oldestKey);
+    }
+    const clean = { ...userDoc, id: uid };
+    delete clean.password;
+    authUserCache.set(uid, {
+        user: clean,
+        expiresAtMs: Date.now() + AUTH_USER_CACHE_TTL_MS,
+    });
+}
+
 export const protectRoute = async (req, res, next) => {
     try {
         const authHeader = req.headers.authorization;
@@ -23,11 +47,23 @@ export const protectRoute = async (req, res, next) => {
             return res.status(401).json({ message: "Unauthorized access - Invalid Token" });
         }
 
-        const user = await User.findById(decoded.userId).select('-password').lean();
-        if (!user) return res.status(404).json({ message: "User not found" });
+        const uid = decoded.userId.toString();
+        const forceFresh = Boolean(req.originalUrl && req.originalUrl.startsWith('/api/auth/check'));
+        const cached = !forceFresh ? authUserCache.get(uid) : null;
+        if (cached && cached.expiresAtMs > Date.now()) {
+            req.user = cached.user;
+            return next();
+        }
+
+        const user = await User.findById(uid).select('-password').lean();
+        if (!user) {
+            authUserCache.delete(uid);
+            return res.status(404).json({ message: "User not found" });
+        }
 
         // Preserve Mongoose virtual `.id` for controllers reading `req.user.id`
         user.id = user._id.toString();
+        setAuthUserCache(user);
         req.user = user;
         next();
     } catch (error) {

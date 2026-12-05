@@ -80,6 +80,7 @@ function hydrateDataStores(userId: string) {
 let appStateSubscription: ReturnType<typeof AppState.addEventListener> | null = null;
 let heartbeatWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
+let consecutiveHeartbeatFailures = 0;
 
 function clearSocketTimers() {
   if (heartbeatWatchdogTimer) {
@@ -90,6 +91,7 @@ function clearSocketTimers() {
     clearTimeout(disconnectGraceTimer);
     disconnectGraceTimer = null;
   }
+  consecutiveHeartbeatFailures = 0;
 }
 
 function syncChatStateOnActiveOrConnect() {
@@ -103,6 +105,7 @@ function syncChatStateOnActiveOrConnect() {
     }
     const { useChatStore } = require('./useChatStore');
     const chatState = useChatStore.getState();
+    chatState.hydrateBackgroundMessages();
     chatState.hydrateBackgroundVoices();
     chatState.fetchUnreadCounts();
     chatState.flushPendingMessages();
@@ -205,6 +208,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         set({ authUser: cachedUser, isCheckingAuth: false });
         hydrateDataStores(cachedUser._id);
         get().connectSocket();
+        registerAndSyncPushToken().catch(() => {});
       }
     } catch {
       // Fall through cleanly to network check
@@ -395,22 +399,24 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         cb({
           ...(jwtToken ? { token: jwtToken } : {}),
           platform: Platform.OS,
+          foreground: AppState.currentState === 'active',
         });
       },
       query: {
         userId: authUser._id,
         platform: Platform.OS,
+        foreground: AppState.currentState === 'active' ? 'true' : 'false',
       },
       // WebSocket-first handshake (~60ms 1-RTT connect instead of 400-700ms multi-RTT polling upgrade),
-      // with automatic HTTP polling fallback if a strict network blocks WebSockets.
+      // with automatic HTTP polling fallback + 2G-safe timeouts.
       transports: ['websocket', 'polling'],
       upgrade: true,
       rememberUpgrade: true,
-      timeout: 15000,
+      timeout: 25000,
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 250,
-      reconnectionDelayMax: 3000,
+      reconnectionDelay: 400,
+      reconnectionDelayMax: 6000,
     });
 
     set({ socket, isSocketConnected: socket.connected });
@@ -570,12 +576,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
 
     socket.on('connect', () => {
+      consecutiveHeartbeatFailures = 0;
       if (disconnectGraceTimer) {
         clearTimeout(disconnectGraceTimer);
         disconnectGraceTimer = null;
       }
       set({ isSocketConnected: true });
+      socket.emit('appState', { foreground: AppState.currentState === 'active' });
       socket.emit('requestOnlineUsers');
+      registerAndSyncPushToken().catch(() => {});
 
       try {
         const { useCallStore } = require('./useCallStore');
@@ -609,7 +618,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         if (!get().isSocketConnected) {
           set({ onlineUsers: [] });
         }
-      }, 4500);
+      }, 8000);
     });
 
     const probeOrReconnectSocket = (fullSync: boolean) => {
@@ -627,20 +636,29 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         return;
       }
 
-      // Lightweight heartbeat probe to catch silent CGNAT / WiFi->5G half-open sockets.
-      // When healthy on the periodic timer, do ZERO HTTP/AsyncStorage polling!
-      activeSocket.timeout(2500).emit('heartbeat', (err: any) => {
+      // 2G-safe lightweight heartbeat probe (8s RTT tolerance + 2 consecutive misses required on periodic
+      // checks so slow 2G/EDGE spikes never tear down a live connection, while dead CGNAT sockets still recover).
+      activeSocket.timeout(8000).emit('heartbeat', (err: any) => {
         if (err) {
-          set({ isSocketConnected: false });
-          try {
-            activeSocket.disconnect();
-          } catch {
-            // ignore
+          consecutiveHeartbeatFailures += 1;
+          if (fullSync || consecutiveHeartbeatFailures >= 2) {
+            consecutiveHeartbeatFailures = 0;
+            set({ isSocketConnected: false });
+            try {
+              activeSocket.disconnect();
+            } catch {
+              // ignore
+            }
+            activeSocket.connect();
           }
-          activeSocket.connect();
-        } else if (fullSync) {
-          activeSocket.emit('requestOnlineUsers');
-          syncChatStateOnActiveOrConnect();
+        } else {
+          consecutiveHeartbeatFailures = 0;
+          if (fullSync) {
+            activeSocket.emit('appState', { foreground: true });
+            activeSocket.emit('requestOnlineUsers');
+            registerAndSyncPushToken().catch(() => {});
+            syncChatStateOnActiveOrConnect();
+          }
         }
       });
     };
@@ -650,15 +668,22 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         if (AppState.currentState === 'active') {
           probeOrReconnectSocket(false);
         }
-      }, 12000);
+      }, 20000);
     }
 
     if (!appStateSubscription) {
       let lastAppState: string = AppState.currentState || 'active';
       appStateSubscription = AppState.addEventListener('change', (nextState) => {
+        const isForeground = nextState === 'active';
         const wasBackground = lastAppState !== 'active';
         lastAppState = nextState;
-        if (!wasBackground || nextState !== 'active') return;
+
+        const activeSocket = get().socket;
+        if (activeSocket?.connected) {
+          activeSocket.emit('appState', { foreground: isForeground });
+        }
+
+        if (!wasBackground || !isForeground) return;
         probeOrReconnectSocket(true);
       });
     }

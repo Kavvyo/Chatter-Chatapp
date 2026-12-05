@@ -51,7 +51,10 @@ import {
   saveVoiceFromBase64,
 } from '../lib/voiceMessages';
 import {
+  clearNativeChatNotifications,
+  consumePendingBackgroundMessages,
   consumePendingBackgroundVoices,
+  type NativeBackgroundMessagePayload,
   type NativeBackgroundVoicePayload,
 } from '../lib/callPush';
 import { useStickerStore } from './useStickerStore';
@@ -125,6 +128,9 @@ export interface ChatUser {
 
 const INITIAL_PAGE_LIMIT = 50;
 let serverClockOffsetMs = 0;
+let unreadFetchInFlight: Promise<void> | null = null;
+let lastUnreadFetchedAtMs = 0;
+const getMessagesInFlightByPeer = new Map<string, Promise<void>>();
 
 function syncServerClock(serverNowIso?: string | null) {
   if (!serverNowIso) return;
@@ -1085,6 +1091,64 @@ async function patchPeerMessages(
   });
 }
 
+function nativeBackgroundPayloadToMessage(
+  payload: NativeBackgroundMessagePayload,
+  myId: string
+): Message | null {
+  const messageId = payload?.messageId?.trim();
+  const senderId = payload?.senderId?.trim();
+  if (!messageId || !senderId || payload.isSticker) return null;
+
+  let parsedReply: ReplyToSnapshot | null = null;
+  if (typeof payload.replyTo === 'string' && payload.replyTo.trim().startsWith('{')) {
+    try {
+      const obj = JSON.parse(payload.replyTo);
+      if (obj?.messageId) parsedReply = obj as ReplyToSnapshot;
+    } catch {
+      parsedReply = null;
+    }
+  }
+
+  return {
+    _id: messageId,
+    senderId,
+    receiverId: myId,
+    // Omit seq if text was truncated for FCM size limit so delta sync fetches the full text cleanly
+    ...(!payload.truncated && typeof payload.seq === 'number' && payload.seq > 0
+      ? { seq: payload.seq }
+      : {}),
+    ...(payload.text ? { text: payload.text } : {}),
+    ...(payload.image ? { image: payload.image } : {}),
+    ...(parsedReply ? { replyTo: parsedReply } : {}),
+    delivered: true,
+    read: false,
+    status: 'delivered',
+    expiresAt: payload.expiresAt || null,
+    createdAt: payload.createdAt || new Date().toISOString(),
+  };
+}
+
+function waitBrieflyForSocketConnect(socket: any, maxWaitMs = 450): Promise<boolean> {
+  if (!socket) return Promise.resolve(false);
+  if (socket.connected) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onConnect = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.off?.('connect', onConnect);
+      resolve(Boolean(socket.connected));
+    }, maxWaitMs);
+    socket.once?.('connect', onConnect);
+  });
+}
+
 interface ChatState {
   messages: Message[];
   messagesByUser: Record<string, Message[]>;
@@ -1139,6 +1203,8 @@ interface ChatState {
   flushPendingVoices: () => Promise<void>;
   hydrateBackgroundVoices: () => Promise<void>;
   ingestNativeBackgroundVoice: (payload: NativeBackgroundVoicePayload) => Promise<void>;
+  hydrateBackgroundMessages: () => Promise<void>;
+  ingestNativeBackgroundMessage: (payload: NativeBackgroundMessagePayload) => Promise<void>;
   subscribeToMessages: () => void;
   unSubscribeFromMessages: () => void;
   setSelectedUser: (user: ChatUser | null) => void;
@@ -1176,20 +1242,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
   hydrateFromCache: async (userId: string) => {
     if (!userId) return;
     loadKnownStickerHashesForUser(userId);
-    const [cachedUnread, cachedUsers, cachedLastMsgs, cachedPeers, cachedChatsByPeer, pendingMsgOutbox] =
-      await Promise.all([
-        getCachedUnreadCounts(userId),
-        getCachedUsers<ChatUser>(userId),
-        getCachedLastMessages<Message>(userId),
-        getCachedConversationPeers<ChatUser>(userId),
-        getAllCachedMessagesByPeer<Message>(userId),
-        getPendingMessageOutbox(userId),
-      ]);
+    const [
+      cachedUnread,
+      cachedUsers,
+      cachedLastMsgs,
+      cachedPeers,
+      cachedChatsByPeer,
+      pendingMsgOutbox,
+      pendingBgMessages,
+    ] = await Promise.all([
+      getCachedUnreadCounts(userId),
+      getCachedUsers<ChatUser>(userId),
+      getCachedLastMessages<Message>(userId),
+      getCachedConversationPeers<ChatUser>(userId),
+      getAllCachedMessagesByPeer<Message>(userId),
+      getPendingMessageOutbox(userId),
+      consumePendingBackgroundMessages(),
+    ]);
 
     const updates: Partial<ChatState> = {};
-    if (cachedUnread && Object.keys(get().unreadCounts).length === 0) {
-      updates.unreadCounts = cachedUnread;
-    }
+    const hydratedUnreadCounts: Record<string, number> = {
+      ...(cachedUnread || {}),
+      ...get().unreadCounts,
+    };
     if (cachedUsers && cachedUsers.length > 0 && get().users.length === 0) {
       updates.users = cachedUsers;
       prefetchImageUrls(cachedUsers.map((u) => u.profilePic));
@@ -1201,10 +1276,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     }
 
-    if (cachedPeers && Object.keys(cachedPeers).length > 0) {
-      const mergedPeers = { ...cachedPeers, ...get().conversationPeers };
-      updates.conversationPeers = mergedPeers;
-      const peerList = Object.values(mergedPeers);
+    const hydratedPeers: Record<string, ChatUser> = {
+      ...(cachedPeers || {}),
+      ...get().conversationPeers,
+    };
+    if (Object.keys(hydratedPeers).length > 0) {
+      const peerList = Object.values(hydratedPeers);
       prefetchImageUrls(peerList.map((u) => u.profilePic));
       try {
         const { usePrivacyStore } = require('./usePrivacyStore');
@@ -1251,6 +1328,43 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     }
 
+    // Merge messages received natively via FCM while the app was closed/killed at 0ms!
+    let bgMergedAny = false;
+    const bgTouchedPeers = new Set<string>();
+    if (Array.isArray(pendingBgMessages) && pendingBgMessages.length > 0) {
+      for (const rawBg of pendingBgMessages) {
+        const bgMsg = nativeBackgroundPayloadToMessage(rawBg, userId);
+        if (!bgMsg) continue;
+        const validBg = filterExpiredMessages([bgMsg]);
+        if (validBg.length === 0) continue;
+        const peerId = bgMsg.senderId;
+        const existingList = hydratedMessagesByUser[peerId] || [];
+        const alreadyPresent = existingList.some((m) => m._id === bgMsg._id);
+        const merged = mergeMessagesById(existingList, [bgMsg]);
+        hydratedMessagesByUser[peerId] = merged;
+        const latest = merged[merged.length - 1];
+        if (latest) {
+          const prevLast = hydratedLastMessages[peerId];
+          if (!prevLast || getMessageTimeMs(latest) >= getMessageTimeMs(prevLast)) {
+            hydratedLastMessages[peerId] = latest;
+          }
+        }
+        if (!alreadyPresent) {
+          hydratedUnreadCounts[peerId] = (hydratedUnreadCounts[peerId] || 0) + 1;
+        }
+        if (!hydratedPeers[peerId] && rawBg.senderName) {
+          hydratedPeers[peerId] = {
+            _id: peerId,
+            fullName: rawBg.senderName,
+            profilePic: rawBg.senderAvatar || '',
+            isVerified: true,
+          };
+        }
+        bgTouchedPeers.add(peerId);
+        bgMergedAny = true;
+      }
+    }
+
     if (Array.isArray(pendingMsgOutbox) && pendingMsgOutbox.length > 0) {
       for (const item of pendingMsgOutbox) {
         if (!item?.peerId || !item?.localId) continue;
@@ -1265,6 +1379,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     }
 
+    if (Object.keys(hydratedUnreadCounts).length > 0) {
+      updates.unreadCounts = hydratedUnreadCounts;
+    }
+    if (Object.keys(hydratedPeers).length > 0) {
+      updates.conversationPeers = hydratedPeers;
+    }
     if (Object.keys(hydratedMessagesByUser).length > 0) {
       updates.messagesByUser = { ...hydratedMessagesByUser, ...get().messagesByUser };
     }
@@ -1275,6 +1395,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (Object.keys(updates).length > 0) {
       set(updates);
     }
+
+    if (bgMergedAny) {
+      for (const peerId of bgTouchedPeers) {
+        if (hydratedMessagesByUser[peerId]) {
+          setCachedMessages(userId, peerId, hydratedMessagesByUser[peerId]);
+        }
+      }
+      setCachedLastMessages(userId, hydratedLastMessages);
+      setCachedUnreadCounts(userId, hydratedUnreadCounts);
+      setCachedConversationPeers(userId, hydratedPeers);
+    }
+
+    get().hydrateBackgroundVoices().catch(() => {});
   },
 
   getUsers: async (silent = false) => {
@@ -1305,6 +1438,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   getMessages: async (peerId: string, forceFull = false) => {
+    if (!forceFull) {
+      const existingReq = getMessagesInFlightByPeer.get(peerId);
+      if (existingReq) return existingReq;
+    }
+
+    const run = async () => {
     const myId = useAuthStore.getState().authUser?._id;
 
     // 1. Check fast in-memory map first, then AsyncStorage disk cache (filtering out expired messages before render)
@@ -1555,6 +1694,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } finally {
       set({ isMessagesLoading: false });
     }
+    };
+
+    const task = run();
+    getMessagesInFlightByPeer.set(peerId, task);
+    try {
+      await task;
+    } finally {
+      if (getMessagesInFlightByPeer.get(peerId) === task) {
+        getMessagesInFlightByPeer.delete(peerId);
+      }
+    }
   },
 
   loadOlderMessages: async (peerId: string) => {
@@ -1804,7 +1954,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         let hardRejected: string | null = null;
 
         // Fast WebSocket commit works for BOTH text messages AND pre-uploaded images!
-        if (!legacyImageDataUri && (messageData.text || preUploadedImageUrl) && socket?.connected) {
+        // If socket is mid-handshake right after cold launch, wait briefly (450ms) so we avoid
+        // opening a slow cold TLS HTTP POST on cellular/2G; use 10s 2G-safe ack timeout.
+        const socketReady =
+          !legacyImageDataUri &&
+          (messageData.text || preUploadedImageUrl) &&
+          (socket?.connected || (await waitBrieflyForSocketConnect(socket, 450)));
+
+        if (socketReady && socket?.connected) {
           const sockResult = await new Promise<{
             message: Message | null;
             rejected?: string;
@@ -1816,7 +1973,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 settled = true;
                 resolve({ message: null });
               }
-            }, 3500);
+            }, 10000);
 
             socket.emit(
               'sendMessage',
@@ -1872,13 +2029,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...(messageData.replyTo ? { replyTo: messageData.replyTo } : {}),
               localId: tempId,
             },
-            { timeout: legacyImageDataUri ? 28000 : 8000 }
+            { timeout: legacyImageDataUri ? 45000 : 20000 }
           );
           confirmed = res.data as Message;
-        }
-
-        if (hadUnread) {
-          get().markMessageAsRead(peerId);
         }
 
         const remoteImageUrl = confirmed.image;
@@ -1948,6 +2101,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ),
           };
         });
+
+        // Mark peer's earlier messages read AFTER single-tick bubble state updates
+        if (hadUnread) {
+          get().markMessageAsRead(peerId);
+        }
 
         // Swap to remote Cloudinary URL in background AFTER instant tick confirmation (0ms tick, 0 flicker!)
         if (keepLocalWhilePrefetching && remoteImageUrl && persistentLocalUri) {
@@ -2082,7 +2240,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     isFlushingMessageOutbox = true;
     try {
       const outbox = await getPendingMessageOutbox(myId);
-      const queuedItems = outbox.filter((item) => item.status === 'queued');
+      // Prioritize lightweight text-only messages BEFORE heavier photo uploads so 2G text stays instant
+      const queuedItems = outbox
+        .filter((item) => item.status === 'queued')
+        .sort((a, b) => {
+          const aHasImg = Boolean(a.localImageUri || a.image);
+          const bHasImg = Boolean(b.localImageUri || b.image);
+          if (aHasImg !== bHasImg) return aHasImg ? 1 : -1;
+          return 0;
+        });
       if (queuedItems.length === 0) return;
 
       let anyRetryableFailed = false;
@@ -2183,7 +2349,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                     settled = true;
                     resolve({ message: null });
                   }
-                }, 4500);
+                }, 10000);
 
                 socket.emit(
                   'sendMessage',
@@ -2239,16 +2405,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   ...(item.replyTo ? { replyTo: item.replyTo } : {}),
                   localId: item.localId,
                 },
-                { timeout: legacyImageDataUri ? 28000 : 8000 }
+                { timeout: legacyImageDataUri ? 45000 : 20000 }
               );
               confirmed = res.data as Message;
-            }
-
-            if (confirmed.image && item.localImageUri) {
-              await prefetchImageUrlWithTimeout(confirmed.image, 1800);
-              deletePendingLocalImage(item.localImageUri);
-            } else if (confirmed.image) {
-              prefetchImageUrls([confirmed.image]);
             }
 
             const isRead = Boolean(confirmed.read || recentReadIds.has(confirmed._id));
@@ -2265,7 +2424,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               localImageUri: undefined,
             };
 
-            await removePendingMessageOutboxItem(myId, item.localId);
+            removePendingMessageOutboxItem(myId, item.localId).catch(() => {});
 
             set((state) => {
               const cur = state.messagesByUser[item.peerId] || [];
@@ -2282,6 +2441,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 ),
               };
             });
+
+            if (confirmed.image && item.localImageUri) {
+              prefetchImageUrlWithTimeout(confirmed.image, 2500)
+                .catch(() => {})
+                .finally(() => deletePendingLocalImage(item.localImageUri));
+            } else if (confirmed.image) {
+              prefetchImageUrls([confirmed.image]);
+            }
           } catch (error: any) {
             const httpStatus = error?.response?.status;
             if (httpStatus === 403 && error?.response?.data?.blocked) {
@@ -2333,8 +2500,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
       }
 
-      if (anyRetryableFailed && maxAttempts <= 5) {
-        const backoffMs = Math.min(20000, 2000 * Math.pow(2, Math.min(maxAttempts - 1, 3)));
+      if (anyRetryableFailed && maxAttempts <= 10) {
+        const backoffMs = Math.min(20000, 1500 * Math.pow(2, Math.min(maxAttempts - 1, 4)));
         scheduleOutboxRetry(backoffMs, () => get().flushPendingMessages());
       }
     } finally {
@@ -3085,6 +3252,98 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     for (const item of pending) {
       await get().ingestNativeBackgroundVoice(item);
+    }
+  },
+
+  ingestNativeBackgroundMessage: async (payload: NativeBackgroundMessagePayload) => {
+    const myId = useAuthStore.getState().authUser?._id;
+    if (!myId) return;
+    const bgMsg = nativeBackgroundPayloadToMessage(payload, myId);
+    if (!bgMsg) return;
+    const valid = filterExpiredMessages([bgMsg]);
+    if (valid.length === 0) return;
+
+    const peerId = bgMsg.senderId;
+    bumpPeerMutationEpoch(peerId);
+
+    if (bgMsg.image) {
+      prefetchImageUrls([bgMsg.image]);
+    }
+
+    let diskSeed: Message[] | null = null;
+    if (!get().messagesByUser[peerId]) {
+      diskSeed = (await getCachedMessages<Message>(myId, peerId)) || [];
+    }
+
+    let isViewingPeerNow = false;
+    set((state) => {
+      const baseList = state.messagesByUser[peerId] || diskSeed || [];
+      const alreadyHadId = baseList.some((m) => m._id === bgMsg._id);
+      const updatedList = mergeMessagesById(baseList, [bgMsg]);
+      setCachedMessages(myId, peerId, updatedList);
+      const latestValid = getLatestValidMessage(updatedList);
+      const isViewingPeer = Boolean(state.selectedUser && state.selectedUser._id.toString() === peerId);
+      isViewingPeerNow = isViewingPeer;
+
+      const nextPeers =
+        !state.conversationPeers[peerId] && payload.senderName
+          ? {
+              ...state.conversationPeers,
+              [peerId]: {
+                _id: peerId,
+                fullName: payload.senderName,
+                profilePic: payload.senderAvatar || '',
+                isVerified: true,
+              },
+            }
+          : state.conversationPeers;
+      if (nextPeers !== state.conversationPeers) {
+        setCachedConversationPeers(myId, nextPeers);
+      }
+
+      if (isViewingPeer) {
+        return {
+          messages: updatedList,
+          messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
+          conversationPeers: nextPeers,
+        };
+      }
+
+      if (!alreadyHadId) {
+        const nextUnread = {
+          ...state.unreadCounts,
+          [peerId]: (state.unreadCounts[peerId] || 0) + 1,
+        };
+        setCachedUnreadCounts(myId, nextUnread);
+        return {
+          messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
+          conversationPeers: nextPeers,
+          unreadCounts: nextUnread,
+        };
+      }
+
+      return {
+        messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+        lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
+        conversationPeers: nextPeers,
+      };
+    });
+
+    if (isViewingPeerNow) {
+      get().markMessageAsRead(peerId, [bgMsg._id]);
+    }
+  },
+
+  hydrateBackgroundMessages: async () => {
+    const myId = useAuthStore.getState().authUser?._id;
+    if (!myId) return;
+    const pending = await consumePendingBackgroundMessages();
+    if (!pending || pending.length === 0) return;
+
+    for (const item of pending) {
+      await get().ingestNativeBackgroundMessage(item);
     }
   },
 
@@ -4091,6 +4350,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setSelectedUser: (selectedUser) => {
     const peerId = selectedUser?._id;
+    if (peerId) {
+      clearNativeChatNotifications(peerId);
+    }
     const peerMessages = peerId ? get().messagesByUser[peerId] || [] : [];
     const peerTyping = peerId ? Boolean(get().typingUsers[peerId]) : false;
     const peerAct = peerId ? get().typingActivityByUser[peerId] || null : null;
@@ -4153,14 +4415,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   fetchUnreadCounts: async () => {
+    if (unreadFetchInFlight) return unreadFetchInFlight;
+    if (Date.now() - lastUnreadFetchedAtMs < 1500) return;
+
     const myId = useAuthStore.getState().authUser?._id;
     const globalEpochAtStart = globalChatMutationEpoch;
     const peerEpochAtStart = new Map(chatMutationEpochByPeer);
 
+    const task = (async () => {
     try {
       const res = await axiosInstance.get('/messages/unreadcounts', {
         params: { includeClears: '1', includeLastMessages: '1' },
       });
+      lastUnreadFetchedAtMs = Date.now();
       if (globalChatMutationEpoch !== globalEpochAtStart) return;
 
       const payload = res.data as
@@ -4306,10 +4573,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch {
       // Keep cached unread counts & last messages if offline
     }
+    })();
+
+    unreadFetchInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (unreadFetchInFlight === task) {
+        unreadFetchInFlight = null;
+      }
+    }
   },
 
   markMessageAsRead: async (userId: string, messageIds?: string[]) => {
     if (!userId) return;
+    clearNativeChatNotifications(userId);
     const myId = useAuthStore.getState().authUser?._id;
     const existingList = get().messagesByUser[userId] || [];
     const localUnreadIds = existingList
@@ -4648,6 +4926,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     lastSyncAtByPeer.clear();
     peerSendChains.clear();
     inFlightOutboxLocalIds.clear();
+    unreadFetchInFlight = null;
+    lastUnreadFetchedAtMs = 0;
+    getMessagesInFlightByPeer.clear();
     if (outboxRetryTimer) {
       clearTimeout(outboxRetryTimer);
       outboxRetryTimer = null;

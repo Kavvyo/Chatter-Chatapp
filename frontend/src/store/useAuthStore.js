@@ -354,7 +354,7 @@ export const useAuthStore = create((set, get) => ({
                     activeSocket.connect();
                     return;
                 }
-                activeSocket.timeout(2500).emit("heartbeat", (err) => {
+                activeSocket.timeout(7000).emit("heartbeat", (err) => {
                     if (err) {
                         set({ isSocketConnected: false });
                         try {

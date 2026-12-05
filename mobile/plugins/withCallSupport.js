@@ -101,6 +101,23 @@ function ensureReceiver(application, name, attrs) {
 
 function ensureFcmService(application) {
   application.service = application.service || [];
+
+  // Explicitly strip expo-notifications' default ExpoFirebaseMessagingService from the merged manifest
+  // so Android/Firebase deterministically routes 100% of FCM messages (calls, texts, voices) to
+  // ChatterFirebaseMessagingService (which subclasses ExpoFirebaseMessagingService).
+  const expoFcmName = 'expo.modules.notifications.service.ExpoFirebaseMessagingService';
+  let expoEntry = application.service.find((item) => item?.$?.['android:name'] === expoFcmName);
+  const removeAttrs = {
+    'android:name': expoFcmName,
+    'tools:node': 'remove',
+  };
+  if (!expoEntry) {
+    application.service.push({ $: removeAttrs });
+  } else {
+    expoEntry.$ = removeAttrs;
+    delete expoEntry['intent-filter'];
+  }
+
   const name = '.ChatterFirebaseMessagingService';
   let entry = application.service.find((item) => item?.$?.['android:name'] === name);
   if (!entry) {
@@ -212,6 +229,10 @@ module.exports = function withCallSupport(config) {
 
   config = withAndroidManifest(config, (cfg) => {
     const manifest = cfg.modResults.manifest;
+    manifest.$ = manifest.$ || {};
+    if (!manifest.$['xmlns:tools']) {
+      manifest.$['xmlns:tools'] = 'http://schemas.android.com/tools';
+    }
     const application = manifest.application?.[0];
     if (!application) return cfg;
 

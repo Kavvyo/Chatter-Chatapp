@@ -1,6 +1,7 @@
 import express from 'express';
 import { protectRoute } from '../middleware/auth.middleware.js';
 import {
+  ackMessagesDeliveredHttp,
   ackPendingVoiceHttp,
   deleteAllMessages,
   deleteAllUserConversations,
@@ -36,6 +37,7 @@ router.get("/voice/:messageId", protectRoute, downloadPendingVoice);
 router.get("/:id", protectRoute, getMessages);
 
 router.post('/upload-image', protectRoute, rawImageBodyParser, uploadChatImageHttp);
+router.post('/ack-delivered', protectRoute, ackMessagesDeliveredHttp);
 router.post('/send/:id', protectRoute, sendMessages);
 router.post('/sticker/:id', protectRoute, sendStickerHttp);
 router.post('/voice/:messageId/ack', protectRoute, ackPendingVoiceHttp);

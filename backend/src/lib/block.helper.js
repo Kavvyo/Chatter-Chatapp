@@ -3,7 +3,7 @@ import User from "../models/user.model.js";
 
 // Short-TTL in-memory cache so hot-path sendMessage / typing / presence broadcasts
 // avoid hitting MongoDB on every single event while still honoring direct DB edits within ~30s.
-const BLOCK_CACHE_TTL_MS = 30 * 1000;
+const BLOCK_CACHE_TTL_MS = 120 * 1000;
 const BLOCK_CACHE_MAX_ENTRIES = 5000;
 const userBlockedPeersCache = new Map(); // userId -> { set: Set<string>, expiresAtMs: number }
 const pairBlockedCache = new Map(); // `${minId}:${maxId}` -> { blocked: boolean, expiresAtMs: number }

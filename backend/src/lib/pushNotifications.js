@@ -23,8 +23,21 @@ function isValidExpoToken(token) {
 async function postExpoPush(payload, retries = 0) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      await expoPushClient.post(EXPO_PUSH_URL, payload);
-      return true;
+      const res = await expoPushClient.post(EXPO_PUSH_URL, payload);
+      const rawData = res?.data?.data;
+      const tickets = Array.isArray(rawData) ? rawData : rawData ? [rawData] : [];
+      let hadFatalTicketError = false;
+      for (const ticket of tickets) {
+        if (ticket?.status === "error") {
+          hadFatalTicketError = true;
+          const errCode = ticket?.details?.error || "UnknownError";
+          console.warn(
+            `[Push] Expo ticket error (${errCode}) for ${payload?.data?.type || "push"}:`,
+            ticket?.message || "No details"
+          );
+        }
+      }
+      return !hadFatalTicketError;
     } catch (error) {
       const status = error?.response?.status;
       const retryable = !status || status >= 500 || status === 429;
@@ -151,40 +164,77 @@ export async function sendNewMessagePush({
   senderAvatar,
   messageId,
   text,
+  image,
   hasImage,
   isSticker,
+  seq,
+  createdAt,
+  expiresAt,
+  replyTo,
 }) {
   if (!isValidExpoToken(expoPushToken)) return false;
 
-  const trimmed = typeof text === "string" ? text.trim() : "";
+  const rawText = typeof text === "string" ? text.trim() : "";
+  const isTruncated = rawText.length > 1200;
+  const compactText = isTruncated ? rawText.slice(0, 1200) : rawText;
+  const imageUrl = typeof image === "string" ? image.trim() : "";
+
   const previewBody = isSticker
     ? "Sent you a sticker"
-    : hasImage
-    ? trimmed
-      ? `Photo: ${trimmed.slice(0, 90)}`
+    : hasImage || imageUrl
+    ? compactText
+      ? `Photo: ${compactText.slice(0, 90)}`
       : "Sent you a photo"
-    : trimmed.slice(0, 120) || "Sent a message";
+    : compactText.slice(0, 120) || "Sent a message";
 
+  let replyJson = "";
+  if (replyTo && typeof replyTo === "object" && replyTo.messageId) {
+    try {
+      replyJson = JSON.stringify({
+        messageId: String(replyTo.messageId),
+        senderId: replyTo.senderId ? String(replyTo.senderId) : "",
+        ...(replyTo.senderName ? { senderName: String(replyTo.senderName).slice(0, 60) } : {}),
+        ...(replyTo.text ? { text: String(replyTo.text).slice(0, 140) } : {}),
+        ...(replyTo.hasImage ? { hasImage: true } : {}),
+        ...(replyTo.isSticker ? { isSticker: true } : {}),
+        ...(replyTo.isVoice ? { isVoice: true } : {}),
+      });
+    } catch {
+      replyJson = "";
+    }
+  }
+
+  // WhatsApp-style high-priority data-only FCM push:
+  // Wakes ChatterFirebaseMessagingService even when the app is completely killed,
+  // stores the message directly onto device storage, ACKs double ticks (✓✓) to sender,
+  // and posts a native Android MessagingStyle notification.
   const payload = {
     to: expoPushToken,
-    sound: "default",
     priority: "high",
-    channelId: "chat_messages",
-    title: senderName || "New message",
-    body: previewBody,
+    ttl: 60 * 60 * 24 * 7,
+    _contentAvailable: true,
     data: {
       type: "new_message",
       senderId: senderId?.toString() || "",
-      senderName: senderName || "Chatter User",
+      senderName: senderName || "New message",
       senderAvatar: senderAvatar || "",
       messageId: messageId?.toString() || "",
-      sentAt: Date.now(),
+      text: compactText,
+      previewBody,
+      ...(imageUrl ? { image: imageUrl } : {}),
+      hasImage: hasImage || Boolean(imageUrl) ? "true" : "false",
+      isSticker: isSticker ? "true" : "false",
+      ...(isTruncated ? { truncated: "true" } : {}),
+      ...(typeof seq === "number" && seq > 0 ? { seq: String(seq) } : {}),
+      createdAt: createdAt ? String(createdAt) : new Date().toISOString(),
+      ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
+      ...(replyJson ? { replyTo: replyJson } : {}),
+      sentAt: String(Date.now()),
     },
   };
 
   try {
-    await expoPushClient.post(EXPO_PUSH_URL, payload);
-    return true;
+    return await postExpoPush(payload, 1);
   } catch (error) {
     console.warn("Failed to dispatch message push notification:", error?.message || error);
     return false;
@@ -235,8 +285,7 @@ export async function sendVoiceMessagePush({
   };
 
   try {
-    await expoPushClient.post(EXPO_PUSH_URL, payload);
-    return true;
+    return await postExpoPush(payload, 1);
   } catch (error) {
     console.warn("Failed to dispatch voice message push notification:", error?.message || error);
     return false;

@@ -1,5 +1,7 @@
 package com.kavindu.chatter
 
+import android.content.Context
+import android.os.PowerManager
 import com.google.firebase.messaging.RemoteMessage
 import expo.modules.notifications.service.ExpoFirebaseMessagingService
 import org.json.JSONObject
@@ -7,95 +9,125 @@ import org.json.JSONObject
 class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
 
   override fun onMessageReceived(remoteMessage: RemoteMessage) {
-    val payload = extractPayloadMap(remoteMessage.data)
-    val type = payload["type"].orEmpty()
+    val wakeLock = acquireShortWakeLock()
+    try {
+      val payload = extractPayloadMap(remoteMessage.data)
+      val type = payload["type"].orEmpty()
 
-    if (type == "voice_message") {
-      // Always download voice note locally & clear cloud copy even when notifications are muted
-      CallPushBridge.downloadVoiceInBackground(applicationContext, payload)
-      return
-    }
-
-    if (CallPushBridge.isNotificationsMuted(applicationContext)) {
-      return
-    }
-
-    if (type == "call_ended" || type == "call_cancelled") {
-      val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
-      CallPushBridge.dismissIncomingCall(applicationContext, callId)
-      return
-    }
-
-    if (type == "incoming_call") {
-      val callerId = payload["from"]?.ifEmpty { null } ?: payload["callerId"].orEmpty()
-      val sentAtMs = payload["sentAt"]?.toLongOrNull() ?: 0L
-      val isStale = sentAtMs > 0L && System.currentTimeMillis() - sentAtMs > 90_000L
-      if (callerId.isNotEmpty() && !isStale) {
-        val callerName = (payload["name"]?.ifEmpty { null } ?: payload["callerName"].orEmpty())
-          .ifEmpty { "Incoming Caller" }
-        val callerAvatar = payload["avatar"]?.ifEmpty { null } ?: payload["callerAvatar"].orEmpty()
-        val callType = (payload["callType"] ?: "video").ifEmpty { "video" }
-        val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"].orEmpty()
-        val token = payload["token"].orEmpty()
-        val livekitUrl = payload["url"].orEmpty()
-        val signalToken = payload["signalToken"].orEmpty()
-        val callerPrivacyRaw = payload["callerScreenshotPrivacy"]?.lowercase()
-        val callerScreenshotPrivacy = callerPrivacyRaw != "false" && callerPrivacyRaw != "0"
-
-        if (CallPushBridge.isMainActivityInForeground()) {
-          val deliveredToJs = CallPushBridge.emitIncomingCallToJs(
-            NativeCallActionPayload(
-              action = "ring",
-              callerId = callerId,
-              callerName = callerName,
-              callerAvatar = callerAvatar,
-              callType = if (callType == "audio" || callType == "voice") "voice" else "video",
-              callId = callId,
-              token = token,
-              livekitUrl = livekitUrl,
-              sentAtMs = sentAtMs,
-              callerScreenshotPrivacy = callerScreenshotPrivacy,
-              signalToken = signalToken,
-            )
-          )
-          if (deliveredToJs) {
-            return
-          }
-        }
-
-        CallPushBridge.showIncomingCall(
-          context = applicationContext,
-          callerId = callerId,
-          callerName = callerName,
-          callerAvatar = callerAvatar,
-          callType = callType,
-          callId = callId,
-          token = token,
-          livekitUrl = livekitUrl,
-          sentAtMs = sentAtMs,
-          callerScreenshotPrivacy = callerScreenshotPrivacy,
-          signalToken = signalToken,
-        )
+      if (type == "voice_message") {
+        // Always download voice note locally & clear cloud copy even when notifications are muted
+        CallPushBridge.downloadVoiceInBackground(applicationContext, payload)
         return
       }
-      return
-    }
 
-    super.onMessageReceived(remoteMessage)
+      if (type == "new_message") {
+        // Always persist incoming messages to device storage & ACK double-ticks in background,
+        // even when notifications are muted (banner itself respects mute + Notes disguise).
+        CallPushBridge.handleBackgroundMessage(applicationContext, payload)
+        return
+      }
+
+      if (CallPushBridge.isNotificationsMuted(applicationContext)) {
+        return
+      }
+
+      if (type == "call_ended" || type == "call_cancelled") {
+        val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
+        CallPushBridge.dismissIncomingCall(applicationContext, callId)
+        return
+      }
+
+      if (type == "incoming_call") {
+        val callerId = payload["from"]?.ifEmpty { null } ?: payload["callerId"].orEmpty()
+        val sentAtMs = payload["sentAt"]?.toLongOrNull() ?: 0L
+        val isStale = sentAtMs > 0L && System.currentTimeMillis() - sentAtMs > 90_000L
+        if (callerId.isNotEmpty() && !isStale) {
+          val callerName = (payload["name"]?.ifEmpty { null } ?: payload["callerName"].orEmpty())
+            .ifEmpty { "Incoming Caller" }
+          val callerAvatar = payload["avatar"]?.ifEmpty { null } ?: payload["callerAvatar"].orEmpty()
+          val callType = (payload["callType"] ?: "video").ifEmpty { "video" }
+          val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"].orEmpty()
+          val token = payload["token"].orEmpty()
+          val livekitUrl = payload["url"].orEmpty()
+          val signalToken = payload["signalToken"].orEmpty()
+          val callerPrivacyRaw = payload["callerScreenshotPrivacy"]?.lowercase()
+          val callerScreenshotPrivacy = callerPrivacyRaw != "false" && callerPrivacyRaw != "0"
+
+          if (CallPushBridge.isMainActivityInForeground()) {
+            val deliveredToJs = CallPushBridge.emitIncomingCallToJs(
+              NativeCallActionPayload(
+                action = "ring",
+                callerId = callerId,
+                callerName = callerName,
+                callerAvatar = callerAvatar,
+                callType = if (callType == "audio" || callType == "voice") "voice" else "video",
+                callId = callId,
+                token = token,
+                livekitUrl = livekitUrl,
+                sentAtMs = sentAtMs,
+                callerScreenshotPrivacy = callerScreenshotPrivacy,
+                signalToken = signalToken,
+              )
+            )
+            if (deliveredToJs) {
+              return
+            }
+          }
+
+          CallPushBridge.showIncomingCall(
+            context = applicationContext,
+            callerId = callerId,
+            callerName = callerName,
+            callerAvatar = callerAvatar,
+            callType = callType,
+            callId = callId,
+            token = token,
+            livekitUrl = livekitUrl,
+            sentAtMs = sentAtMs,
+            callerScreenshotPrivacy = callerScreenshotPrivacy,
+            signalToken = signalToken,
+          )
+          return
+        }
+        return
+      }
+
+      super.onMessageReceived(remoteMessage)
+    } finally {
+      try {
+        if (wakeLock?.isHeld == true) {
+          wakeLock.release()
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun acquireShortWakeLock(): PowerManager.WakeLock? {
+    return try {
+      val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+      pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "chatter:fcm_wake").apply {
+        setReferenceCounted(false)
+        acquire(6_000L)
+      }
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   private fun extractPayloadMap(rawData: Map<String, String>): Map<String, String> {
     val out = HashMap<String, String>(rawData)
-    val bodyJson = rawData["body"]
-    if (!bodyJson.isNullOrBlank() && bodyJson.trimStart().startsWith("{")) {
+    val candidates = listOf(rawData["body"], rawData["data"])
+    for (jsonRaw in candidates) {
+      if (jsonRaw.isNullOrBlank() || !jsonRaw.trimStart().startsWith("{")) continue
       try {
-        val obj = JSONObject(bodyJson)
+        val obj = JSONObject(jsonRaw)
         val keys = obj.keys()
         while (keys.hasNext()) {
           val key = keys.next()
           if (!obj.isNull(key)) {
             val value = obj.optString(key, "")
-            if (value.isNotEmpty() && !out.containsKey(key)) {
+            if (value.isNotEmpty() && out[key].isNullOrEmpty()) {
               out[key] = value
             }
           }

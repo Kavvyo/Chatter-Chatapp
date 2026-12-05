@@ -81,6 +81,35 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun consumePendingBackgroundMessages(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.consumePendingBackgroundMessages(reactContext))
+    } catch (_: Throwable) {
+      promise.resolve(com.facebook.react.bridge.Arguments.createArray())
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun consumePendingOpenChatPeerId(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.consumePendingOpenChatPeerId())
+    } catch (_: Throwable) {
+      promise.resolve("")
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun clearChatNotifications(peerId: String?) {
+    try {
+      CallPushBridge.clearChatNotifications(reactContext, peerId)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun markExternalActivityOpen(durationMs: Double) {
     try {
       val safeMs = if (durationMs > 0) durationMs.toLong() else 120_000L

@@ -157,6 +157,87 @@ export function subscribeBackgroundVoiceDownloaded(
   };
 }
 
+export interface NativeBackgroundMessagePayload {
+  messageId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar: string;
+  text: string;
+  image: string;
+  hasImage: boolean;
+  isSticker: boolean;
+  truncated: boolean;
+  seq: number;
+  createdAt: string;
+  expiresAt?: string;
+  replyTo?: string;
+}
+
+export async function consumePendingBackgroundMessages(): Promise<NativeBackgroundMessagePayload[]> {
+  if (!nativeModule?.consumePendingBackgroundMessages) return [];
+  try {
+    const items = await nativeModule.consumePendingBackgroundMessages();
+    return Array.isArray(items) ? (items as NativeBackgroundMessagePayload[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeBackgroundMessageReceived(
+  listener: (payload: NativeBackgroundMessagePayload) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onBackgroundMessageReceived', (payload: any) => {
+    if (payload?.messageId && payload?.senderId) {
+      listener(payload as NativeBackgroundMessagePayload);
+    }
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export async function consumePendingOpenChatPeerId(): Promise<string> {
+  if (!nativeModule?.consumePendingOpenChatPeerId) return '';
+  try {
+    const peerId = await nativeModule.consumePendingOpenChatPeerId();
+    return typeof peerId === 'string' ? peerId : '';
+  } catch {
+    return '';
+  }
+}
+
+export function subscribeOpenChatFromNotification(
+  listener: (peerId: string) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onOpenChatFromNotification', (payload: any) => {
+    if (typeof payload?.peerId === 'string' && payload.peerId) {
+      listener(payload.peerId);
+    }
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export function clearNativeChatNotifications(peerId?: string | null): void {
+  if (!nativeModule?.clearChatNotifications) return;
+  try {
+    nativeModule.clearChatNotifications(peerId ?? null);
+  } catch {
+    // ignore
+  }
+}
+
 export async function consumePendingAutoClearBefore(): Promise<string> {
   if (!nativeModule?.consumePendingAutoClearBefore) return '';
   try {

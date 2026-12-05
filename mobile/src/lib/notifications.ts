@@ -15,6 +15,8 @@ export const ACTION_DECLINE_CALL = 'DECLINE_CALL';
 let isConfigured = false;
 let activeCallNotificationId: string | null = null;
 let localNotificationsMuted = false;
+let lastSyncedPushToken: string | null = null;
+let pushRegistrationInFlight: Promise<string | null> | null = null;
 
 export function areNotificationsMuted(): boolean {
   return localNotificationsMuted;
@@ -118,52 +120,69 @@ export async function configureCallNotifications() {
 
 /**
  * Registers for an Expo Push Token on physical standalone builds and syncs it to the backend
- * so incoming calls can wake the device even when the app is closed or swiped away.
+ * so incoming calls and messages can wake the device even when the app is closed or swiped away.
+ * Safe to invoke on reconnect/foreground: no-ops once synced in the current session,
+ * and retries cleanly if an earlier cold-start attempt failed offline.
  */
-export async function registerAndSyncPushToken(): Promise<string | null> {
+export async function registerAndSyncPushToken(force = false): Promise<string | null> {
   if (Platform.OS === 'web') return null;
+  if (!force && lastSyncedPushToken) return lastSyncedPushToken;
+  if (pushRegistrationInFlight) return pushRegistrationInFlight;
 
+  const task = (async (): Promise<string | null> => {
+    try {
+      await configureCallNotifications();
+
+      const { status: existingStatus } = await Notifications.getPermissionsAsync();
+      let finalStatus = existingStatus;
+      if (existingStatus !== 'granted') {
+        const { status } = await Notifications.requestPermissionsAsync();
+        finalStatus = status;
+      }
+
+      if (finalStatus !== 'granted') {
+        return null;
+      }
+
+      // Expo SDK 53+ removed remote Android push token support inside Expo Go container;
+      // standalone/dev builds generate valid FCM-backed Expo Push Tokens.
+      if (!Device.isDevice || (isRunningInExpoGo() && Platform.OS === 'android')) {
+        return null;
+      }
+
+      const projectId =
+        Constants.expoConfig?.extra?.eas?.projectId ||
+        Constants.easConfig?.projectId;
+
+      if (!projectId) return null;
+
+      const tokenRes = await Notifications.getExpoPushTokenAsync({ projectId });
+      const expoPushToken = tokenRes.data;
+
+      if (expoPushToken) {
+        await axiosInstance.put('/auth/push-token', { expoPushToken });
+        lastSyncedPushToken = expoPushToken;
+        return expoPushToken;
+      }
+    } catch (err) {
+      console.warn('[Notifications] Push registration skipped:', err);
+    }
+
+    return null;
+  })();
+
+  pushRegistrationInFlight = task;
   try {
-    await configureCallNotifications();
-
-    const { status: existingStatus } = await Notifications.getPermissionsAsync();
-    let finalStatus = existingStatus;
-    if (existingStatus !== 'granted') {
-      const { status } = await Notifications.requestPermissionsAsync();
-      finalStatus = status;
+    return await task;
+  } finally {
+    if (pushRegistrationInFlight === task) {
+      pushRegistrationInFlight = null;
     }
-
-    if (finalStatus !== 'granted') {
-      return null;
-    }
-
-    // Expo SDK 53+ removed remote Android push token support inside Expo Go container;
-    // standalone/dev builds generate valid FCM-backed Expo Push Tokens.
-    if (!Device.isDevice || (isRunningInExpoGo() && Platform.OS === 'android')) {
-      return null;
-    }
-
-    const projectId =
-      Constants.expoConfig?.extra?.eas?.projectId ||
-      Constants.easConfig?.projectId;
-
-    if (!projectId) return null;
-
-    const tokenRes = await Notifications.getExpoPushTokenAsync({ projectId });
-    const expoPushToken = tokenRes.data;
-
-    if (expoPushToken) {
-      await axiosInstance.put('/auth/push-token', { expoPushToken });
-      return expoPushToken;
-    }
-  } catch (err) {
-    console.warn('[Notifications] Push registration skipped:', err);
   }
-
-  return null;
 }
 
 export async function clearSyncedPushToken() {
+  lastSyncedPushToken = null;
   if (Platform.OS === 'web') return;
   try {
     await axiosInstance.put('/auth/push-token', { expoPushToken: '' });

@@ -24,13 +24,16 @@ import { setupCallNotificationListeners } from '../lib/notifications';
 import {
   consumePendingAutoClearBefore,
   consumePendingCallActions,
+  consumePendingOpenChatPeerId,
   isNativeCallUiAvailable,
   shouldBypassInitialBiometricLock,
   subscribeAutoClearTriggered,
+  subscribeBackgroundMessageReceived,
   subscribeBackgroundVoiceDownloaded,
   subscribeNativeCallActions,
   subscribeNativeCallControls,
   subscribeNativeIncomingCalls,
+  subscribeOpenChatFromNotification,
 } from '../lib/callPush';
 import { axiosInstance } from '../lib/axios';
 import { IncomingCallModal } from '../components/call/IncomingCallModal';
@@ -134,6 +137,8 @@ export default function RootLayout() {
       }
       if (nextState === 'active') {
         useChatStore.getState().purgeExpiredLocalMessages();
+        useChatStore.getState().hydrateBackgroundMessages();
+        useChatStore.getState().hydrateBackgroundVoices();
         consumePendingAutoClearBefore().then((beforeIso) => {
           if (beforeIso) {
             useChatStore.getState().clearAllChatsLocal(beforeIso);
@@ -357,8 +362,16 @@ export default function RootLayout() {
 
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
     const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
+    const unsubBgMsg = subscribeBackgroundMessageReceived((payload) => {
+      useChatStore.getState().ingestNativeBackgroundMessage(payload);
+    });
     const unsubBgVoice = subscribeBackgroundVoiceDownloaded((payload) => {
       useChatStore.getState().ingestNativeBackgroundVoice(payload);
+    });
+    const unsubOpenChat = subscribeOpenChatFromNotification((peerId) => {
+      if (peerId) {
+        router.push(`/chat/${peerId}` as any);
+      }
     });
     const unsubAutoClear = subscribeAutoClearTriggered((beforeIso) => {
       useChatStore.getState().clearAllChatsLocal(beforeIso || new Date().toISOString());
@@ -375,13 +388,21 @@ export default function RootLayout() {
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
     });
+    consumePendingOpenChatPeerId().then((peerId) => {
+      if (peerId) {
+        router.push(`/chat/${peerId}` as any);
+      }
+    });
+    useChatStore.getState().hydrateBackgroundMessages();
     useChatStore.getState().hydrateBackgroundVoices();
 
     return () => {
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
+      unsubBgMsg();
       unsubBgVoice();
+      unsubOpenChat();
       unsubAutoClear();
       unsubControls();
     };

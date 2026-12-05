@@ -6,7 +6,8 @@ import { setFriendshipCache, invalidateFriendshipCache } from "../lib/friendship
 import { sanitizeUserForPeer } from "../lib/privacy.js";
 import { cleanupPendingStickersForPair } from "../lib/stickerRelay.js";
 import { cleanupPendingVoicesForPair } from "../lib/voiceRelay.js";
-import { getBlockedPeerIdsForUser, isBlockedBetween } from "../lib/block.helper.js";
+import { getBlockedPeerIdsForUser, invalidateBlockCache, isBlockedBetween } from "../lib/block.helper.js";
+import { invalidateAuthUserCache } from "../middleware/auth.middleware.js";
 
 export const getFriends = async (req, res) => {
     try {
@@ -20,7 +21,8 @@ export const getFriends = async (req, res) => {
                 status: "accepted"
             })
                 .populate("requester", "-password")
-                .populate("recipient", "-password"),
+                .populate("recipient", "-password")
+                .lean(),
             getBlockedPeerIdsForUser(myId),
         ]);
 
@@ -31,6 +33,7 @@ export const getFriends = async (req, res) => {
                     ? friendship.recipient
                     : friendship.requester;
                 if (!friend?._id || blockedSet.has(friend._id.toString())) return null;
+                setFriendshipCache(myId, friend._id, true);
                 return sanitizeUserForPeer(friend);
             })
             .filter(Boolean);
@@ -230,6 +233,8 @@ export const blockUser = async (req, res) => {
         await User.findByIdAndUpdate(myId, {
             $addToSet: { blockedUsers: new mongoose.Types.ObjectId(targetId) },
         });
+        invalidateBlockCache(myId, targetId);
+        invalidateAuthUserCache(myId);
 
         const myIdStr = myId.toString();
         const targetIdStr = targetId.toString();
@@ -255,6 +260,8 @@ export const unblockUser = async (req, res) => {
         await User.findByIdAndUpdate(myId, {
             $pull: { blockedUsers: { $in: [new mongoose.Types.ObjectId(targetId), targetId.toString()] } },
         });
+        invalidateBlockCache(myId, targetId);
+        invalidateAuthUserCache(myId);
 
         const myIdStr = myId.toString();
         const targetIdStr = targetId.toString();

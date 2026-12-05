@@ -36,6 +36,11 @@ interface FriendsState {
   reset: () => void;
 }
 
+let friendsFetchInFlight: Promise<void> | null = null;
+let lastFriendsFetchedAtMs = 0;
+let pendingReqsFetchInFlight: Promise<void> | null = null;
+let lastPendingReqsFetchedAtMs = 0;
+
 export const useFriendsStore = create<FriendsState>((set, get) => ({
   friends: [],
   isFriendsLoading: false,
@@ -73,6 +78,12 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
   },
 
   getFriends: async (silent = false) => {
+    const now = Date.now();
+    if (friendsFetchInFlight) return friendsFetchInFlight;
+    if (silent && now - lastFriendsFetchedAtMs < 2500 && get().friends.length > 0) {
+      return;
+    }
+
     const userId = useAuthStore.getState().authUser?._id;
     const hasExisting = get().friends.length > 0;
 
@@ -80,24 +91,36 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
       set({ isFriendsLoading: true });
     }
 
-    try {
-      const res = await axiosInstance.get('/friends/getfriends');
-      const freshFriends = res.data as ChatUser[];
-      set({ friends: freshFriends });
+    const task = (async () => {
       try {
-        const { usePrivacyStore } = require('./usePrivacyStore');
-        usePrivacyStore.getState().setPeerPrivacyBatch(freshFriends);
+        const res = await axiosInstance.get('/friends/getfriends');
+        const freshFriends = res.data as ChatUser[];
+        lastFriendsFetchedAtMs = Date.now();
+        set({ friends: freshFriends });
+        try {
+          const { usePrivacyStore } = require('./usePrivacyStore');
+          usePrivacyStore.getState().setPeerPrivacyBatch(freshFriends);
+        } catch {
+          // ignore
+        }
+        if (userId) {
+          setCachedFriends(userId, freshFriends);
+        }
+        prefetchImageUrls(freshFriends.map((f) => f.profilePic));
       } catch {
-        // ignore
+        // Keep cached friends visible if offline
+      } finally {
+        set({ isFriendsLoading: false });
       }
-      if (userId) {
-        setCachedFriends(userId, freshFriends);
-      }
-      prefetchImageUrls(freshFriends.map((f) => f.profilePic));
-    } catch {
-      // Keep cached friends visible if offline
+    })();
+
+    friendsFetchInFlight = task;
+    try {
+      await task;
     } finally {
-      set({ isFriendsLoading: false });
+      if (friendsFetchInFlight === task) {
+        friendsFetchInFlight = null;
+      }
     }
   },
 
@@ -112,21 +135,38 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
   },
 
   getPendingRequests: async () => {
+    if (pendingReqsFetchInFlight) return pendingReqsFetchInFlight;
+    if (Date.now() - lastPendingReqsFetchedAtMs < 2000) return;
+
     const userId = useAuthStore.getState().authUser?._id;
-    try {
-      const res = await axiosInstance.get('/friends/pendingReqs');
-      set({ pendingRequests: res.data });
-      if (userId) {
-        setCachedPendingRequests(userId, res.data);
+    const task = (async () => {
+      try {
+        const res = await axiosInstance.get('/friends/pendingReqs');
+        lastPendingReqsFetchedAtMs = Date.now();
+        set({ pendingRequests: res.data });
+        if (userId) {
+          setCachedPendingRequests(userId, res.data);
+        }
+      } catch {
+        // Keep cached pending requests if offline
       }
-    } catch {
-      // Keep cached pending requests if offline
+    })();
+
+    pendingReqsFetchInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (pendingReqsFetchInFlight === task) {
+        pendingReqsFetchInFlight = null;
+      }
     }
   },
 
   acceptRequest: async (userId: string) => {
     try {
       await axiosInstance.post(`/friends/accept/${userId}`);
+      lastFriendsFetchedAtMs = 0;
+      lastPendingReqsFetchedAtMs = 0;
       await Promise.all([get().getFriends(true), get().getPendingRequests()]);
       return { success: true, message: 'Friend request accepted!' };
     } catch (error: any) {
@@ -138,6 +178,7 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
   cancelRequest: async (userId: string) => {
     try {
       await axiosInstance.delete(`/friends/cancel/${userId}`);
+      lastPendingReqsFetchedAtMs = 0;
       await get().getPendingRequests();
       return { success: true, message: 'Friend request canceled' };
     } catch (error: any) {
@@ -150,6 +191,7 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
     try {
       await axiosInstance.delete(`/friends/unfriend/${userId}`);
       await useChatStore.getState().deleteAllMessages(userId);
+      lastFriendsFetchedAtMs = 0;
       await get().getFriends(true);
       useChatStore.getState().setSelectedUser(null);
       return { success: true, message: 'Unfriended successfully' };
@@ -213,6 +255,10 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
   },
 
   reset: () => {
+    friendsFetchInFlight = null;
+    lastFriendsFetchedAtMs = 0;
+    pendingReqsFetchInFlight = null;
+    lastPendingReqsFetchedAtMs = 0;
     set({ friends: [], pendingRequests: [], isFriendsLoading: false });
   },
 }));

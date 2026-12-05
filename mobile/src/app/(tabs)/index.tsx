@@ -117,6 +117,19 @@ export default function ChatsTab() {
   const [refreshing, setRefreshing] = useState(false);
   const [newChatModalVisible, setNewChatModalVisible] = useState(false);
   const [friendSearchQuery, setFriendSearchQuery] = useState('');
+  // Grace window so cold start / normal 1s handshake never flashes "Connecting..." like WhatsApp
+  const [showConnectingPill, setShowConnectingPill] = useState(false);
+
+  useEffect(() => {
+    if (isSocketConnected) {
+      setShowConnectingPill(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setShowConnectingPill(true);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [isSocketConnected]);
 
   useEffect(() => {
     if (!authUser?._id) return;
@@ -409,7 +422,7 @@ export default function ChatsTab() {
       {/* Top Header */}
       <View style={[styles.header, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}>
         <Text style={[styles.appTitle, { color: theme.baseContent }]}>Chats</Text>
-        {!isSocketConnected && (
+        {showConnectingPill && !isSocketConnected && (
           <View
             style={{
               flexDirection: 'row',

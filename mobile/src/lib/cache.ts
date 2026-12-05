@@ -547,28 +547,51 @@ export async function setKnownStickerHashesMap(
 }
 
 const prefetchedUrls = new Set<string>();
+const pendingPrefetchQueue: string[] = [];
+let prefetchDrainTimer: ReturnType<typeof setTimeout> | null = null;
+const PREFETCH_BATCH_SIZE = 8;
+const PREFETCH_DEFER_MS = 1200;
+
+function schedulePrefetchDrain(): void {
+  if (prefetchDrainTimer || pendingPrefetchQueue.length === 0) return;
+  prefetchDrainTimer = setTimeout(() => {
+    prefetchDrainTimer = null;
+    if (pendingPrefetchQueue.length === 0) return;
+    const batch = pendingPrefetchQueue.splice(0, PREFETCH_BATCH_SIZE);
+    try {
+      ExpoImage.prefetch(batch, 'memory-disk')
+        .catch(() => {})
+        .finally(() => {
+          if (pendingPrefetchQueue.length > 0) {
+            schedulePrefetchDrain();
+          }
+        });
+    } catch {
+      // ignore
+    }
+  }, PREFETCH_DEFER_MS);
+}
 
 /**
  * Warms remote Cloudinary avatars and chat photo URLs into expo-image's
- * memory-disk cache silently in the background.
+ * memory-disk cache in small deferred batches so startup & 2G connections
+ * never get saturated by simultaneous image downloads.
  */
 export function prefetchImageUrls(urls: (string | null | undefined)[]): void {
   if (Platform.OS === 'web') return;
-  const toFetch: string[] = [];
+  let added = 0;
 
   for (const raw of urls) {
     if (!raw || typeof raw !== 'string') continue;
     const trimmed = raw.trim();
     if (!trimmed.startsWith('http') || prefetchedUrls.has(trimmed)) continue;
     prefetchedUrls.add(trimmed);
-    toFetch.push(trimmed);
+    pendingPrefetchQueue.push(trimmed);
+    added++;
   }
 
-  if (toFetch.length === 0) return;
-  try {
-    ExpoImage.prefetch(toFetch, 'memory-disk').catch(() => {});
-  } catch {
-    // ignore
+  if (added > 0) {
+    schedulePrefetchDrain();
   }
 }
 

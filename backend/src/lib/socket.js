@@ -125,8 +125,8 @@ const io = new Server(server, {
     },
     transports: ["websocket", "polling"],
     maxHttpBufferSize: 8 * 1024 * 1024, // Supports 4 MiB binary voice (~5.33 MiB base64 JSON) safely
-    pingInterval: 10000,
-    pingTimeout: 8000, // Tight ~18s dead-socket detection instead of 40s zombie window
+    pingInterval: 20000,
+    pingTimeout: 25000, // Tolerant of 2G/EDGE RTT jitter while foreground tracking handles instant pushes
     perMessageDeflate: false,
     connectionStateRecovery: {
         maxDisconnectionDuration: 2 * 60 * 1000,
@@ -233,6 +233,8 @@ io.use((socket, next) => {
             socket.handshake.auth?.platform || socket.handshake.query?.platform || "unknown"
         ).toLowerCase();
         socket.clientPlatform = platform;
+        const rawFg = socket.handshake.auth?.foreground ?? socket.handshake.query?.foreground;
+        socket.clientForeground = rawFg === undefined ? true : !(rawFg === false || rawFg === "false" || rawFg === "0");
 
         if (authToken && process.env.JWT_SECRET) {
             try {
@@ -353,6 +355,21 @@ export function hasActiveMobileSocket(userId) {
     return false;
 }
 
+export function hasForegroundMobileSocket(userId) {
+    if (!userId) return false;
+    const sockets = userSocketsMap.get(userId.toString());
+    if (!sockets || sockets.size === 0) return false;
+    for (const meta of sockets.values()) {
+        if (
+            (meta?.platform === "android" || meta?.platform === "ios") &&
+            meta?.foreground !== false
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export async function broadcastOnlineUsers() {
     const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
     const connectedUserIds = Array.from(userSocketsMap.keys());
@@ -396,7 +413,22 @@ io.on("connection", (socket) => {
     if (!userSocketsMap.has(uid)) {
         userSocketsMap.set(uid, new Map());
     }
-    userSocketsMap.get(uid).set(socket.id, { platform: socket.clientPlatform || "unknown" });
+    userSocketsMap.get(uid).set(socket.id, {
+        platform: socket.clientPlatform || "unknown",
+        foreground: socket.clientForeground !== false,
+    });
+
+    // Immediately push current online users to this socket for instant launch presence
+    getBlockedPeerIdsForUser(uid)
+        .then((blockedSet) => {
+            const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
+            const filtered =
+                blockedSet.size > 0
+                    ? visibleAll.filter((id) => !blockedSet.has(id))
+                    : visibleAll;
+            socket.emit("getOnlineUsers", filtered);
+        })
+        .catch(() => {});
 
     getUserPrivacy(uid)
         .then(() => {
@@ -407,6 +439,18 @@ io.on("connection", (socket) => {
         });
     markMessagesDelivered(uid, io);
     flushPendingVoicesForUser(uid, io, isUserSocketOnline);
+
+    // Track mobile foreground/background state in real time so locked/backgrounded phones
+    // ALWAYS receive instant high-priority FCM pushes even while the socket stays warm!
+    socket.on("appState", ({ foreground } = {}) => {
+        const isFg = Boolean(foreground);
+        socket.clientForeground = isFg;
+        const sockets = userSocketsMap.get(uid);
+        const meta = sockets?.get(socket.id);
+        if (meta) {
+            meta.foreground = isFg;
+        }
+    });
 
     socket.on("typing", async ({ to, activity } = {}) => {
         try {
@@ -477,7 +521,7 @@ io.on("connection", (socket) => {
                 const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
                 const isTargetOnline = isUserSocketOnline(targetId);
-                const targetHasMobile = hasActiveMobileSocket(targetId);
+                const targetHasForegroundMobile = hasForegroundMobileSocket(targetId);
 
                 const { wire: builtWire, deduplicated: dbDeduplicated, broadcasted } = await createDurableMessage({
                     senderId,
@@ -504,11 +548,12 @@ io.on("connection", (socket) => {
                         socket.to(senderId.toString()).emit("newMessage", builtWire);
                     }
 
-                    // Send mobile push whenever target has no active mobile socket (even if an idle web tab is open)
-                    if (!targetHasMobile) {
+                    // Send high-priority data-only mobile push whenever target does not have
+                    // an active FOREGROUND mobile app (handles killed, locked, AND backgrounded phones!)
+                    if (!targetHasForegroundMobile) {
                         Promise.all([
                             User.findById(senderId).select("fullName profilePic").lean(),
-                            User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
+                            getCallTargetMeta(targetId),
                         ])
                             .then(([sender, target]) => {
                                 if (target?.expoPushToken && !target?.muteAllNotifications) {
@@ -519,7 +564,12 @@ io.on("connection", (socket) => {
                                         senderAvatar: sender?.profilePic || "",
                                         messageId: builtWire._id,
                                         text: cleanText || "",
+                                        image: cleanImageUrl || "",
                                         hasImage: Boolean(cleanImageUrl),
+                                        seq: builtWire.seq,
+                                        createdAt: builtWire.createdAt,
+                                        expiresAt: builtWire.expiresAt || "",
+                                        replyTo: builtWire.replyTo || null,
                                     });
                                 }
                             })
@@ -743,7 +793,7 @@ io.on("connection", (socket) => {
             } = payload;
             const targetId = to ? to.toString() : "";
             const isTargetOnline = isUserSocketOnline(targetId);
-            const targetHasMobile = hasActiveMobileSocket(targetId);
+            const targetHasForegroundMobile = hasForegroundMobileSocket(targetId);
             const disappearAfterMs = senderId && targetId
                 ? await getDisappearDurationMs(senderId, targetId)
                 : 0;
@@ -769,10 +819,10 @@ io.on("connection", (socket) => {
                 ack(result);
             }
 
-            if (result?.ok && !result.deduplicated && !targetHasMobile && targetId && senderId) {
+            if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && targetId && senderId) {
                 Promise.all([
                     User.findById(senderId).select("fullName profilePic").lean(),
-                    User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
+                    getCallTargetMeta(targetId),
                 ])
                     .then(([sender, target]) => {
                         if (target?.expoPushToken && !target?.muteAllNotifications) {
@@ -852,7 +902,7 @@ io.on("connection", (socket) => {
             const { to, messageId, stickerHash, isAnimated, width, height, dataBase64, replyTo, createdAt } = payload;
             const targetId = to ? to.toString() : "";
             const isTargetOnline = isUserSocketOnline(targetId);
-            const targetHasMobile = hasActiveMobileSocket(targetId);
+            const targetHasForegroundMobile = hasForegroundMobileSocket(targetId);
             const disappearAfterMs = senderId && targetId
                 ? await getDisappearDurationMs(senderId, targetId)
                 : 0;
@@ -879,10 +929,10 @@ io.on("connection", (socket) => {
                 ack(result);
             }
 
-            if (result?.ok && !result.deduplicated && !targetHasMobile && targetId && senderId) {
+            if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && targetId && senderId) {
                 Promise.all([
                     User.findById(senderId).select("fullName profilePic").lean(),
-                    User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
+                    getCallTargetMeta(targetId),
                 ])
                     .then(([sender, target]) => {
                         if (target?.expoPushToken && !target?.muteAllNotifications) {

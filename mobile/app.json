@@ -2,7 +2,7 @@
   "expo": {
     "name": "Chatter",
     "slug": "chatter",
-    "version": "1.1.0",
+    "version": "1.3.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "chatter",
@@ -18,7 +18,7 @@
     },
     "android": {
       "package": "com.kavindu.chatter",
-      "versionCode": 4,
+      "versionCode": 6,
       "googleServicesFile": "./google-services.json",
       "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "resize",
@@ -79,7 +79,7 @@
             "gifEnabled": false,
             "webpEnabled": false,
             "networkInspector": false,
-            "extraProguardRules": "-dontwarn **\n-keep class expo.modules.callaudio.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.CallForegroundService { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }\n-keep class com.livekit.** { *; }\n-keep class io.livekit.reactnative.** { *; }\n-keep class livekit.org.webrtc.** { *; }\n-keep class livekit.org.jni_zero.** { *; }\n-keep class com.twilio.audioswitch.** { *; }"
+            "extraProguardRules": "-dontwarn **\n-keep class expo.modules.callaudio.** { *; }\n-keep class expo.modules.notifications.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.CallForegroundService { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }\n-keep class com.livekit.** { *; }\n-keep class io.livekit.reactnative.** { *; }\n-keep class livekit.org.webrtc.** { *; }\n-keep class livekit.org.jni_zero.** { *; }\n-keep class com.twilio.audioswitch.** { *; }"
           }
         }
       ],

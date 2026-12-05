@@ -6,6 +6,7 @@ import { sendEmail } from '../lib/sendEmail.js'
 import { cacheUserPrivacy, sanitizeUserForPeer } from '../lib/privacy.js';
 import { getBlockedPeerIdsForUser } from '../lib/block.helper.js';
 import { io, broadcastOnlineUsers, invalidateCallTargetCache } from '../lib/socket.js';
+import { invalidateAuthUserCache } from '../middleware/auth.middleware.js';
 
 export const signup = async (req, res) => {
     const {fullName, email, password} = req.body;
@@ -110,6 +111,7 @@ export const updateProfile = async(req, res) => {
 
         const uploadResponse = await cloudinary.uploader.upload(profilePic);
         const updatedUser = await User.findByIdAndUpdate(userId, {profilePic: uploadResponse.secure_url}, {new: true});
+        invalidateAuthUserCache(userId);
         res.status(200).json({updatedUser});
 
     } catch (error) {
@@ -193,6 +195,7 @@ export const updateFullname = async(req, res) => {
         if(!fullName) return res.status(400).json({message: "Full Name is required"});
 
         const updatedUser = await User.findByIdAndUpdate(userId, {fullName: fullName}, {new: true});
+        invalidateAuthUserCache(userId);
         res.status(200).json({updatedUser});
 
     } catch (error) {
@@ -217,6 +220,7 @@ export const savePushToken = async (req, res) => {
 
         await User.findByIdAndUpdate(userId, { expoPushToken: cleanToken });
         invalidateCallTargetCache(userId);
+        invalidateAuthUserCache(userId);
         res.status(200).json({ ok: true });
     } catch (error) {
         console.log("Error in savePushToken", error.message);
@@ -262,6 +266,7 @@ export const updatePrivacy = async (req, res) => {
 
         cacheUserPrivacy(updatedUser);
         invalidateCallTargetCache(userId);
+        invalidateAuthUserCache(userId);
 
         // Broadcast public-facing peer privacy updates without exposing notification prefs or hidden fields
         const hasPeerFacingChange =
