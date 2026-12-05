@@ -35,28 +35,33 @@ const CHAT_BG_TILE = require('../../../assets/images/chat-bg-tile.png');
 export default function ChatConversationScreen() {
   const { id, unreadCount: paramUnreadCount } = useLocalSearchParams<{ id: string; unreadCount?: string }>();
   const router = useRouter();
-  const { theme } = useThemeStore();
-  const { authUser, blockedPeerIds } = useAuthStore();
-  const {
-    messages,
-    getMessages,
-    loadOlderMessages,
-    hasMoreOlderByUser,
-    isMessagesLoading,
-    isLoadingOlder,
-    selectedUser,
-    setSelectedUser,
-    setReplyingToMessage,
-    isTyping,
-    deleteAllMessages,
-    markMessageAsRead,
-    disappearAfterMsByUser,
-    setDisappearingTimer,
-    users,
-    getUsers,
-  } = useChatStore();
-  const { friends, unfriendUser } = useFriendsStore();
-  const { showAlert, showToast } = useToastStore();
+  const theme = useThemeStore((s) => s.theme);
+  const authUser = useAuthStore((s) => s.authUser);
+  const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
+  const messages = useChatStore((s) => s.messages);
+  const getMessages = useChatStore((s) => s.getMessages);
+  const loadOlderMessages = useChatStore((s) => s.loadOlderMessages);
+  const hasMoreOlder = useChatStore((s) => (id ? s.hasMoreOlderByUser[id] === true : false));
+  const isMessagesLoading = useChatStore((s) => s.isMessagesLoading);
+  const isLoadingOlder = useChatStore((s) => s.isLoadingOlder);
+  const selectedUser = useChatStore((s) => s.selectedUser);
+  const setSelectedUser = useChatStore((s) => s.setSelectedUser);
+  const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
+  const retryMessage = useChatStore((s) => s.retryMessage);
+  const retrySticker = useChatStore((s) => s.retrySticker);
+  const retryVoiceMessage = useChatStore((s) => s.retryVoiceMessage);
+  const isTyping = useChatStore((s) => s.isTyping);
+  const typingActivity = useChatStore((s) => s.typingActivity);
+  const deleteAllMessages = useChatStore((s) => s.deleteAllMessages);
+  const markMessageAsRead = useChatStore((s) => s.markMessageAsRead);
+  const currentDisappearMs = useChatStore((s) => (id ? s.disappearAfterMsByUser[id] || 0 : 0));
+  const setDisappearingTimer = useChatStore((s) => s.setDisappearingTimer);
+  const users = useChatStore((s) => s.users);
+  const getUsers = useChatStore((s) => s.getUsers);
+  const friends = useFriendsStore((s) => s.friends);
+  const unfriendUser = useFriendsStore((s) => s.unfriendUser);
+  const showAlert = useToastStore((s) => s.showAlert);
+  const showToast = useToastStore((s) => s.showToast);
   const [menuVisible, setMenuVisible] = useState(false);
   const [actionTarget, setActionTarget] = useState<{
     message: Message;
@@ -74,10 +79,11 @@ export default function ChatConversationScreen() {
   const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null);
   const unreadEvaluatedRef = useRef(false);
   const lastNewestKeyRef = useRef<string | null>(null);
-  const hasMoreOlder = id ? hasMoreOlderByUser[id] === true : false;
 
   // Inverted list expects [newest, ..., oldest] so recent messages anchor at bottom in 0ms
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
+  const reversedMessagesRef = useRef(reversedMessages);
+  reversedMessagesRef.current = reversedMessages;
 
   // Automatically close chat screen if peer becomes mutually blocked
   useEffect(() => {
@@ -189,12 +195,10 @@ export default function ChatConversationScreen() {
     lastNewestKeyRef.current = newestKey;
   }, [newestKey, newestItem, authUser?._id]);
 
-  const handleLoadOlder = async () => {
+  const handleLoadOlder = useCallback(async () => {
     if (!id || isLoadingOlder || !hasMoreOlder) return;
     await loadOlderMessages(id);
-  };
-
-  const currentDisappearMs = id ? disappearAfterMsByUser[id] || 0 : 0;
+  }, [id, isLoadingOlder, hasMoreOlder, loadOlderMessages]);
 
   const handleMenuPress = () => {
     setMenuVisible(true);
@@ -276,9 +280,29 @@ export default function ChatConversationScreen() {
     [setReplyingToMessage]
   );
 
+  const handleRetryMessage = useCallback(
+    (message: Message) => {
+      if (!id) return;
+      const peerId = String(id);
+      if (message.isSticker) {
+        retrySticker(message._id, peerId);
+        return;
+      }
+      if (message.isVoice) {
+        retryVoiceMessage(message._id, peerId);
+        return;
+      }
+      retryMessage(message.localId || message._id, peerId);
+    },
+    [id, retryMessage, retrySticker, retryVoiceMessage]
+  );
+
+  // Uses reversedMessagesRef so callback identity stays 100% stable across messages,
+  // preserving React.memo on every mounted MessageBubble!
   const handlePressReplyQuote = useCallback(
     (targetMessageId: string) => {
-      const idx = reversedMessages.findIndex(
+      const list = reversedMessagesRef.current;
+      const idx = list.findIndex(
         (m) => m._id === targetMessageId || m.localId === targetMessageId
       );
       if (idx === -1) {
@@ -286,7 +310,7 @@ export default function ChatConversationScreen() {
         return;
       }
 
-      const targetId = reversedMessages[idx]._id;
+      const targetId = list[idx]._id;
       try {
         flatListRef.current?.scrollToIndex({
           index: idx,
@@ -309,7 +333,7 @@ export default function ChatConversationScreen() {
         highlightTimerRef.current = null;
       }, 1350);
     },
-    [reversedMessages, showToast]
+    [showToast]
   );
 
   const handleScrollToIndexFailed = useCallback(
@@ -365,6 +389,7 @@ export default function ChatConversationScreen() {
             onLongPress={handleLongPressMessage}
             onReply={handleReplyMessage}
             onPressReplyQuote={handlePressReplyQuote}
+            onRetry={handleRetryMessage}
           />
         </View>
       );
@@ -379,7 +404,42 @@ export default function ChatConversationScreen() {
       handleLongPressMessage,
       handleReplyMessage,
       handlePressReplyQuote,
+      handleRetryMessage,
     ]
+  );
+
+  const keyExtractor = useCallback((item: Message) => item.localId || item._id, []);
+
+  const listHeader = useMemo(
+    () => (
+      <TypingIndicator
+        visible={isTyping}
+        activity={typingActivity}
+        avatarUri={selectedUser?.profilePic}
+      />
+    ),
+    [isTyping, typingActivity, selectedUser?.profilePic]
+  );
+
+  const listFooter = useMemo(
+    () =>
+      hasMoreOlder ? (
+        <TouchableOpacity
+          onPress={handleLoadOlder}
+          disabled={isLoadingOlder}
+          style={[styles.loadOlderBtn, { backgroundColor: theme.base200, borderColor: theme.base300 }]}
+          activeOpacity={0.75}
+        >
+          {isLoadingOlder ? (
+            <ActivityIndicator size="small" color={theme.primary} />
+          ) : (
+            <Text style={[styles.loadOlderText, { color: theme.primary }]}>
+              Load older messages
+            </Text>
+          )}
+        </TouchableOpacity>
+      ) : undefined,
+    [hasMoreOlder, handleLoadOlder, isLoadingOlder, theme.base200, theme.base300, theme.primary]
   );
 
   return (
@@ -430,45 +490,29 @@ export default function ChatConversationScreen() {
                   : 'Send a message to start the conversation.'}
               </Text>
             </View>
-            <TypingIndicator visible={isTyping} avatarUri={selectedUser?.profilePic} />
+            <TypingIndicator
+              visible={isTyping}
+              activity={typingActivity}
+              avatarUri={selectedUser?.profilePic}
+            />
           </View>
         ) : (
           <FlatList
             ref={flatListRef}
             inverted={true}
             data={reversedMessages}
-            keyExtractor={(item) => item.localId || item._id}
+            keyExtractor={keyExtractor}
             renderItem={renderItem}
             initialNumToRender={20}
-            maxToRenderPerBatch={15}
+            maxToRenderPerBatch={12}
             windowSize={11}
-            removeClippedSubviews={Platform.OS === 'android'}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.listContent}
             onScrollToIndexFailed={handleScrollToIndexFailed}
             onEndReachedThreshold={0.25}
             onEndReached={handleLoadOlder}
-            ListHeaderComponent={
-              <TypingIndicator visible={isTyping} avatarUri={selectedUser?.profilePic} />
-            }
-            ListFooterComponent={
-              hasMoreOlder ? (
-                <TouchableOpacity
-                  onPress={handleLoadOlder}
-                  disabled={isLoadingOlder}
-                  style={[styles.loadOlderBtn, { backgroundColor: theme.base200, borderColor: theme.base300 }]}
-                  activeOpacity={0.75}
-                >
-                  {isLoadingOlder ? (
-                    <ActivityIndicator size="small" color={theme.primary} />
-                  ) : (
-                    <Text style={[styles.loadOlderText, { color: theme.primary }]}>
-                      Load older messages
-                    </Text>
-                  )}
-                </TouchableOpacity>
-              ) : undefined
-            }
+            ListHeaderComponent={listHeader}
+            ListFooterComponent={listFooter}
           />
         )}
 

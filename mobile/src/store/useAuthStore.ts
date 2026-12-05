@@ -1,7 +1,13 @@
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { create } from 'zustand';
 import { io, Socket } from 'socket.io-client';
-import { axiosInstance, clearAuthCookie, getStoredAuthCookie, hasStoredAuthCookie } from '../lib/axios';
+import {
+  axiosInstance,
+  clearAuthCookie,
+  getCachedJwtTokenSync,
+  getStoredAuthCookie,
+  hasStoredAuthCookie,
+} from '../lib/axios';
 import { API_URL, BASE_URL } from '../lib/config';
 import { consumePendingAutoClearBefore, syncNativeSessionConfig } from '../lib/callPush';
 import { clearSyncedPushToken, registerAndSyncPushToken } from '../lib/notifications';
@@ -99,6 +105,7 @@ function syncChatStateOnActiveOrConnect() {
     const chatState = useChatStore.getState();
     chatState.hydrateBackgroundVoices();
     chatState.fetchUnreadCounts();
+    chatState.flushPendingMessages();
     chatState.flushPendingStickers();
     chatState.flushPendingVoices();
     if (chatState.selectedUser?._id) {
@@ -108,6 +115,15 @@ function syncChatStateOnActiveOrConnect() {
   } catch {
     // ignore
   }
+}
+
+function sameStringArray(a: string[], b: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
@@ -373,19 +389,26 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return;
     }
 
+    const jwtToken = getCachedJwtTokenSync();
     const socket = io(BASE_URL, {
+      auth: {
+        ...(jwtToken ? { token: jwtToken } : {}),
+        platform: Platform.OS,
+      },
       query: {
         userId: authUser._id,
+        platform: Platform.OS,
       },
-      // Allow HTTP polling handshake first on restrictive cellular APNs, then upgrade to WebSocket
-      transports: ['polling', 'websocket'],
+      // WebSocket-first handshake (~60ms 1-RTT connect instead of 400-700ms multi-RTT polling upgrade),
+      // with automatic HTTP polling fallback if a strict network blocks WebSockets.
+      transports: ['websocket', 'polling'],
       upgrade: true,
       rememberUpgrade: true,
-      timeout: 20000,
+      timeout: 15000,
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 500,
-      reconnectionDelayMax: 4000,
+      reconnectionDelay: 250,
+      reconnectionDelayMax: 3000,
     });
 
     set({ socket, isSocketConnected: socket.connected });
@@ -395,14 +418,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const filtered = (Array.isArray(userIds) ? userIds.map(String) : []).filter(
         (id) => !blockedSet.has(id)
       );
-      set({ onlineUsers: filtered });
-      try {
-        const { useChatStore } = require('./useChatStore');
-        const chatStore = useChatStore.getState();
-        chatStore.flushPendingStickers();
-        chatStore.flushPendingVoices();
-      } catch {
-        // ignore
+      if (!sameStringArray(get().onlineUsers, filtered)) {
+        set({ onlineUsers: filtered });
+      }
+    });
+
+    socket.on('connect_error', () => {
+      if (get().isSocketConnected) {
+        set({ isSocketConnected: false });
       }
     });
 
@@ -569,7 +592,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ isSocketConnected: false });
       try {
         const { useChatStore } = require('./useChatStore');
-        useChatStore.setState({ typingUsers: {}, isTyping: false });
+        useChatStore.setState({
+          typingUsers: {},
+          typingActivityByUser: {},
+          isTyping: false,
+          typingActivity: null,
+        });
       } catch {
         // ignore
       }
@@ -581,7 +609,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }, 4500);
     });
 
-    const probeOrReconnectSocket = () => {
+    const probeOrReconnectSocket = (fullSync: boolean) => {
       const { authUser: currentUser, socket: activeSocket, connectSocket: ensureConnect } = get();
       if (!currentUser) return;
       if (!activeSocket) {
@@ -589,20 +617,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         return;
       }
       if (!activeSocket.connected) {
+        if (get().isSocketConnected) {
+          set({ isSocketConnected: false });
+        }
         activeSocket.connect();
         return;
       }
 
-      // Detect silent half-open CGNAT / cellular tower-handoff sockets quickly
+      // Lightweight heartbeat probe to catch silent CGNAT / WiFi->5G half-open sockets.
+      // When healthy on the periodic timer, do ZERO HTTP/AsyncStorage polling!
       activeSocket.timeout(2500).emit('heartbeat', (err: any) => {
         if (err) {
+          set({ isSocketConnected: false });
           try {
             activeSocket.disconnect();
           } catch {
             // ignore
           }
           activeSocket.connect();
-        } else {
+        } else if (fullSync) {
           activeSocket.emit('requestOnlineUsers');
           syncChatStateOnActiveOrConnect();
         }
@@ -612,9 +645,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     if (!heartbeatWatchdogTimer) {
       heartbeatWatchdogTimer = setInterval(() => {
         if (AppState.currentState === 'active') {
-          probeOrReconnectSocket();
+          probeOrReconnectSocket(false);
         }
-      }, 15000);
+      }, 12000);
     }
 
     if (!appStateSubscription) {
@@ -623,13 +656,17 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const wasBackground = lastAppState !== 'active';
         lastAppState = nextState;
         if (!wasBackground || nextState !== 'active') return;
-        probeOrReconnectSocket();
+        probeOrReconnectSocket(true);
       });
     }
   },
 
   disConnectSocket: () => {
     clearSocketTimers();
+    if (appStateSubscription) {
+      appStateSubscription.remove();
+      appStateSubscription = null;
+    }
     if (get().socket) {
       get().socket?.disconnect();
     }

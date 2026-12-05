@@ -6,13 +6,14 @@ import cors from 'cors';
 
 import path from 'path';
 
+import mongoose from 'mongoose';
 import { connectDB } from './lib/db.js';
 import authRoutes from './routes/auth.route.js';
 import messageRoutes from './routes/message.route.js';
 import friendsRoute from './routes/friends.route.js';
 import livekitRoutes from './routes/livekit.route.js';
 import appRoutes from './routes/app.route.js';
-import { app, server } from './lib/socket.js';
+import { app, io, server } from './lib/socket.js';
 
 
 dotenv.config();
@@ -32,6 +33,8 @@ const allowedOrigins = [
   process.env.CLIENT_URL,
 ].filter(Boolean);
 
+const RAILWAY_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.railway\.app$/i;
+
 app.use(cors({
   origin: (origin, callback) => {
     // allow non-browser requests (mobile native, curl, postman)
@@ -41,7 +44,7 @@ app.use(cors({
       origin.startsWith('http://localhost:') ||
       origin.startsWith('http://127.0.0.1:') ||
       origin.startsWith('http://192.168.') ||
-      origin.includes('railway.app')
+      RAILWAY_ORIGIN_RE.test(origin)
     ) {
       return callback(null, true);
     }
@@ -65,12 +68,35 @@ if (process.env.NODE_ENV === "production") {
 }
 
 
-try {
-  server.listen(PORT, () =>{
-    console.log('Server running on port:' + PORT);
-    connectDB();
-})
-
-} catch (error) {
-  console.error("Failed to start server:", error);
+async function bootstrap() {
+  try {
+    await connectDB();
+    server.listen(PORT, () => {
+      console.log('Server running on port:' + PORT);
+    });
+  } catch (error) {
+    console.error("Failed to start server:", error);
+    process.exit(1);
+  }
 }
+
+let isShuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`Received ${signal}, shutting down gracefully...`);
+  try {
+    await new Promise((resolve) => io.close(() => resolve()));
+    await new Promise((resolve) => server.close(() => resolve()));
+    await mongoose.connection.close();
+  } catch {
+    // ignore shutdown cleanup errors
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+bootstrap();

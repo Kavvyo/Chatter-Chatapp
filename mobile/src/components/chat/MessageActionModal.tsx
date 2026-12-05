@@ -14,7 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import * as Clipboard from 'expo-clipboard';
 import { Image } from 'expo-image';
-import { Copy, CornerUpLeft, Mic, Pencil, Sticker, Trash2 } from 'lucide-react-native';
+import { Copy, CornerUpLeft, Mic, Pencil, RotateCcw, Sticker, Trash2 } from 'lucide-react-native';
 import { useChatStore, type Message } from '../../store/useChatStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -52,9 +52,13 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
   onClose,
 }) => {
   const insets = useSafeAreaInsets();
-  const { theme } = useThemeStore();
-  const { showAlert, showToast } = useToastStore();
-  const { setEditingMessage, setReplyingToMessage, deleteMessage } = useChatStore();
+  const theme = useThemeStore((s) => s.theme);
+  const showAlert = useToastStore((s) => s.showAlert);
+  const showToast = useToastStore((s) => s.showToast);
+  const setEditingMessage = useChatStore((s) => s.setEditingMessage);
+  const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
+  const retryMessage = useChatStore((s) => s.retryMessage);
+  const deleteMessage = useChatStore((s) => s.deleteMessage);
 
   const backdropOpacity = useRef(new Animated.Value(0)).current;
   const menuScale = useRef(new Animated.Value(0.92)).current;
@@ -117,6 +121,18 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
     Icon: React.ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
     onPress: () => void;
   }> = [];
+
+  if (isSender && message.status === 'failed') {
+    actions.push({
+      key: 'retry',
+      label: 'Retry Send',
+      Icon: RotateCcw,
+      onPress: () => {
+        onClose();
+        retryMessage(message.localId || message._id, peerId);
+      },
+    });
+  }
 
   if (!message._id.startsWith('temp_')) {
     actions.push({

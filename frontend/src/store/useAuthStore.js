@@ -13,6 +13,31 @@ const BASE_URL = import.meta.env.MODE === "development" ? "http://localhost:5001
 let webPresenceListenersBound = false;
 let webDisconnectGraceTimer = null;
 
+function sameStringArray(a, b) {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+function syncWebChatStateOnConnectOrWake() {
+    try {
+        const chatState = useChatStore.getState();
+        chatState.flushPendingMessages();
+        chatState.fetchUnreadCounts({ silent: true });
+        if (chatState.selectedUser?._id) {
+            chatState.getMessages(chatState.selectedUser._id, { silent: true });
+            if (typeof document === "undefined" || document.visibilityState === "visible") {
+                chatState.markMessageAsRead(chatState.selectedUser._id);
+            }
+        }
+    } catch {
+        // ignore
+    }
+}
+
 export const useAuthStore = create((set, get) => ({
     authUser: null,
     blockedPeerIds: [],
@@ -91,11 +116,9 @@ export const useAuthStore = create((set, get) => ({
         set({isSigningUp: true});
         try {
             await axiosInstanace.post("/auth/signup", data);
-            // set({authUser: res.data});
             await get().checkAuth();
-            get().connectSocket();
         } catch (error) {
-            toast.error(error.response.data.message);
+            toast.error(error?.response?.data?.message || "Signup failed");
         }
         finally{
             set({isSigningUp: false});
@@ -106,12 +129,10 @@ export const useAuthStore = create((set, get) => ({
         set({isLoggingIn:true})
         try {
             await axiosInstanace.post("/auth/login", data);
-            // set({authUser: res.data});
             await get().checkAuth();
             toast.success("Logged in successfully");
-            get().connectSocket();
         } catch (error) {
-            toast.error(error.response.data.message);
+            toast.error(error?.response?.data?.message || "Login failed");
         }
         finally{
             set({isLoggingIn: false});
@@ -119,17 +140,16 @@ export const useAuthStore = create((set, get) => ({
     },
 
     logOut: async () => {
+        const prevUserId = get().authUser?._id;
         try {
-            
             await axiosInstanace.post("/auth/logout");
-            set({authUser: null, blockedPeerIds: []});
-            toast.success("Logged out successfully");
-            get().disConnectSocket();
-            
-            useChatStore.persist.clearStorage();
-
         } catch (error) {
-            toast.error(error.response.data.message);
+            toast.error(error?.response?.data?.message || "Failed to log out");
+        } finally {
+            set({ authUser: null, blockedPeerIds: [], onlineUsers: [], lastSeenMap: {} });
+            get().disConnectSocket();
+            useChatStore.getState().reset(prevUserId);
+            toast.success("Logged out successfully");
         }
     },
 
@@ -172,22 +192,27 @@ export const useAuthStore = create((set, get) => ({
         }
 
         const socket = io(BASE_URL, {
+            withCredentials: true,
+            auth: {
+                platform: "web",
+            },
             query: {
                 userId: authUser._id,
+                platform: "web",
             },
             transports: ["websocket", "polling"],
-            timeout: 20000,
+            timeout: 15000,
             reconnection: true,
-            reconnectionDelay: 500,
-            reconnectionDelayMax: 4000,
+            reconnectionDelay: 250,
+            reconnectionDelayMax: 3000,
         });
 
-        
         set({socket: socket, isSocketConnected: socket.connected});
-        
+
         // Immediately bind call socket listeners & hydrate local IndexedDB stickers
         useStickerStore.getState().hydrateStickers();
         useCallStore.getState().initializeSocketListeners(socket);
+
         socket.on("connect", () => {
             if (webDisconnectGraceTimer) {
                 clearTimeout(webDisconnectGraceTimer);
@@ -198,18 +223,29 @@ export const useAuthStore = create((set, get) => ({
             if (typeof socket.hasListeners === "function" && socket.hasListeners("newSticker")) {
                 socket.emit("syncPendingStickers");
             }
+            if (typeof socket.hasListeners === "function" && socket.hasListeners("newVoiceMessage")) {
+                socket.emit("syncPendingVoices");
+            }
             useCallStore.getState().initializeSocketListeners(socket);
             useChatStore.getState().flushStickerOutbox(get().onlineUsers);
+            syncWebChatStateOnConnectOrWake();
+        });
+
+        socket.on("connect_error", () => {
+            if (get().isSocketConnected) {
+                set({ isSocketConnected: false });
+            }
         });
 
         socket.on("disconnect", () => {
             set({ isSocketConnected: false });
+            useChatStore.setState({ typingUsers: {}, typingActivityByUser: {} });
             if (webDisconnectGraceTimer) clearTimeout(webDisconnectGraceTimer);
             webDisconnectGraceTimer = setTimeout(() => {
                 if (!get().isSocketConnected) {
                     set({ onlineUsers: [] });
                 }
-            }, 4500);
+            }, 2000);
         });
 
         socket.on("getOnlineUsers", (userIds) => {
@@ -217,8 +253,9 @@ export const useAuthStore = create((set, get) => ({
             const normalized = (Array.isArray(userIds) ? userIds.map(String) : []).filter(
                 (id) => !blockedSet.has(id)
             );
-            set({onlineUsers: normalized});
-            useChatStore.getState().flushStickerOutbox(normalized);
+            if (!sameStringArray(get().onlineUsers, normalized)) {
+                set({ onlineUsers: normalized });
+            }
         });
 
         socket.on("userBlocked", ({ peerId } = {}) => {
@@ -318,6 +355,7 @@ export const useAuthStore = create((set, get) => ({
                 }
                 activeSocket.timeout(2500).emit("heartbeat", (err) => {
                     if (err) {
+                        set({ isSocketConnected: false });
                         try {
                             activeSocket.disconnect();
                         } catch {
@@ -326,10 +364,21 @@ export const useAuthStore = create((set, get) => ({
                         activeSocket.connect();
                     } else {
                         activeSocket.emit("requestOnlineUsers");
+                        syncWebChatStateOnConnectOrWake();
                     }
                 });
             };
             window.addEventListener("online", probeSocket);
+            window.addEventListener("offline", () => {
+                set({ isSocketConnected: false });
+                useChatStore.setState({ typingUsers: {}, typingActivityByUser: {} });
+                if (webDisconnectGraceTimer) clearTimeout(webDisconnectGraceTimer);
+                webDisconnectGraceTimer = setTimeout(() => {
+                    if (!get().isSocketConnected) {
+                        set({ onlineUsers: [] });
+                    }
+                }, 1500);
+            });
             document.addEventListener("visibilitychange", () => {
                 if (document.visibilityState === "visible") probeSocket();
             });

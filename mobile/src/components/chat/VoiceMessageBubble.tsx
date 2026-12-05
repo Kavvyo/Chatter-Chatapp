@@ -33,6 +33,8 @@ interface VoiceMessageBubbleProps {
   message: Message;
   isSender: boolean;
   peerId: string;
+  peerName?: string;
+  onPressReplyQuote?: (messageId: string) => void;
   onLongPress?: () => void;
 }
 
@@ -42,33 +44,39 @@ function formatMessageTime(dateString: string) {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
 }
 
-export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
+export const VoiceMessageBubble = React.memo<VoiceMessageBubbleProps>(({
   message,
   isSender,
   peerId,
+  peerName,
+  onPressReplyQuote,
   onLongPress,
 }) => {
-  const { theme } = useThemeStore();
-  const { showAlert, showToast } = useToastStore();
-  const {
-    activeMessageId,
-    isPlaying,
-    positionMs,
-    durationMs: playerDurationMs,
-    speed,
-    togglePlay,
-    seekTo,
-    cycleSpeed,
-  } = useVoicePlayerStore();
+  const theme = useThemeStore((s) => s.theme);
+  const showAlert = useToastStore((s) => s.showAlert);
+  const showToast = useToastStore((s) => s.showToast);
+
+  // Granular selectors: ONLY the currently playing voice bubble subscribes to 11Hz positionMs ticks!
+  const isActive = useVoicePlayerStore((s) => s.activeMessageId === message._id);
+  const playingThis = useVoicePlayerStore(
+    (s) => s.activeMessageId === message._id && s.isPlaying
+  );
+  const currentPosMs = useVoicePlayerStore((s) =>
+    s.activeMessageId === message._id ? s.positionMs : 0
+  );
+  const playerDurationMs = useVoicePlayerStore((s) =>
+    s.activeMessageId === message._id ? s.durationMs : 0
+  );
+  const speed = useVoicePlayerStore((s) => s.speed);
+  const togglePlay = useVoicePlayerStore((s) => s.togglePlay);
+  const seekTo = useVoicePlayerStore((s) => s.seekTo);
+  const cycleSpeed = useVoicePlayerStore((s) => s.cycleSpeed);
 
   const [waveWidth, setWaveWidth] = useState(0);
   const [retrying, setRetrying] = useState(false);
 
-  const isActive = activeMessageId === message._id;
-  const playingThis = isActive && isPlaying;
   const totalMs =
     (isActive && playerDurationMs > 0 ? playerDurationMs : message.voiceDurationMs) || 0;
-  const currentPosMs = isActive ? positionMs : 0;
   const progress = totalMs > 0 ? Math.max(0, Math.min(1, currentPosMs / totalMs)) : 0;
 
   const bars = useMemo(() => {
@@ -80,7 +88,11 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
   }, [message.voiceWaveform]);
 
   const localUri = message.voiceUri || message._id;
-  const fileAvailable = hasLocalVoiceFile(localUri);
+  const fileAvailable = useMemo(
+    () => hasLocalVoiceFile(localUri),
+    [localUri, message.voiceStatus]
+  );
+  const formattedTime = useMemo(() => formatMessageTime(message.createdAt), [message.createdAt]);
   const isUploading = message.voiceStatus === 'uploading';
   const isQueued = message.voiceStatus === 'queued';
   const isExpired = message.voiceStatus === 'expired';
@@ -100,8 +112,8 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
   const idleBarColor = isSender ? theme.primaryContent + '52' : theme.baseContentMuted + '55';
 
   const handlePressPlay = () => {
-    if (isUploading) return;
     if (!fileAvailable) {
+      if (isUploading) return;
       showToast('Audio file is no longer on this device', 'info');
       return;
     }
@@ -181,9 +193,26 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
   };
 
   const durationLabel =
-    isActive && (isPlaying || currentPosMs > 0)
+    isActive && (playingThis || currentPosMs > 0)
       ? formatVoiceDuration(currentPosMs)
       : formatVoiceDuration(totalMs);
+
+  const replyTo = message.replyTo?.messageId ? message.replyTo : null;
+  const currentUserId = isSender ? message.senderId : message.receiverId;
+  const replySenderLabel = replyTo
+    ? replyTo.senderId === currentUserId
+      ? 'You'
+      : replyTo.senderName || peerName || 'User'
+    : '';
+  const replyPreviewText = replyTo
+    ? replyTo.isVoice
+      ? 'Voice message'
+      : replyTo.isSticker
+      ? 'Sticker'
+      : replyTo.hasImage && !replyTo.text
+      ? 'Photo'
+      : replyTo.text || 'Message'
+    : '';
 
   return (
     <Pressable
@@ -195,14 +224,58 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
         { backgroundColor: bubbleBg },
       ]}
     >
+      {replyTo && (
+        <TouchableOpacity
+          activeOpacity={0.76}
+          onPress={() => onPressReplyQuote?.(replyTo.messageId)}
+          style={[
+            styles.replyQuoteBox,
+            {
+              backgroundColor: isSender
+                ? 'rgba(0,0,0,0.16)'
+                : theme.isDark
+                ? 'rgba(255,255,255,0.07)'
+                : 'rgba(15,23,42,0.06)',
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.replyQuoteBar,
+              { backgroundColor: isSender ? theme.primaryContent : theme.primary },
+            ]}
+          />
+          <View style={styles.replyQuoteBody}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.replyQuoteSender,
+                { color: isSender ? theme.primaryContent : theme.primary },
+              ]}
+            >
+              {replySenderLabel}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.replyQuoteText,
+                { color: isSender ? theme.primaryContent + 'd4' : theme.baseContentMuted },
+              ]}
+            >
+              {replyPreviewText}
+            </Text>
+          </View>
+        </TouchableOpacity>
+      )}
+
       <View style={styles.mainRow}>
         <TouchableOpacity
           activeOpacity={0.78}
           onPress={handlePressPlay}
-          disabled={isUploading}
+          disabled={!fileAvailable && isUploading}
           style={[styles.playBtn, { backgroundColor: playBtnBg }]}
         >
-          {isUploading ? (
+          {isUploading && !fileAvailable ? (
             <ActivityIndicator size="small" color={playBtnIconColor} />
           ) : playingThis ? (
             <Pause size={18} color={playBtnIconColor} fill={playBtnIconColor} />
@@ -271,7 +344,7 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
 
             <View style={styles.metaRight}>
               <Text style={[styles.timeText, { color: mutedFg }]}>
-                {formatMessageTime(message.createdAt)}
+                {formattedTime}
               </Text>
               {isSender && (
                 <View style={styles.receipt}>
@@ -280,7 +353,7 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
                   ) : isUploading || isQueued ? (
                     <Clock size={11} color={mutedFg} />
                   ) : message.read ? (
-                    <CheckCheck size={13} color={fgColor} />
+                    <CheckCheck size={13} color="#38bdf8" />
                   ) : message.delivered ? (
                     <CheckCheck size={13} color={mutedFg} />
                   ) : (
@@ -341,7 +414,7 @@ export const VoiceMessageBubble: React.FC<VoiceMessageBubbleProps> = ({
       )}
     </Pressable>
   );
-};
+});
 
 const styles = StyleSheet.create({
   bubble: {
@@ -362,6 +435,28 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+  },
+  replyQuoteBox: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    borderRadius: 9,
+    overflow: 'hidden',
+  },
+  replyQuoteBar: {
+    width: 3,
+  },
+  replyQuoteBody: {
+    flex: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    gap: 1,
+  },
+  replyQuoteSender: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  replyQuoteText: {
+    fontSize: 11.5,
   },
   playBtn: {
     width: 40,

@@ -6,9 +6,18 @@ import { useAuthStore } from "../store/useAuthStore";
 import { useFriendsStore } from "../store/useFriendsStore";
 
 function Sidebar() {
-  const {getUsers, selectedUser, setSelectedUser, unreadCounts} = useChatStore();
-  const {onlineUsers, blockedPeerIds} = useAuthStore();
-  const {friends, getFriends, isFriendsLoading} = useFriendsStore();
+  const getUsers = useChatStore((s) => s.getUsers);
+  const selectedUser = useChatStore((s) => s.selectedUser);
+  const setSelectedUser = useChatStore((s) => s.setSelectedUser);
+  const unreadCounts = useChatStore((s) => s.unreadCounts);
+  const typingUsers = useChatStore((s) => s.typingUsers);
+  const typingActivityByUser = useChatStore((s) => s.typingActivityByUser);
+  const onlineUsers = useAuthStore((s) => s.onlineUsers);
+  const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
+  const isSocketConnected = useAuthStore((s) => s.isSocketConnected);
+  const friends = useFriendsStore((s) => s.friends);
+  const getFriends = useFriendsStore((s) => s.getFriends);
+  const isFriendsLoading = useFriendsStore((s) => s.isFriendsLoading);
   const [showOnlineOnly, setShowOnlineOnly] = useState(false);
 
   useEffect(() => {
@@ -19,7 +28,7 @@ function Sidebar() {
   const blockedSet = new Set(blockedPeerIds || []);
   const visibleFriends = friends.filter((user) => !blockedSet.has(user._id?.toString()));
   const filterdUsers = showOnlineOnly
-    ? visibleFriends.filter((user) => onlineUsers.includes(user._id))
+    ? visibleFriends.filter((user) => isSocketConnected && onlineUsers.includes(user._id))
     : visibleFriends;
  
 
@@ -46,7 +55,12 @@ function Sidebar() {
       </div>
 
       <div className="overflow-y-auto w-full py-3 ">
-        {filterdUsers.map((user) => (
+        {filterdUsers.map((user) => {
+          const isOnline = isSocketConnected && onlineUsers.includes(user._id);
+          const isPeerTyping = Boolean(isSocketConnected && typingUsers?.[user._id]);
+          const peerActivity = typingActivityByUser?.[user._id];
+
+          return (
           <button
             key={user._id}
             onClick={() => setSelectedUser(user)}
@@ -62,7 +76,7 @@ function Sidebar() {
                 alt={user.name}
                 className="size-12 object-cover rounded-full"
               />
-               {onlineUsers.includes(user._id) && (
+               {isOnline && (
                 <span
                   className="absolute bottom-0 right-0 size-3 bg-green-500 
                   rounded-full ring-2 ring-zinc-900"
@@ -72,12 +86,18 @@ function Sidebar() {
               
             </div>
 
-            {/* User info - only visible on larger screens */}
-            <div className=" text-left px-1">
+            {/* User info */}
+            <div className="text-left px-1 min-w-0 pr-10">
               <div className="font-medium truncate">{user.fullName}</div>
-              <div className="text-sm text-zinc-400">
-                {onlineUsers.includes(user._id) ? "Online" : "Offline"}
-              </div>
+              {isPeerTyping ? (
+                <div className="text-sm text-emerald-500 font-medium italic truncate">
+                  {peerActivity === "recording" ? "recording audio..." : "typing..."}
+                </div>
+              ) : (
+                <div className="text-sm text-zinc-400">
+                  {isOnline ? "Online" : "Offline"}
+                </div>
+              )}
             </div>
 
             {unreadCounts[user._id] > 0 &&(
@@ -89,9 +109,10 @@ function Sidebar() {
             )}
 
           </button>
-        ))}
+          );
+        })}
 
-        {showOnlineOnly && onlineUsers.length === 0 && (
+        {showOnlineOnly && filterdUsers.length === 0 && (
           <div className="text-center text-zinc-500 py-4">No online Friends</div>
         )}
 

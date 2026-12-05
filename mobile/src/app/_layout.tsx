@@ -43,19 +43,21 @@ import { GoogleKeepNotesApp } from '../components/notes/GoogleKeepNotesApp';
 import { useUpdateStore } from '../store/useUpdateStore';
 
 export default function RootLayout() {
-  const { authUser, isCheckingAuth, checkAuth, socket } = useAuthStore();
-  const { theme, loadTheme } = useThemeStore();
-  const {
-    biometricsEnabled,
-    autoClearChatsOnClose,
-    appPreset,
-    notesVaultUnlocked,
-    isLoaded: isPrivacyLoaded,
-    peerScreenshotPrivacy,
-    loadPrivacy,
-    unlockNotesToChatter,
-    lockToNotesDisguise,
-  } = usePrivacyStore();
+  const authUser = useAuthStore((s) => s.authUser);
+  const isCheckingAuth = useAuthStore((s) => s.isCheckingAuth);
+  const checkAuth = useAuthStore((s) => s.checkAuth);
+  const socket = useAuthStore((s) => s.socket);
+  const theme = useThemeStore((s) => s.theme);
+  const loadTheme = useThemeStore((s) => s.loadTheme);
+  const biometricsEnabled = usePrivacyStore((s) => s.biometricsEnabled);
+  const autoClearChatsOnClose = usePrivacyStore((s) => s.autoClearChatsOnClose);
+  const appPreset = usePrivacyStore((s) => s.appPreset);
+  const notesVaultUnlocked = usePrivacyStore((s) => s.notesVaultUnlocked);
+  const isPrivacyLoaded = usePrivacyStore((s) => s.isLoaded);
+  const peerScreenshotPrivacy = usePrivacyStore((s) => s.peerScreenshotPrivacy);
+  const loadPrivacy = usePrivacyStore((s) => s.loadPrivacy);
+  const unlockNotesToChatter = usePrivacyStore((s) => s.unlockNotesToChatter);
+  const lockToNotesDisguise = usePrivacyStore((s) => s.lockToNotesDisguise);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const didInitBiometricRef = useRef(false);
   const backgroundedAtRef = useRef<number | null>(null);
@@ -68,14 +70,14 @@ export default function RootLayout() {
   const callPeerUser = useCallStore((s) => s.targetUser);
   const callPeerId = useCallStore((s) => s.targetUser?._id || s.caller);
   const chatPeerUser = useChatStore((s) => s.selectedUser);
-  const {
-    initializeSocketListeners,
-    uninitializeSocketListeners,
-    receivePushCall,
-    rejectCall,
-  } = useCallStore();
-  const { subscribeToMessages, unSubscribeFromMessages } = useChatStore();
-  const { subscribeToFriendReqests, unSubscribeFromFriendReqests } = useFriendsStore();
+  const initializeSocketListeners = useCallStore((s) => s.initializeSocketListeners);
+  const uninitializeSocketListeners = useCallStore((s) => s.uninitializeSocketListeners);
+  const receivePushCall = useCallStore((s) => s.receivePushCall);
+  const rejectCall = useCallStore((s) => s.rejectCall);
+  const subscribeToMessages = useChatStore((s) => s.subscribeToMessages);
+  const unSubscribeFromMessages = useChatStore((s) => s.unSubscribeFromMessages);
+  const subscribeToFriendReqests = useFriendsStore((s) => s.subscribeToFriendReqests);
+  const unSubscribeFromFriendReqests = useFriendsStore((s) => s.unSubscribeFromFriendReqests);
   const segments = useSegments();
   const router = useRouter();
 

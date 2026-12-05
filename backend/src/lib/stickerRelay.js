@@ -2,9 +2,43 @@ import cloudinary from "./cloudinary.js";
 import PendingSticker from "../models/pendingSticker.model.js";
 import { checkAreFriends } from "./friendshipCache.js";
 import { getBlockedPeerIdsForUser, isBlockedBetween } from "./block.helper.js";
+import { sanitizeReplyTo } from "./messageService.js";
 
 // Base64 expansion adds ~33%, so 2.6M chars covers up to ~1.9 MB binary stickers cleanly.
 export const MAX_STICKER_BASE64_CHARS = 2_600_000;
+
+// Fast L1 idempotency cache for concurrent WS + HTTP sticker retries
+const recentStickerIds = new Map(); // messageId -> expiresAtMs
+const recentlyAckedStickerIds = new Set(); // guards fast-LAN ACK beating parallel MongoDB upsert
+const STICKER_IDEMPOTENCY_TTL_MS = 2 * 60 * 1000;
+
+function markStickerRecentlyAcked(messageId) {
+  if (!messageId) return;
+  const id = messageId.toString();
+  recentlyAckedStickerIds.add(id);
+  setTimeout(() => recentlyAckedStickerIds.delete(id), 15000);
+}
+
+function rememberStickerId(messageId) {
+  if (!messageId) return;
+  if (recentStickerIds.size > 2500) {
+    const now = Date.now();
+    for (const [k, exp] of recentStickerIds.entries()) {
+      if (exp <= now) recentStickerIds.delete(k);
+    }
+  }
+  recentStickerIds.set(messageId, Date.now() + STICKER_IDEMPOTENCY_TTL_MS);
+}
+
+function isRecentStickerId(messageId) {
+  const exp = recentStickerIds.get(messageId);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    recentStickerIds.delete(messageId);
+    return false;
+  }
+  return true;
+}
 
 async function destroyCloudinarySticker(publicId) {
   if (!publicId) return;
@@ -23,8 +57,10 @@ async function destroyCloudinarySticker(publicId) {
  */
 export async function acknowledgePendingSticker(messageId) {
   if (!messageId) return;
+  const cleanId = messageId.toString();
+  markStickerRecentlyAcked(cleanId);
   try {
-    const doc = await PendingSticker.findOneAndDelete({ messageId: messageId.toString() }).lean();
+    const doc = await PendingSticker.findOneAndDelete({ messageId: cleanId }).lean();
     if (doc?.cloudinaryPublicId) {
       await destroyCloudinarySticker(doc.cloudinaryPublicId);
     }
@@ -93,8 +129,11 @@ export async function cleanupPendingStickersForUser(userId, beforeDate = null) {
 }
 
 /**
- * Relays a sticker immediately over P2P when recipient is connected, or queues directly
- * in MongoDB PendingSticker (zero blocking Cloudinary upload!) until delivered/seen.
+ * Durable-first store-and-forward sticker relay (identical trust model to text messages):
+ * 1) Persists idempotently to PendingSticker BEFORE ACKing (so half-open sockets or
+ *    Web/Mobile handoffs NEVER silently drop a sticker).
+ * 2) Immediately pushes over Socket.IO if recipient is online; PendingSticker is deleted
+ *    the millisecond the recipient emits `stickerDelivered` (real double-tick ACK!).
  */
 export async function relayOrQueueSticker({
   senderId,
@@ -105,6 +144,7 @@ export async function relayOrQueueSticker({
   width = 512,
   height = 512,
   dataBase64,
+  replyTo = null,
   createdAt,
   expiresAt = null,
   io,
@@ -121,22 +161,26 @@ export async function relayOrQueueSticker({
 
   const fromId = senderId.toString();
   const toId = targetId.toString();
+  const cleanId = messageId.toString();
+  const cleanHash = stickerHash.toString();
+  const hasBase64 = typeof dataBase64 === "string" && dataBase64.length > 0;
 
-  if (await isBlockedBetween(fromId, toId)) {
-    return { status: 403, ok: false, message: "This user is unavailable." };
+  const [blocked, areFriends] = await Promise.all([
+    isBlockedBetween(fromId, toId),
+    checkAreFriends(fromId, toId),
+  ]);
+
+  if (blocked) {
+    return { status: 403, ok: false, blocked: true, message: "This user is unavailable." };
   }
-
-  const areFriends = await checkAreFriends(fromId, toId);
   if (!areFriends) {
     return { status: 403, ok: false, message: "You must be friends to send stickers." };
   }
 
   const createdIso = createdAt || new Date().toISOString();
-  const cleanId = messageId.toString();
-  const cleanHash = stickerHash.toString();
-  const hasBase64 = typeof dataBase64 === "string" && dataBase64.length > 0;
   const expiresDate = expiresAt ? new Date(expiresAt) : null;
   const expiresIso = expiresDate ? expiresDate.toISOString() : null;
+  const cleanReplyTo = sanitizeReplyTo(replyTo);
 
   const wireSticker = {
     _id: cleanId,
@@ -148,31 +192,13 @@ export async function relayOrQueueSticker({
     width: width || 512,
     height: height || 512,
     ...(hasBase64 ? { dataBase64 } : {}),
+    ...(cleanReplyTo ? { replyTo: cleanReplyTo } : {}),
     ...(expiresIso ? { expiresAt: expiresIso } : {}),
     createdAt: createdIso,
   };
 
-  if (excludeSenderSocket) {
-    excludeSenderSocket.to(fromId).emit("newSticker", wireSticker);
-  } else {
-    io.to(fromId).emit("newSticker", wireSticker);
-  }
-
-  if (isTargetOnline) {
-    io.to(toId).emit("newSticker", wireSticker);
-    return {
-      status: 200,
-      ok: true,
-      delivered: true,
-      serverQueued: false,
-      offline: false,
-      messageId: cleanId,
-      ...(expiresIso ? { expiresAt: expiresIso } : {}),
-    };
-  }
-
-  // Queue inline directly in PendingSticker (background persistence avoids Cloudinary upload & download round-trips)
-  PendingSticker.updateOne(
+  // Start durable MongoDB upsert immediately
+  const upsertPromise = PendingSticker.updateOne(
     { messageId: cleanId },
     {
       $setOnInsert: {
@@ -186,21 +212,62 @@ export async function relayOrQueueSticker({
         dataBase64: hasBase64 ? dataBase64 : null,
         stickerUrl: null,
         cloudinaryPublicId: null,
+        replyTo: cleanReplyTo,
         expiresAt: expiresDate,
         clientCreatedAt: createdIso,
       },
     },
     { upsert: true }
-  ).catch((err) => {
-    console.warn("Failed to queue offline pending sticker:", err?.message || err);
-  });
+  );
+
+  // Low-latency WhatsApp relay: push immediately in RAM (~15-25ms) to online peers IN PARALLEL
+  // with MongoDB persist, while still awaiting DB commit before ACKing the sender!
+  const alreadySentRecently = isRecentStickerId(cleanId);
+  rememberStickerId(cleanId);
+
+  let emittedOptimistically = false;
+  if (!alreadySentRecently) {
+    emittedOptimistically = true;
+    if (excludeSenderSocket) {
+      excludeSenderSocket.to(fromId).emit("newSticker", wireSticker);
+    } else if (io) {
+      io.to(fromId).emit("newSticker", wireSticker);
+    }
+    if (isTargetOnline && io) {
+      io.to(toId).emit("newSticker", wireSticker);
+    }
+  }
+
+  const upsertRes = await upsertPromise;
+  const insertedNow = Boolean(upsertRes.upsertedCount > 0);
+  let hydratedMissingBytes = false;
+  if (!insertedNow && hasBase64) {
+    // Support peer `requestSticker` retry hydrating bytes for a hash-only row
+    const hydrateRes = await PendingSticker.updateOne(
+      { messageId: cleanId, dataBase64: null },
+      { $set: { dataBase64 } }
+    );
+    hydratedMissingBytes = Boolean(hydrateRes.modifiedCount > 0);
+    if (hydratedMissingBytes && !emittedOptimistically && isTargetOnline && io) {
+      io.to(toId).emit("newSticker", wireSticker);
+    }
+  }
+
+  // If ultra-fast recipient ACKed `stickerDelivered` BEFORE the parallel upsert finished, clean up immediately!
+  if (recentlyAckedStickerIds.has(cleanId)) {
+    PendingSticker.deleteOne({ messageId: cleanId }).catch(() => {});
+  }
+
+  const isDuplicate = !insertedNow && !hydratedMissingBytes && alreadySentRecently;
 
   return {
     status: 200,
     ok: true,
+    // Never lie with delivered:true before recipient confirms local save via `stickerDelivered`
     delivered: false,
     serverQueued: true,
-    offline: true,
+    deduplicated: isDuplicate,
+    offline: !isTargetOnline,
     messageId: cleanId,
     ...(expiresIso ? { expiresAt: expiresIso } : {}),
   };
@@ -221,7 +288,6 @@ export async function flushPendingStickersForUser(userId, io) {
 
     const nowMs = Date.now();
     const expiredIds = [];
-    const idsWithoutCloudinary = [];
 
     for (const item of queued) {
       if (blockedSet.has(item.from?.toString())) continue;
@@ -245,18 +311,15 @@ export async function flushPendingStickersForUser(userId, io) {
         height: item.height || 512,
         ...(item.stickerUrl ? { stickerUrl: item.stickerUrl } : {}),
         ...(item.dataBase64 ? { dataBase64: item.dataBase64 } : {}),
+        ...(item.replyTo?.messageId ? { replyTo: item.replyTo } : {}),
         ...(expIso ? { expiresAt: expIso } : {}),
         createdAt: item.clientCreatedAt || item.createdAt?.toISOString() || new Date().toISOString(),
       });
-
-      if (!item.cloudinaryPublicId) {
-        idsWithoutCloudinary.push(item._id);
-      }
     }
 
-    const toDelete = [...expiredIds, ...idsWithoutCloudinary];
-    if (toDelete.length > 0) {
-      await PendingSticker.deleteMany({ _id: { $in: toDelete } });
+    // Only delete expired stickers on flush; delivered rows are deleted upon recipient `stickerDelivered` ACK
+    if (expiredIds.length > 0) {
+      await PendingSticker.deleteMany({ _id: { $in: expiredIds } });
     }
   } catch (err) {
     console.warn("Failed to flush pending stickers for user:", err?.message || err);

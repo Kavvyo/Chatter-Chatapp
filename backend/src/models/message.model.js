@@ -12,6 +12,18 @@ const messageSchema = new mongoose.Schema(
             ref: "User",
             required: true
         },
+        participantsKey: {
+            type: String,
+            default: null,
+        },
+        seq: {
+            type: Number,
+            default: 0,
+        },
+        localId: {
+            type: String,
+            default: null,
+        },
         text: {
             type: String
         },
@@ -58,6 +70,14 @@ const messageSchema = new mongoose.Schema(
 
 messageSchema.index({ senderId: 1, receiverId: 1, createdAt: 1 });
 messageSchema.index({ receiverId: 1, senderId: 1, createdAt: 1 });
+messageSchema.index({ participantsKey: 1, seq: 1 });
+messageSchema.index({ participantsKey: 1, updatedAt: 1 });
+messageSchema.index(
+    { senderId: 1, localId: 1 },
+    { unique: true, partialFilterExpression: { localId: { $type: "string" } } }
+);
+messageSchema.index({ senderId: 1, receiverId: 1, read: 1 });
+messageSchema.index({ receiverId: 1, senderId: 1, delivered: 1 });
 messageSchema.index({ receiverId: 1, read: 1 });
 messageSchema.index({ receiverId: 1, delivered: 1 });
 messageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });

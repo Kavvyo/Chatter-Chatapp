@@ -19,9 +19,14 @@ import VideoCall from './components/VideoCall';
 
 const App = () => {
 
-  const {authUser, checkAuth, isCheckingAuth, socket} = useAuthStore();
-  const {theme} = useThemeStore();
-  const {initializeSocketListeners, uninitializeSocketListeners, callActive} = useCallStore();
+  const authUser = useAuthStore((s) => s.authUser);
+  const checkAuth = useAuthStore((s) => s.checkAuth);
+  const isCheckingAuth = useAuthStore((s) => s.isCheckingAuth);
+  const socket = useAuthStore((s) => s.socket);
+  const theme = useThemeStore((s) => s.theme);
+  const initializeSocketListeners = useCallStore((s) => s.initializeSocketListeners);
+  const uninitializeSocketListeners = useCallStore((s) => s.uninitializeSocketListeners);
+  const callActive = useCallStore((s) => s.callActive);
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {

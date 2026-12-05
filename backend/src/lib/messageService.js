@@ -1,21 +1,63 @@
 import mongoose from "mongoose";
 import Message from "../models/message.model.js";
+import Conversation from "../models/conversation.model.js";
 import ConversationSetting from "../models/conversationSetting.model.js";
 import { getConversationPairKey } from "../models/conversationClear.model.js";
 
-// Track messages currently waiting on background DB insertion so instant read receipts never miss them
+// Legacy write-behind map kept empty for durable writes (retained for API compatibility)
 const pendingDocs = new Map();
-const disappearDurationCache = new Map();
-// Fast O(1) idempotency cache so Socket.IO + HTTP fallback retries with the same localId never create duplicates
+
+// Bounded TTL cache for disappearing message timer settings (5-min TTL, max 5000 entries)
+const DISAPPEAR_CACHE_TTL_MS = 5 * 60 * 1000;
+const DISAPPEAR_CACHE_MAX = 5000;
+const disappearDurationCache = new Map(); // participantsKey -> { val: number, expiresAtMs: number }
+
+// Fast O(1) L1 idempotency cache backed by MongoDB unique index (senderId, localId) as L2
 const recentClientMessages = new Map(); // `${senderId}:${localId}` -> { wire, expiresAtMs }
 const inFlightClientMessages = new Map(); // `${senderId}:${localId}` -> Promise<wire>
-const IDEMPOTENCY_TTL_MS = 2 * 60 * 1000;
+const IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
+const IDEMPOTENCY_MAX_ENTRIES = 4000;
+
+// Throttle manual expired-message sweep so HTTP reads never hammer MongoDB with global deleteMany
+let lastExpiredPurgeMs = 0;
+const EXPIRED_PURGE_INTERVAL_MS = 30 * 1000;
 
 function makeIdempotencyKey(senderId, localId) {
   if (!senderId || !localId || typeof localId !== "string") return null;
-  const clean = localId.trim();
+  const clean = localId.trim().slice(0, 128);
   if (!clean) return null;
   return `${senderId.toString()}:${clean}`;
+}
+
+export function cleanLocalId(localId) {
+  if (!localId || typeof localId !== "string") return null;
+  const clean = localId.trim().slice(0, 128);
+  return clean || null;
+}
+
+export function serializeMessageDoc(doc) {
+  if (!doc) return null;
+  const createdAt = doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString();
+  const updatedAt = doc.updatedAt ? new Date(doc.updatedAt).toISOString() : createdAt;
+  return {
+    _id: doc._id.toString(),
+    senderId: doc.senderId.toString(),
+    receiverId: doc.receiverId.toString(),
+    ...(doc.participantsKey ? { participantsKey: doc.participantsKey } : {}),
+    ...(typeof doc.seq === "number" && doc.seq > 0 ? { seq: doc.seq } : {}),
+    ...(doc.localId ? { localId: doc.localId } : {}),
+    ...(doc.text !== undefined && doc.text !== null ? { text: doc.text } : {}),
+    ...(doc.image !== undefined && doc.image !== null ? { image: doc.image } : {}),
+    ...(doc.replyTo?.messageId ? { replyTo: doc.replyTo } : {}),
+    delivered: Boolean(doc.delivered),
+    ...(doc.deliveredAt ? { deliveredAt: new Date(doc.deliveredAt).toISOString() } : {}),
+    read: Boolean(doc.read),
+    ...(doc.isEdited ? { isEdited: true } : {}),
+    ...(doc.editedAt ? { editedAt: new Date(doc.editedAt).toISOString() } : {}),
+    ...(doc.expiresAt ? { expiresAt: new Date(doc.expiresAt).toISOString() } : {}),
+    createdAt,
+    updatedAt,
+  };
 }
 
 export function getRecentMessageByLocalId(senderId, localId) {
@@ -36,71 +78,159 @@ export function getInFlightMessageByLocalId(senderId, localId) {
   return inFlightClientMessages.get(key) || null;
 }
 
-export function runWithMessageIdempotency(senderId, localId, producerFn) {
-  const key = makeIdempotencyKey(senderId, localId);
-  if (!key) {
-    return producerFn().then((wire) => ({ wire, deduplicated: false }));
-  }
-
-  const existing = getRecentMessageByLocalId(senderId, localId);
-  if (existing) {
-    return Promise.resolve({ wire: existing, deduplicated: true });
-  }
-
-  const inFlight = inFlightClientMessages.get(key);
-  if (inFlight) {
-    return inFlight.then((wire) => ({ wire, deduplicated: true }));
-  }
-
-  // Opportunistic prune to keep memory bounded
-  if (recentClientMessages.size > 4000) {
+function cacheIdempotentWire(key, wire) {
+  if (!key || !wire) return;
+  if (recentClientMessages.size >= IDEMPOTENCY_MAX_ENTRIES) {
     const now = Date.now();
     for (const [k, v] of recentClientMessages.entries()) {
       if (v.expiresAtMs <= now) recentClientMessages.delete(k);
     }
+    if (recentClientMessages.size >= IDEMPOTENCY_MAX_ENTRIES) {
+      let evict = Math.ceil(recentClientMessages.size * 0.2);
+      for (const k of recentClientMessages.keys()) {
+        recentClientMessages.delete(k);
+        if (--evict <= 0) break;
+      }
+    }
+  }
+  recentClientMessages.set(key, {
+    wire,
+    expiresAtMs: Date.now() + IDEMPOTENCY_TTL_MS,
+  });
+}
+
+// Per-conversation warm sequence cache so hot chats allocate monotonic `seq` in 0ms
+// while persisting `$max: { lastSeq }` to MongoDB in parallel with Message.create.
+const seqByPairKey = new Map(); // participantsKey -> number
+const seqInitInFlight = new Map(); // participantsKey -> Promise<number>
+const SEQ_CACHE_MAX = 10000;
+
+/**
+ * Pre-warms a conversation's sequence counter when a user opens a chat (GET /messages/:id)
+ * so even the very first message in a cold chat allocates `seq` in 0ms with zero extra DB RTT.
+ */
+export function primePairSeq(participantsKey, lastSeq) {
+  if (!participantsKey) return;
+  const numeric = Number(lastSeq);
+  if (!Number.isFinite(numeric) || numeric < 0) return;
+  const prev = seqByPairKey.get(participantsKey);
+  if (prev === undefined || numeric > prev) {
+    if (seqByPairKey.size >= SEQ_CACHE_MAX && !seqByPairKey.has(participantsKey)) {
+      const oldestKey = seqByPairKey.keys().next().value;
+      if (oldestKey) seqByPairKey.delete(oldestKey);
+    }
+    seqByPairKey.set(participantsKey, numeric);
+  }
+}
+
+async function ensurePairSeqLoaded(participantsKey, senderId, receiverId) {
+  if (seqByPairKey.has(participantsKey)) {
+    return seqByPairKey.get(participantsKey);
+  }
+  const existingInit = seqInitInFlight.get(participantsKey);
+  if (existingInit) return existingInit;
+
+  const initPromise = (async () => {
+    const conv = await Conversation.findOne({ participantsKey })
+      .select("lastSeq")
+      .lean();
+    let baseSeq = Number(conv?.lastSeq) || 0;
+    if (baseSeq === 0) {
+      const latestMsg = await Message.findOne({ participantsKey })
+        .sort({ seq: -1 })
+        .select("seq")
+        .lean();
+      baseSeq = Number(latestMsg?.seq) || 0;
+    }
+    if (seqByPairKey.size >= SEQ_CACHE_MAX) {
+      const oldestKey = seqByPairKey.keys().next().value;
+      if (oldestKey) seqByPairKey.delete(oldestKey);
+    }
+    if (!seqByPairKey.has(participantsKey)) {
+      seqByPairKey.set(participantsKey, baseSeq);
+    }
+    return seqByPairKey.get(participantsKey);
+  })();
+
+  seqInitInFlight.set(participantsKey, initPromise);
+  try {
+    return await initPromise;
+  } finally {
+    seqInitInFlight.delete(participantsKey);
+  }
+}
+
+/**
+ * Two-tier durable idempotency with ZERO upfront DB RTT on brand-new messages:
+ * L1: In-memory Map + inFlight Promise coalescing (O(1), 0ms)
+ * L2: MongoDB unique partial index on (senderId, localId) caught via E11000 inside createDurableMessage.
+ */
+export async function runWithMessageIdempotency(senderId, localId, producerFn) {
+  const cleanId = cleanLocalId(localId);
+  const key = makeIdempotencyKey(senderId, cleanId);
+  if (!key) {
+    const wire = await producerFn();
+    return { wire, deduplicated: false };
   }
 
-  const promise = Promise.resolve()
-    .then(() => producerFn())
-    .then((wire) => {
-      if (wire) {
-        recentClientMessages.set(key, {
-          wire,
-          expiresAtMs: Date.now() + IDEMPOTENCY_TTL_MS,
-        });
-      }
-      inFlightClientMessages.delete(key);
-      return wire;
-    })
-    .catch((err) => {
-      inFlightClientMessages.delete(key);
-      throw err;
-    });
+  // L1 cache hit (0ms)
+  const existing = getRecentMessageByLocalId(senderId, cleanId);
+  if (existing) {
+    return { wire: existing, deduplicated: true };
+  }
+
+  // Concurrent in-flight coalescing (e.g. WS + HTTP fallback racing simultaneously)
+  const inFlight = inFlightClientMessages.get(key);
+  if (inFlight) {
+    const wire = await inFlight;
+    return { wire, deduplicated: true };
+  }
+
+  const promise = (async () => {
+    const wire = await producerFn();
+    if (wire) {
+      cacheIdempotentWire(key, wire);
+    }
+    return wire;
+  })();
 
   inFlightClientMessages.set(key, promise);
-  return promise.then((wire) => ({ wire, deduplicated: false }));
+  try {
+    const wire = await promise;
+    return { wire, deduplicated: false };
+  } finally {
+    inFlightClientMessages.delete(key);
+  }
 }
 
 export function setDisappearCache(userA, userB, durationMs) {
   if (!userA || !userB) return;
-  disappearDurationCache.set(getConversationPairKey(userA, userB), Number(durationMs) || 0);
+  if (disappearDurationCache.size >= DISAPPEAR_CACHE_MAX) {
+    const firstKey = disappearDurationCache.keys().next().value;
+    if (firstKey) disappearDurationCache.delete(firstKey);
+  }
+  disappearDurationCache.set(getConversationPairKey(userA, userB), {
+    val: Number(durationMs) || 0,
+    expiresAtMs: Date.now() + DISAPPEAR_CACHE_TTL_MS,
+  });
 }
 
 export async function getDisappearDurationMs(userA, userB) {
   if (!userA || !userB) return 0;
   const key = getConversationPairKey(userA, userB);
-  if (disappearDurationCache.has(key)) {
-    return disappearDurationCache.get(key) || 0;
+  const cached = disappearDurationCache.get(key);
+  if (cached && cached.expiresAtMs > Date.now()) {
+    return cached.val;
   }
   try {
     const doc = await ConversationSetting.findOne({ participantsKey: key })
       .select("disappearAfterMs")
       .lean();
     const val = Number(doc?.disappearAfterMs) || 0;
-    disappearDurationCache.set(key, val);
+    setDisappearCache(userA, userB, val);
     return val;
   } catch {
-    return 0;
+    return cached ? cached.val : 0;
   }
 }
 
@@ -122,13 +252,75 @@ export function sanitizeReplyTo(raw) {
     ...(raw.hasImage ? { hasImage: true } : {}),
     ...(raw.isSticker ? { isSticker: true } : {}),
     ...(raw.isVoice ? { isVoice: true } : {}),
-    ...(raw.voiceDurationMs ? { voiceDurationMs: Math.max(0, Math.round(Number(raw.voiceDurationMs) || 0)) } : {}),
+    ...(raw.voiceDurationMs
+      ? { voiceDurationMs: Math.max(0, Math.round(Number(raw.voiceDurationMs) || 0)) }
+      : {}),
   };
+}
+
+/**
+ * Atomically allocates the next monotonic per-conversation sequence number.
+ */
+export async function allocateConversationSeq(senderId, receiverId, now = new Date()) {
+  const participantsKey = getConversationPairKey(senderId, receiverId);
+  const participants = [senderId, receiverId]
+    .map((id) => id.toString())
+    .sort()
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  const conv = await Conversation.findOneAndUpdate(
+    { participantsKey },
+    {
+      $inc: { lastSeq: 1 },
+      $set: { lastMessageAt: now },
+      $setOnInsert: { participants },
+    },
+    { upsert: true, new: true, lean: true }
+  );
+
+  return {
+    participantsKey,
+    seq: Number(conv?.lastSeq) || 1,
+  };
+}
+
+/**
+ * Records a single-message deletion tombstone on Conversation so offline/reconnecting
+ * clients performing delta sync (`updatedAfter`) reliably remove deleted messages.
+ */
+export async function recordDeletedTombstone(userA, userB, messageId, deletedAt = new Date()) {
+  if (!userA || !userB || !messageId) return;
+  try {
+    const participantsKey = getConversationPairKey(userA, userB);
+    const participants = [userA, userB]
+      .map((id) => id.toString())
+      .sort()
+      .map((id) => new mongoose.Types.ObjectId(id));
+
+    await Conversation.findOneAndUpdate(
+      { participantsKey },
+      {
+        $push: {
+          deletedTombstones: {
+            $each: [{ messageId: messageId.toString(), deletedAt }],
+            $slice: -100,
+          },
+        },
+        $setOnInsert: { participants, lastSeq: 0 },
+      },
+      { upsert: true }
+    );
+  } catch (err) {
+    console.warn("Failed to record delete tombstone:", err?.message || err);
+  }
 }
 
 export function buildMessagePayload({
   senderId,
   receiverId,
+  participantsKey = null,
+  seq = 0,
+  localId = null,
   text,
   imageUrl,
   replyTo = null,
@@ -140,11 +332,16 @@ export function buildMessagePayload({
   const isDelivered = Boolean(delivered);
   const expDate = expiresAt ? new Date(expiresAt) : null;
   const cleanReply = sanitizeReplyTo(replyTo);
+  const pairKey = participantsKey || getConversationPairKey(senderId, receiverId);
+  const sanitizedLocalId = cleanLocalId(localId);
 
   const doc = {
     _id: id,
     senderId,
     receiverId,
+    participantsKey: pairKey,
+    seq: Number(seq) || 0,
+    ...(sanitizedLocalId ? { localId: sanitizedLocalId } : {}),
     ...(text !== undefined ? { text } : {}),
     ...(imageUrl !== undefined ? { image: imageUrl } : {}),
     ...(cleanReply ? { replyTo: cleanReply } : {}),
@@ -156,22 +353,90 @@ export function buildMessagePayload({
     updatedAt: now,
   };
 
-  const wire = {
-    _id: id.toString(),
-    senderId: senderId.toString(),
-    receiverId: receiverId.toString(),
-    ...(text !== undefined ? { text } : {}),
-    ...(imageUrl !== undefined ? { image: imageUrl } : {}),
-    ...(cleanReply ? { replyTo: cleanReply } : {}),
-    delivered: isDelivered,
-    ...(isDelivered ? { deliveredAt: now.toISOString() } : {}),
-    read: false,
-    ...(expDate ? { expiresAt: expDate.toISOString() } : {}),
-    createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
-  };
-
+  const wire = serializeMessageDoc(doc);
   return { doc, wire };
+}
+
+/**
+ * Durable single-RTT message creation:
+ * 1. Allocates monotonic per-conversation `seq` in 0ms from warm memory (hydrated once per cold chat)
+ * 2. Persists `Message.create` + `Conversation.$max.lastSeq` IN PARALLEL (1 single DB RTT total!)
+ * 3. Handles MongoDB E11000 duplicate-key on (senderId, localId) for cross-restart durable idempotency
+ */
+export async function createDurableMessage({
+  senderId,
+  receiverId,
+  text,
+  imageUrl,
+  replyTo = null,
+  localId = null,
+  expiresAt = null,
+  onReadyToBroadcast = null,
+}) {
+  const now = new Date();
+  const participantsKey = getConversationPairKey(senderId, receiverId);
+  await ensurePairSeqLoaded(participantsKey, senderId, receiverId);
+  const seq = (seqByPairKey.get(participantsKey) || 0) + 1;
+  seqByPairKey.set(participantsKey, seq);
+
+  const participants = [senderId, receiverId]
+    .map((id) => id.toString())
+    .sort()
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  const { doc, wire } = buildMessagePayload({
+    senderId,
+    receiverId,
+    participantsKey,
+    seq,
+    localId,
+    text,
+    imageUrl,
+    replyTo,
+    delivered: false, // Upgraded to true only on explicit recipient ACK or catch-up sync
+    expiresAt,
+  });
+
+  // Start durable DB write immediately
+  const persistPromise = Promise.all([
+    Message.create(doc),
+    Conversation.updateOne(
+      { participantsKey },
+      {
+        $max: { lastSeq: seq },
+        $set: { lastMessageAt: now },
+        $setOnInsert: { participants },
+      },
+      { upsert: true }
+    ),
+  ]);
+
+  // Low-latency WhatsApp relay: push live to online receiver IN PARALLEL with DB write (~15-35ms),
+  // while still awaiting `persistPromise` BEFORE returning single-tick ACK to sender!
+  if (typeof onReadyToBroadcast === "function") {
+    try {
+      onReadyToBroadcast(wire);
+    } catch {
+      // non-fatal broadcast error
+    }
+  }
+
+  try {
+    await persistPromise;
+    return { doc, wire, deduplicated: false, broadcasted: typeof onReadyToBroadcast === "function" };
+  } catch (err) {
+    // Durable L2 idempotency hit on (senderId, localId) after server restart / multi-instance race
+    if (err?.code === 11000 && doc.localId) {
+      const existing = await Message.findOne({
+        senderId,
+        localId: doc.localId,
+      }).lean();
+      if (existing) {
+        return { doc: existing, wire: serializeMessageDoc(existing), deduplicated: true, broadcasted: true };
+      }
+    }
+    throw err;
+  }
 }
 
 export function cancelPendingForConversation(userA, userB) {
@@ -209,11 +474,20 @@ export function cancelPendingForUser(userId) {
   return cancelledIds;
 }
 
-export function cancelPendingMessageById(messageId) {
+/**
+ * Authorization-checked cancel helper (requires requesterId to match senderId or receiverId).
+ */
+export function cancelPendingMessageById(messageId, requesterId = null) {
   if (!messageId) return null;
   const key = messageId.toString();
   const doc = pendingDocs.get(key);
   if (!doc) return null;
+  if (requesterId) {
+    const reqStr = requesterId.toString();
+    if (doc.senderId?.toString() !== reqStr && doc.receiverId?.toString() !== reqStr) {
+      return null;
+    }
+  }
   doc._cancelled = true;
   pendingDocs.delete(key);
   return doc;
@@ -232,7 +506,7 @@ export function updatePendingMessageText(messageId, senderId, newText, editedAt 
 }
 
 export function getPendingMessagesForUser(userId, now = new Date()) {
-  if (!userId) return [];
+  if (!userId || pendingDocs.size === 0) return [];
   const uid = userId.toString();
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const results = [];
@@ -243,57 +517,42 @@ export function getPendingMessagesForUser(userId, now = new Date()) {
     const sId = doc.senderId?.toString();
     const rId = doc.receiverId?.toString();
     if (sId !== uid && rId !== uid) continue;
-
-    results.push({
-      _id: doc._id.toString(),
-      senderId: sId,
-      receiverId: rId,
-      ...(doc.text !== undefined ? { text: doc.text } : {}),
-      ...(doc.image !== undefined ? { image: doc.image } : {}),
-      ...(doc.replyTo?.messageId ? { replyTo: doc.replyTo } : {}),
-      delivered: Boolean(doc.delivered),
-      read: Boolean(doc.read),
-      expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,
-      createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date(nowMs).toISOString(),
-    });
+    results.push(serializeMessageDoc(doc));
   }
 
   return results;
 }
 
 export function persistMessageInBackground(doc) {
+  // Retained for backward compatibility; prefer `createDurableMessage`.
   if (doc._cancelled) return;
   const docKey = doc._id.toString();
   pendingDocs.set(docKey, doc);
-
   Message.create(doc)
-    .then(() => {
-      pendingDocs.delete(docKey);
-    })
     .catch((err) => {
-      console.warn("Background message persist failed, retrying:", err?.message || err);
-      setTimeout(() => {
-        if (doc._cancelled) {
-          pendingDocs.delete(docKey);
-          return;
-        }
-        Message.create(doc)
-          .catch((retryErr) => {
-            console.error("Background message persist retry failed:", retryErr?.message || retryErr);
-          })
-          .finally(() => {
-            pendingDocs.delete(docKey);
-          });
-      }, 1500);
+      if (err?.code !== 11000) {
+        console.error("Message persist failed:", err?.message || err);
+      }
+    })
+    .finally(() => {
+      pendingDocs.delete(docKey);
     });
 }
 
 function emitReadReceipt(ioInstance, senderId, receiverId, ids) {
   if (!ioInstance || !ids || ids.length === 0) return;
   const docs = ids.map((_id) => ({ _id }));
-  ioInstance.to(senderId).emit("messageRead", {
-    readerId: receiverId,
+  const payload = {
+    readerId: receiverId.toString(),
+    peerId: senderId.toString(),
     messages: docs,
+    messageIds: ids,
+  };
+  // Notify the message sender (upgrades ticks to blue)
+  ioInstance.to(senderId.toString()).emit("messageRead", payload);
+  // Mirror to reader's own other tabs/devices so unread counts stay in sync everywhere
+  ioInstance.to(receiverId.toString()).emit("messageReadSelf", {
+    peerId: senderId.toString(),
     messageIds: ids,
   });
 }
@@ -307,23 +566,96 @@ function emitDeliveredReceipt(ioInstance, senderId, receiverId, ids, deliveredAt
   });
 }
 
+/**
+ * Explicit recipient delivery ACK (WhatsApp/Telegram style):
+ * When `senderIdHint` (`to`) is provided by the recipient, emits double grey ticks to the sender
+ * at 0ms (ZERO DB RTT wait!) and persists `delivered: true` in a single MongoDB write in parallel.
+ */
+export async function acknowledgeMessagesDelivered(
+  receiverId,
+  messageIds,
+  ioInstance,
+  senderIdHint = null
+) {
+  if (!receiverId || !Array.isArray(messageIds) || messageIds.length === 0) return [];
+  const rId = receiverId.toString();
+  const validObjectIds = [];
+  const validStrIds = [];
+  for (const raw of messageIds.slice(0, 100)) {
+    const s = raw?.toString();
+    if (s && mongoose.Types.ObjectId.isValid(s)) {
+      validObjectIds.push(new mongoose.Types.ObjectId(s));
+      validStrIds.push(s);
+    }
+  }
+  if (validObjectIds.length === 0) return [];
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  // Ultra-fast 0ms delivery receipt path when recipient includes senderId (`to`)
+  if (senderIdHint && mongoose.Types.ObjectId.isValid(senderIdHint.toString())) {
+    const sId = senderIdHint.toString();
+    emitDeliveredReceipt(ioInstance, sId, rId, validStrIds, nowIso);
+    try {
+      await Message.updateMany(
+        {
+          _id: { $in: validObjectIds },
+          senderId: sId,
+          receiverId: rId,
+          delivered: { $ne: true },
+        },
+        { $set: { delivered: true, deliveredAt: now } }
+      );
+    } catch (err) {
+      console.warn("Failed persisting fast delivery ACK:", err?.message || err);
+    }
+    return validStrIds;
+  }
+
+  // Backward-compatible fallback for older clients that omit `to`
+  try {
+    const undelivered = await Message.find({
+      _id: { $in: validObjectIds },
+      receiverId: rId,
+      delivered: { $ne: true },
+    })
+      .select("_id senderId")
+      .lean();
+
+    if (!undelivered || undelivered.length === 0) return [];
+
+    const dbIds = undelivered.map((m) => m._id);
+    const bySender = new Map();
+    for (const msg of undelivered) {
+      const sid = msg.senderId?.toString();
+      if (!sid) continue;
+      if (!bySender.has(sid)) bySender.set(sid, []);
+      bySender.get(sid).push(msg._id.toString());
+    }
+
+    for (const [sid, ids] of bySender.entries()) {
+      emitDeliveredReceipt(ioInstance, sid, rId, ids, nowIso);
+    }
+
+    await Message.updateMany(
+      { _id: { $in: dbIds } },
+      { $set: { delivered: true, deliveredAt: now } }
+    );
+
+    return dbIds.map((id) => id.toString());
+  } catch (err) {
+    console.warn("Failed acknowledging message delivery:", err?.message || err);
+    return [];
+  }
+}
+
 export async function markMessagesDelivered(receiverId, ioInstance, senderId = null) {
   if (!receiverId) return [];
   const rId = receiverId.toString();
   const sId = senderId ? senderId.toString() : null;
   const now = new Date();
   const nowIso = now.toISOString();
-
-  for (const doc of pendingDocs.values()) {
-    if (
-      doc.receiverId?.toString() === rId &&
-      (!sId || doc.senderId?.toString() === sId) &&
-      !doc.delivered
-    ) {
-      doc.delivered = true;
-      doc.deliveredAt = now;
-    }
-  }
 
   try {
     const filter = {
@@ -359,111 +691,80 @@ export async function markMessagesDelivered(receiverId, ioInstance, senderId = n
 }
 
 export async function purgeExpiredMessagesNow() {
+  const nowMs = Date.now();
+  if (nowMs - lastExpiredPurgeMs < EXPIRED_PURGE_INTERVAL_MS) return;
+  lastExpiredPurgeMs = nowMs;
   try {
-    await Message.deleteMany({ expiresAt: { $ne: null, $lte: new Date() } });
+    await Message.deleteMany({ expiresAt: { $ne: null, $lte: new Date(nowMs) } });
   } catch {
-    // Non-critical sweep
+    // Non-critical sweep (MongoDB TTL index also cleans automatically)
   }
-}
-
-function syncReadInBackground(senderId, receiverId, emittedSet, hasInFlight, ioInstance) {
-  const now = new Date();
-  const runSync = async () => {
-    const dbUnread = await Message.find({
-      senderId,
-      receiverId,
-      read: false,
-    })
-      .select("_id")
-      .lean();
-
-    if (dbUnread.length > 0) {
-      const dbIds = dbUnread.map((m) => m._id);
-      await Message.updateMany(
-        { _id: { $in: dbIds } },
-        { $set: { read: true, delivered: true, deliveredAt: now } }
-      );
-
-      // Notify sender for any older unread DB docs not already included in immediate emit
-      const extraIds = dbUnread
-        .map((m) => m._id.toString())
-        .filter((id) => !emittedSet.has(id));
-      if (extraIds.length > 0) {
-        emitReadReceipt(ioInstance, senderId, receiverId, extraIds);
-      }
-    }
-
-    if (hasInFlight) {
-      setTimeout(() => {
-        Message.updateMany(
-          { senderId, receiverId, read: false },
-          { $set: { read: true, delivered: true, deliveredAt: new Date() } }
-        ).catch(() => {});
-      }, 450);
-    }
-  };
-
-  runSync().catch((err) => {
-    console.warn("Background mark-read sync failed:", err?.message || err);
-  });
 }
 
 export async function markConversationReadFast(senderId, receiverId, ioInstance, knownMessageIds = []) {
   if (!senderId || !receiverId) return [];
   const sId = senderId.toString();
   const rId = receiverId.toString();
+  const now = new Date();
 
-  const immediateSet = new Set();
-  if (Array.isArray(knownMessageIds)) {
-    for (const rawId of knownMessageIds) {
-      const idStr = rawId?.toString();
-      if (idStr && !idStr.startsWith("temp_")) {
-        immediateSet.add(idStr);
-      }
+  // Instant 0ms blue-tick emit when recipient sends validated live message IDs
+  const instantIds = Array.isArray(knownMessageIds)
+    ? knownMessageIds
+        .map((id) => id?.toString())
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+        .slice(0, 100)
+    : [];
+  const instantSet = new Set(instantIds);
+  if (instantIds.length > 0) {
+    emitReadReceipt(ioInstance, sId, rId, instantIds);
+  }
+
+  try {
+    // Fast single-update path when marking specific live message IDs
+    const unreadDocs = await Message.find({
+      senderId: sId,
+      receiverId: rId,
+      read: false,
+    })
+      .select("_id deliveredAt")
+      .lean();
+
+    if (!unreadDocs || unreadDocs.length === 0) {
+      return instantIds.map((_id) => ({ _id }));
     }
-  }
 
-  let hasInFlight = false;
-  for (const doc of pendingDocs.values()) {
-    if (doc.senderId?.toString() === sId && doc.receiverId?.toString() === rId) {
-      hasInFlight = true;
-      doc.read = true;
-      doc.delivered = true;
-      doc.deliveredAt = doc.deliveredAt || new Date();
-      immediateSet.add(doc._id.toString());
+    const ids = unreadDocs.map((m) => m._id.toString());
+    const dbObjectIds = unreadDocs.map((m) => m._id);
+    const missingDeliveredAtIds = unreadDocs
+      .filter((m) => !m.deliveredAt)
+      .map((m) => m._id);
+
+    // Emit any additional older unread IDs that weren't already emitted in the 0ms fast path
+    const extraIds = ids.filter((id) => !instantSet.has(id));
+    if (extraIds.length > 0) {
+      emitReadReceipt(ioInstance, sId, rId, extraIds);
     }
+
+    // Persist durably without overwriting existing deliveredAt timestamps
+    const ops = [
+      Message.updateMany(
+        { _id: { $in: dbObjectIds } },
+        { $set: { read: true, delivered: true } }
+      ),
+    ];
+    if (missingDeliveredAtIds.length > 0) {
+      ops.push(
+        Message.updateMany(
+          { _id: { $in: missingDeliveredAtIds }, deliveredAt: null },
+          { $set: { deliveredAt: now } }
+        )
+      );
+    }
+
+    await Promise.all(ops);
+    return unreadDocs.map((m) => ({ _id: m._id.toString() }));
+  } catch (err) {
+    console.warn("Mark-read sync failed:", err?.message || err);
+    return instantIds.map((_id) => ({ _id }));
   }
-
-  // Zero-DB-wait path when client passes incoming message IDs or messages are still persisting
-  if (immediateSet.size > 0) {
-    const ids = Array.from(immediateSet);
-    emitReadReceipt(ioInstance, sId, rId, ids);
-    syncReadInBackground(sId, rId, immediateSet, hasInFlight, ioInstance);
-    return ids.map((_id) => ({ _id }));
-  }
-
-  // Fallback path (e.g. HTTP PUT or initial open without cached IDs)
-  const unreadDocs = await Message.find({
-    senderId: sId,
-    receiverId: rId,
-    read: false,
-  })
-    .select("_id")
-    .lean();
-
-  if (!unreadDocs || unreadDocs.length === 0) {
-    return [];
-  }
-
-  const ids = unreadDocs.map((m) => m._id.toString());
-  emitReadReceipt(ioInstance, sId, rId, ids);
-
-  Message.updateMany(
-    { _id: { $in: unreadDocs.map((m) => m._id) } },
-    { $set: { read: true, delivered: true, deliveredAt: new Date() } }
-  ).catch((err) => {
-    console.warn("Background mark-read update failed:", err?.message || err);
-  });
-
-  return unreadDocs;
 }

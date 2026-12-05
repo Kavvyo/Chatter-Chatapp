@@ -41,6 +41,10 @@ const pendingVoiceSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    replyTo: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
     status: {
       type: String,
       enum: ["pending", "expired"],
@@ -76,6 +80,7 @@ const pendingVoiceSchema = new mongoose.Schema(
 pendingVoiceSchema.index({ to: 1, status: 1, createdAt: 1 });
 pendingVoiceSchema.index({ from: 1, status: 1, expiredNotified: 1 });
 pendingVoiceSchema.index({ from: 1, to: 1 });
+pendingVoiceSchema.index({ expiresAt: 1 }, { sparse: true });
 
 const PendingVoice = mongoose.model("PendingVoice", pendingVoiceSchema);
 

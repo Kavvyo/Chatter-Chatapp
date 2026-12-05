@@ -27,19 +27,28 @@ function formatLastSeen(iso?: string | null): string {
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
   const router = useRouter();
-  const { selectedUser, isTyping, disappearAfterMsByUser } = useChatStore();
-  const { onlineUsers, lastSeenMap, isSocketConnected } = useAuthStore();
-  const { callUser } = useCallStore();
-  const { theme } = useThemeStore();
+  const selectedUser = useChatStore((s) => s.selectedUser);
+  const isTyping = useChatStore((s) => s.isTyping);
+  const typingActivity = useChatStore((s) => s.typingActivity);
+  const activeDisappearMs = useChatStore((s) =>
+    s.selectedUser ? s.disappearAfterMsByUser[s.selectedUser._id] || 0 : 0
+  );
+  const isSocketConnected = useAuthStore((s) => s.isSocketConnected);
+  const isPeerOnline = useAuthStore((s) =>
+    Boolean(s.isSocketConnected && selectedUser && s.onlineUsers.includes(selectedUser._id))
+  );
+  const lastSeenIso = useAuthStore((s) =>
+    selectedUser?.hideLastSeen
+      ? null
+      : selectedUser
+      ? s.lastSeenMap[selectedUser._id] || selectedUser.lastSeen
+      : null
+  );
+  const callUser = useCallStore((s) => s.callUser);
+  const theme = useThemeStore((s) => s.theme);
 
-  const isOnline = Boolean(selectedUser && onlineUsers.includes(selectedUser._id));
-  const lastSeenIso = selectedUser?.hideLastSeen
-    ? null
-    : selectedUser
-    ? lastSeenMap[selectedUser._id] || selectedUser.lastSeen
-    : null;
+  const isOnline = isPeerOnline;
   const offlineLabel = !isSocketConnected ? 'Connecting...' : formatLastSeen(lastSeenIso);
-  const activeDisappearMs = selectedUser ? disappearAfterMsByUser[selectedUser._id] || 0 : 0;
   const disappearSuffix = activeDisappearMs > 0 ? ` • ${Math.round(activeDisappearMs / 3600000)}h timer` : '';
   const surfaceBtnBg = theme.isDark ? 'rgba(255,255,255,0.07)' : theme.base200;
   const dividerColor = theme.isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.06)';
@@ -73,7 +82,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
             style={[
               styles.status,
               {
-                color: isTyping
+                color: !isSocketConnected
+                  ? theme.baseContentMuted
+                  : isTyping
                   ? theme.primary
                   : isOnline
                   ? '#10b981'
@@ -81,8 +92,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
               },
             ]}
           >
-            {isTyping
-              ? 'typing...'
+            {!isSocketConnected
+              ? 'Connecting...'
+              : isTyping
+              ? typingActivity === 'recording'
+                ? 'recording audio...'
+                : 'typing...'
               : selectedUser
               ? isOnline
                 ? `Active now${disappearSuffix}`

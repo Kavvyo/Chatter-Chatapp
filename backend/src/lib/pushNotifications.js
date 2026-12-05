@@ -86,14 +86,7 @@ export async function sendCallCancelledPush({
   };
 
   try {
-    await axios.post(EXPO_PUSH_URL, payload, {
-      headers: {
-        Accept: "application/json",
-        "Accept-Encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-      },
-      timeout: 5000,
-    });
+    await expoPushClient.post(EXPO_PUSH_URL, payload);
     return true;
   } catch {
     return false;
@@ -125,13 +118,7 @@ export async function sendMissedCallPush({
   };
 
   try {
-    await axios.post(EXPO_PUSH_URL, payload, {
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-      timeout: 5000,
-    });
+    await expoPushClient.post(EXPO_PUSH_URL, payload);
     return true;
   } catch {
     return false;
@@ -177,14 +164,7 @@ export async function sendNewMessagePush({
   };
 
   try {
-    await axios.post(EXPO_PUSH_URL, payload, {
-      headers: {
-        Accept: "application/json",
-        "Accept-Encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-      },
-      timeout: 5000,
-    });
+    await expoPushClient.post(EXPO_PUSH_URL, payload);
     return true;
   } catch (error) {
     console.warn("Failed to dispatch message push notification:", error?.message || error);

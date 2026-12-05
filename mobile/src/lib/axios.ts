@@ -88,3 +88,18 @@ export const getStoredAuthCookie = async (): Promise<string | null> => {
   }
   return storedCookie;
 };
+
+export const getCachedJwtTokenSync = (): string | null => {
+  if (!storedCookie) return null;
+  const parts = storedCookie.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === 'jwt') {
+      const raw = part.slice(idx + 1).trim();
+      if (raw) return raw;
+    }
+  }
+  return null;
+};

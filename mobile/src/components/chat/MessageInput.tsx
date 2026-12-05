@@ -8,11 +8,11 @@ import {
   Keyboard,
   Platform,
   Animated,
+  AppState,
   BackHandler,
   Vibration,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { File } from 'expo-file-system';
 import { Image } from 'expo-image';
 import { Camera, Check, CornerUpLeft, Image as ImageIcon, Mic, Pencil, Send, Smile, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -46,22 +46,23 @@ export const MessageInput: React.FC = () => {
   const [isRecording, setIsRecording] = useState(false);
   const [recordElapsedMs, setRecordElapsedMs] = useState(0);
   const [liveBars, setLiveBars] = useState<number[]>([]);
-  const {
-    sendMessage,
-    editMessage,
-    editingMessage,
-    setEditingMessage,
-    replyingToMessage,
-    setReplyingToMessage,
-    sendSticker,
-    sendVoiceMessage,
-    selectedUser,
-  } = useChatStore();
-  const { authUser, socket } = useAuthStore();
-  const { theme } = useThemeStore();
-  const { showToast } = useToastStore();
+  const sendMessage = useChatStore((s) => s.sendMessage);
+  const editMessage = useChatStore((s) => s.editMessage);
+  const editingMessage = useChatStore((s) => s.editingMessage);
+  const setEditingMessage = useChatStore((s) => s.setEditingMessage);
+  const replyingToMessage = useChatStore((s) => s.replyingToMessage);
+  const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
+  const sendSticker = useChatStore((s) => s.sendSticker);
+  const sendVoiceMessage = useChatStore((s) => s.sendVoiceMessage);
+  const selectedUser = useChatStore((s) => s.selectedUser);
+  const authUser = useAuthStore((s) => s.authUser);
+  const socket = useAuthStore((s) => s.socket);
+  const theme = useThemeStore((s) => s.theme);
+  const showToast = useToastStore((s) => s.showToast);
   const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
-  const typingTimeoutRef = useRef<any>(null);
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingEmitAtRef = useRef<number>(0);
+  const isEmittingTypingRef = useRef<boolean>(false);
   const sendScale = useRef(new Animated.Value(1)).current;
   const recordingIdRef = useRef<string | null>(null);
   const recordingStartMsRef = useRef<number>(0);
@@ -113,6 +114,7 @@ export const MessageInput: React.FC = () => {
 
   useEffect(() => {
     if (!editingMessage) return;
+    stopTypingNow();
     setShowStickers(false);
     setImagePreview(null);
     setText(editingMessage.text || '');
@@ -161,22 +163,74 @@ export const MessageInput: React.FC = () => {
 
   const toggleStickerDrawer = () => {
     if (!showStickers) {
+      stopTypingNow();
       Keyboard.dismiss();
     }
     setShowStickers((prev) => !prev);
   };
 
+  const stopTypingNow = () => {
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (isEmittingTypingRef.current && socket && selectedUser) {
+      socket.emit('stopTyping', { to: selectedUser._id });
+    }
+    isEmittingTypingRef.current = false;
+    lastTypingEmitAtRef.current = 0;
+  };
+
+  useEffect(() => {
+    const activePeerId = selectedUser?._id;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active' && isEmittingTypingRef.current) {
+        stopTypingNow();
+      }
+    });
+    return () => {
+      sub.remove();
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      if (isEmittingTypingRef.current) {
+        const s = useAuthStore.getState().socket;
+        const targetId = activePeerId || useChatStore.getState().selectedUser?._id;
+        if (s && targetId) s.emit('stopTyping', { to: targetId });
+        isEmittingTypingRef.current = false;
+        lastTypingEmitAtRef.current = 0;
+      }
+    };
+  }, [selectedUser?._id, socket]);
+
   const handleTextChange = (newText: string) => {
     setText(newText);
 
-    if (socket && selectedUser) {
-      socket.emit('typing', { to: selectedUser._id });
-
-      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-      typingTimeoutRef.current = setTimeout(() => {
-        socket.emit('stopTyping', { to: selectedUser._id });
-      }, 2000);
+    // Like WhatsApp, editing an old message never displays "typing..." to the peer
+    if (!socket || !selectedUser || editingMessage) return;
+    if (newText.trim().length === 0) {
+      stopTypingNow();
+      return;
     }
+
+    // Instant 0ms leading-edge emit -> 2.5s keep-alive -> 2.2s clean inactivity auto-stop
+    const now = Date.now();
+    if (!isEmittingTypingRef.current || now - lastTypingEmitAtRef.current >= 2500) {
+      socket.emit('typing', { to: selectedUser._id, activity: 'typing' });
+      isEmittingTypingRef.current = true;
+      lastTypingEmitAtRef.current = now;
+    }
+
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = setTimeout(() => {
+      typingTimeoutRef.current = null;
+      if (isEmittingTypingRef.current && selectedUser) {
+        socket.emit('stopTyping', { to: selectedUser._id });
+        isEmittingTypingRef.current = false;
+        lastTypingEmitAtRef.current = 0;
+      }
+    }, 2200);
   };
 
   const pickImageAsset = async (source: 'library' | 'camera') => {
@@ -203,7 +257,7 @@ export const MessageInput: React.FC = () => {
       const options: ImagePicker.ImagePickerOptions = {
         mediaTypes: ['images'],
         allowsEditing: false,
-        quality: 0.7,
+        quality: 0.65,
         base64: false,
         exif: false,
       };
@@ -235,9 +289,7 @@ export const MessageInput: React.FC = () => {
 
     if (!text.trim() && !imagePreview) return;
 
-    if (socket && selectedUser) {
-      socket.emit('stopTyping', { to: selectedUser._id });
-    }
+    stopTypingNow();
 
     const pendingText = text.trim();
     const pendingImageUri = imagePreview;
@@ -261,6 +313,7 @@ export const MessageInput: React.FC = () => {
     const messagePayload: {
       text?: string;
       image?: string;
+      localImageUri?: string;
       replyTo?: ReplyToSnapshot;
     } = {};
     if (pendingText) messagePayload.text = pendingText;
@@ -284,25 +337,13 @@ export const MessageInput: React.FC = () => {
       if (pendingImageUri.startsWith('data:')) {
         messagePayload.image = pendingImageUri;
       } else {
-        try {
-          const base64 = await new File(pendingImageUri).base64();
-          if (base64) {
-            const lower = pendingImageUri.toLowerCase();
-            const mime = lower.endsWith('.png')
-              ? 'image/png'
-              : lower.endsWith('.webp')
-              ? 'image/webp'
-              : 'image/jpeg';
-            messagePayload.image = `data:${mime};base64,${base64}`;
-          }
-        } catch {
-          showToast('Failed to read selected image file', 'error');
-          if (!pendingText) return;
-        }
+        // Pass local file:// URI directly so the optimistic bubble paints in 0ms;
+        // base64 encoding + upload run asynchronously off-frame in the FIFO outbox worker.
+        messagePayload.localImageUri = pendingImageUri;
       }
     }
 
-    // Non-blocking optimistic dispatch
+    // Non-blocking optimistic dispatch into durable per-chat FIFO outbox
     sendMessage(messagePayload);
   };
 
@@ -378,6 +419,13 @@ export const MessageInput: React.FC = () => {
     setLiveBars([]);
     setIsRecording(true);
 
+    // Emit WhatsApp-style "recording audio..." status immediately and refresh every 2.5s
+    if (socket && selectedUser) {
+      socket.emit('typing', { to: selectedUser._id, activity: 'recording' });
+      isEmittingTypingRef.current = true;
+      lastTypingEmitAtRef.current = Date.now();
+    }
+
     stopRecordingTimer();
     recordPollRef.current = setInterval(() => {
       const elapsed = Date.now() - recordingStartMsRef.current;
@@ -385,6 +433,12 @@ export const MessageInput: React.FC = () => {
       recordedAmpsRef.current.push(amp);
       setRecordElapsedMs(elapsed);
       setLiveBars((prev) => [...prev.slice(-27), Math.max(12, amp)]);
+
+      const nowMs = Date.now();
+      if (socket && selectedUser && nowMs - lastTypingEmitAtRef.current >= 2500) {
+        socket.emit('typing', { to: selectedUser._id, activity: 'recording' });
+        lastTypingEmitAtRef.current = nowMs;
+      }
 
       // Cap single voice note at 5 minutes to keep cloud & mobile storage fast
       if (elapsed >= 5 * 60 * 1000) {
@@ -395,6 +449,7 @@ export const MessageInput: React.FC = () => {
 
   const handleCancelRecording = () => {
     stopRecordingTimer();
+    stopTypingNow();
     cancelVoiceRecording();
     recordingIdRef.current = null;
     recordedAmpsRef.current = [];
@@ -410,6 +465,7 @@ export const MessageInput: React.FC = () => {
     const fallbackElapsed = Date.now() - recordingStartMsRef.current;
 
     stopRecordingTimer();
+    stopTypingNow();
     recordingIdRef.current = null;
     recordedAmpsRef.current = [];
     setIsRecording(false);
@@ -424,11 +480,30 @@ export const MessageInput: React.FC = () => {
     }
 
     const waveform = resampleWaveform(amps, 34);
+    const pendingReply = replyingToMessage;
+    if (pendingReply) setReplyingToMessage(null);
+    const replyTo: ReplyToSnapshot | undefined = pendingReply
+      ? {
+          messageId: pendingReply._id,
+          senderId: pendingReply.senderId,
+          senderName:
+            pendingReply.senderId === authUser?._id
+              ? authUser?.fullName
+              : selectedUser?.fullName,
+          text: pendingReply.text,
+          hasImage: Boolean(pendingReply.image),
+          isSticker: Boolean(pendingReply.isSticker),
+          isVoice: Boolean(pendingReply.isVoice),
+          voiceDurationMs: pendingReply.voiceDurationMs,
+        }
+      : undefined;
+
     await sendVoiceMessage({
       uri: rec.uri,
       durationMs,
       waveform,
       messageId: msgId,
+      replyTo,
     });
   };
 
@@ -633,6 +708,7 @@ export const MessageInput: React.FC = () => {
             value={text}
             onChangeText={handleTextChange}
             onFocus={() => setShowStickers(false)}
+            onBlur={stopTypingNow}
             placeholder={
               editingMessage
                 ? 'Edit message...'
@@ -745,7 +821,28 @@ export const MessageInput: React.FC = () => {
       )}
 
       {showStickers && (
-        <StickerPicker onSelectSticker={(sticker) => sendSticker(sticker)} />
+        <StickerPicker
+          onSelectSticker={(sticker) => {
+            const pendingReply = replyingToMessage;
+            if (pendingReply) setReplyingToMessage(null);
+            const replyTo: ReplyToSnapshot | undefined = pendingReply
+              ? {
+                  messageId: pendingReply._id,
+                  senderId: pendingReply.senderId,
+                  senderName:
+                    pendingReply.senderId === authUser?._id
+                      ? authUser?.fullName
+                      : selectedUser?.fullName,
+                  text: pendingReply.text,
+                  hasImage: Boolean(pendingReply.image),
+                  isSticker: Boolean(pendingReply.isSticker),
+                  isVoice: Boolean(pendingReply.isVoice),
+                  voiceDurationMs: pendingReply.voiceDurationMs,
+                }
+              : undefined;
+            sendSticker(sticker, replyTo);
+          }}
+        />
       )}
     </View>
   );

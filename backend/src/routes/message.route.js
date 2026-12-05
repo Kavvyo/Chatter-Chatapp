@@ -18,9 +18,15 @@ import {
   sendVoiceHttp,
   setDisappearingSetting,
   unreadCounts,
+  uploadChatImageHttp,
 } from '../controllers/message.controller.js';
 
 const router = express.Router();
+
+const rawImageBodyParser = express.raw({
+  type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'application/octet-stream'],
+  limit: '10mb',
+});
 
 router.get("/users", protectRoute, getUserForSidebar);
 router.get("/conversations", protectRoute, getConversations);
@@ -29,6 +35,7 @@ router.get("/disappearing/:id", protectRoute, getDisappearingSetting);
 router.get("/voice/:messageId", protectRoute, downloadPendingVoice);
 router.get("/:id", protectRoute, getMessages);
 
+router.post('/upload-image', protectRoute, rawImageBodyParser, uploadChatImageHttp);
 router.post('/send/:id', protectRoute, sendMessages);
 router.post('/sticker/:id', protectRoute, sendStickerHttp);
 router.post('/voice/:messageId/ack', protectRoute, ackPendingVoiceHttp);

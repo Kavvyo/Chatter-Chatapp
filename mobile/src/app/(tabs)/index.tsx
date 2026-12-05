@@ -15,6 +15,7 @@ import {
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
+  AlertCircle,
   ArrowUp,
   Check,
   CheckCheck,
@@ -88,22 +89,26 @@ function getPreviewSummary(msg: Message): { kind: 'sticker' | 'photo' | 'voice' 
 export default function ChatsTab() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { theme } = useThemeStore();
-  const {
-    setSelectedUser,
-    unreadCounts,
-    fetchUnreadCounts,
-    lastMessageByUser,
-    conversationPeers,
-    users,
-    typingUsers,
-    deleteAllMessages,
-    purgeExpiredLocalMessages,
-  } = useChatStore();
-  const { friends, getFriends } = useFriendsStore();
-  const { authUser, onlineUsers, blockedPeerIds } = useAuthStore();
+  const theme = useThemeStore((s) => s.theme);
+  const setSelectedUser = useChatStore((s) => s.setSelectedUser);
+  const unreadCounts = useChatStore((s) => s.unreadCounts);
+  const fetchUnreadCounts = useChatStore((s) => s.fetchUnreadCounts);
+  const lastMessageByUser = useChatStore((s) => s.lastMessageByUser);
+  const conversationPeers = useChatStore((s) => s.conversationPeers);
+  const users = useChatStore((s) => s.users);
+  const typingUsers = useChatStore((s) => s.typingUsers);
+  const typingActivityByUser = useChatStore((s) => s.typingActivityByUser);
+  const deleteAllMessages = useChatStore((s) => s.deleteAllMessages);
+  const purgeExpiredLocalMessages = useChatStore((s) => s.purgeExpiredLocalMessages);
+  const friends = useFriendsStore((s) => s.friends);
+  const getFriends = useFriendsStore((s) => s.getFriends);
+  const authUser = useAuthStore((s) => s.authUser);
+  const onlineUsers = useAuthStore((s) => s.onlineUsers);
+  const isSocketConnected = useAuthStore((s) => s.isSocketConnected);
+  const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
   const blockedSet = useMemo(() => new Set(blockedPeerIds), [blockedPeerIds]);
-  const { showAlert, showToast } = useToastStore();
+  const showAlert = useToastStore((s) => s.showAlert);
+  const showToast = useToastStore((s) => s.showToast);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<FilterType>('all');
@@ -251,6 +256,16 @@ export default function ChatsTab() {
 
   const renderOutgoingTick = (msg: Message) => {
     if (
+      msg.status === 'failed' ||
+      msg.stickerStatus === 'failed' ||
+      msg.voiceStatus === 'failed' ||
+      msg.voiceStatus === 'expired'
+    ) {
+      return <AlertCircle size={13} color={theme.error} style={styles.inlineIcon} />;
+    }
+    if (
+      msg.status === 'queued' ||
+      msg.status === 'sending' ||
       msg._id.startsWith('temp_') ||
       msg.stickerStatus === 'queued' ||
       msg.voiceStatus === 'queued'
@@ -261,7 +276,7 @@ export default function ChatsTab() {
       return <ArrowUp size={13} color={theme.primary} style={styles.inlineIcon} />;
     }
     if (msg.read) {
-      return <CheckCheck size={14} color={theme.primary} style={styles.inlineIcon} />;
+      return <CheckCheck size={14} color="#38bdf8" style={styles.inlineIcon} />;
     }
     if (msg.delivered) {
       return <CheckCheck size={14} color={theme.baseContentMuted} style={styles.inlineIcon} />;
@@ -271,8 +286,9 @@ export default function ChatsTab() {
 
   const renderConversationItem = ({ item }: { item: ConversationItem }) => {
     const { user, lastMessage, unreadCount } = item;
-    const isOnline = onlineUsers.includes(user._id);
+    const isOnline = isSocketConnected && onlineUsers.includes(user._id);
     const peerTyping = Boolean(typingUsers[user._id]);
+    const peerActivity = typingActivityByUser[user._id];
     const isMine = Boolean(lastMessage && lastMessage.senderId === authUser?._id);
     const hasUnreadHighlight = unreadCount > 0 && !isMine;
     const previewColor = hasUnreadHighlight ? theme.baseContent : theme.baseContentMuted;
@@ -328,7 +344,7 @@ export default function ChatsTab() {
                   style={[styles.previewText, { color: '#10b981', fontStyle: 'italic', fontWeight: '600' }]}
                   numberOfLines={1}
                 >
-                  typing...
+                  {peerActivity === 'recording' ? 'recording audio...' : 'typing...'}
                 </Text>
               ) : preview ? (
                 <>
@@ -382,8 +398,35 @@ export default function ChatsTab() {
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
       {/* Top Header */}
-      <View style={styles.header}>
+      <View style={[styles.header, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}>
         <Text style={[styles.appTitle, { color: theme.baseContent }]}>Chats</Text>
+        {!isSocketConnected && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 12,
+              backgroundColor: theme.base200,
+              borderWidth: 0.5,
+              borderColor: theme.base300,
+            }}
+          >
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: '#f59e0b',
+              }}
+            />
+            <Text style={{ fontSize: 11.5, fontWeight: '600', color: theme.baseContentMuted }}>
+              Connecting...
+            </Text>
+          </View>
+        )}
       </View>
 
       {/* Category Filter Pills (All / Online / Unread) */}

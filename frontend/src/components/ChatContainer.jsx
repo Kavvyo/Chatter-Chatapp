@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   BookmarkCheck,
@@ -7,6 +8,13 @@ import {
   Check,
   CheckCheck,
   Clock,
+  CornerUpLeft,
+  Mic,
+  Pause,
+  Play,
+  RotateCcw,
+  Trash2,
+  WifiOff,
   X,
 } from "lucide-react";
 import toast from "react-hot-toast";
@@ -53,21 +61,605 @@ function StickerTransferRing({ mode }) {
   );
 }
 
+// Shared active HTMLAudioElement controller so playing one voice note pauses any previous one
+let activeWebVoiceAudio = null;
+let activeWebVoicePauseCb = null;
+
+function formatVoiceTime(ms) {
+  const safe = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
+}
+
+function buildVoiceBars(raw, target = 28) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return Array.from({ length: target }, (_, i) =>
+      Math.round(24 + Math.abs(Math.sin(i * 0.65)) * 42)
+    );
+  }
+  const out = [];
+  for (let i = 0; i < target; i++) {
+    const idx = Math.min(raw.length - 1, Math.floor((i / target) * raw.length));
+    out.push(Math.max(14, Math.min(100, Math.round(Number(raw[idx]) || 24))));
+  }
+  return out;
+}
+
+const WebVoiceBubble = React.memo(function WebVoiceBubble({
+  message,
+  isSender,
+  formattedTime,
+  replyTo,
+  replySenderLabel,
+  replyPreviewText,
+  onReply,
+}) {
+  const audioRef = useRef(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentMs, setCurrentMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(message.voiceDurationMs || 0);
+  const [speed, setSpeed] = useState(1);
+
+  const bars = useMemo(() => buildVoiceBars(message.voiceWaveform, 28), [message.voiceWaveform]);
+  const totalMs = durationMs || message.voiceDurationMs || 0;
+  const progress = totalMs > 0 ? Math.max(0, Math.min(1, currentMs / totalMs)) : 0;
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        if (activeWebVoiceAudio === audioRef.current) {
+          activeWebVoiceAudio = null;
+          activeWebVoicePauseCb = null;
+        }
+      }
+    };
+  }, []);
+
+  const ensureAudio = () => {
+    if (!message.voiceUri) return null;
+    if (!audioRef.current) {
+      const audio = new window.Audio(message.voiceUri);
+      audio.preload = "metadata";
+      audio.playbackRate = speed;
+      audio.onloadedmetadata = () => {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          setDurationMs(Math.round(audio.duration * 1000));
+        }
+      };
+      audio.ontimeupdate = () => {
+        setCurrentMs(Math.round((audio.currentTime || 0) * 1000));
+      };
+      audio.onended = () => {
+        setIsPlaying(false);
+        setCurrentMs(0);
+        if (activeWebVoiceAudio === audio) {
+          activeWebVoiceAudio = null;
+          activeWebVoicePauseCb = null;
+        }
+      };
+      audio.onpause = () => {
+        setIsPlaying(false);
+      };
+      audioRef.current = audio;
+    }
+    return audioRef.current;
+  };
+
+  const togglePlay = () => {
+    const audio = ensureAudio();
+    if (!audio) {
+      toast.error("Voice audio is unavailable in this browser");
+      return;
+    }
+    if (isPlaying) {
+      audio.pause();
+      return;
+    }
+    if (activeWebVoiceAudio && activeWebVoiceAudio !== audio) {
+      activeWebVoiceAudio.pause();
+      activeWebVoicePauseCb?.();
+    }
+    activeWebVoiceAudio = audio;
+    activeWebVoicePauseCb = () => setIsPlaying(false);
+    audio.playbackRate = speed;
+    audio
+      .play()
+      .then(() => setIsPlaying(true))
+      .catch(() => {
+        toast.error("Could not play voice message");
+      });
+  };
+
+  const handleSeek = (e) => {
+    const audio = ensureAudio();
+    if (!audio || totalMs <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const sec = (ratio * totalMs) / 1000;
+    audio.currentTime = sec;
+    setCurrentMs(Math.round(sec * 1000));
+  };
+
+  const cycleSpeed = () => {
+    const next = speed === 1 ? 1.5 : speed === 1.5 ? 2 : 1;
+    setSpeed(next);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = next;
+    }
+  };
+
+  return (
+    <div className={`flex items-center gap-1.5 max-w-[82%] ${isSender ? "flex-row-reverse" : "flex-row"}`}>
+      <div
+        className={`chat-bubble flex flex-col shadow-sm min-w-[232px] max-w-[280px] px-3 py-2.5 ${
+          isSender
+            ? "bg-primary text-primary-content rounded-[20px] rounded-br-md"
+            : "bg-base-200 text-base-content rounded-[20px] rounded-bl-md"
+        }`}
+      >
+        {replyTo && (
+          <div
+            className={`flex items-stretch rounded-lg overflow-hidden mb-2 text-xs ${
+              isSender ? "bg-black/15" : "bg-base-300/70"
+            }`}
+          >
+            <div className={`w-0.5 shrink-0 ${isSender ? "bg-primary-content" : "bg-primary"}`} />
+            <div className="px-2 py-1 min-w-0">
+              <div
+                className={`font-semibold text-[11px] truncate ${
+                  isSender ? "text-primary-content" : "text-primary"
+                }`}
+              >
+                {replySenderLabel}
+              </div>
+              <div
+                className={`truncate ${
+                  isSender ? "text-primary-content/80" : "text-base-content/70"
+                }`}
+              >
+                {replyPreviewText}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={togglePlay}
+            className={`size-9 rounded-full shrink-0 flex items-center justify-center transition-transform active:scale-95 ${
+              isSender
+                ? "bg-white/20 text-primary-content hover:bg-white/30"
+                : "bg-primary/15 text-primary hover:bg-primary/25"
+            }`}
+            aria-label={isPlaying ? "Pause voice message" : "Play voice message"}
+          >
+            {isPlaying ? (
+              <Pause className="size-4 fill-current" />
+            ) : (
+              <Play className="size-4 fill-current ml-0.5" />
+            )}
+          </button>
+
+          <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label="Seek voice message"
+              aria-valuemin={0}
+              aria-valuemax={totalMs}
+              aria-valuenow={currentMs}
+              onClick={handleSeek}
+              className="h-7 flex items-center justify-between gap-[2px] cursor-pointer select-none"
+            >
+              {bars.map((amp, idx) => {
+                const barProg = (idx + 0.5) / bars.length;
+                const active = barProg <= progress && (isPlaying || currentMs > 0);
+                return (
+                  <span
+                    key={idx}
+                    style={{ height: `${Math.max(18, amp)}%` }}
+                    className={`w-[3px] rounded-full transition-colors ${
+                      active
+                        ? isSender
+                          ? "bg-primary-content"
+                          : "bg-primary"
+                        : isSender
+                        ? "bg-primary-content/40"
+                        : "bg-base-content/30"
+                    }`}
+                  />
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <div className="flex items-center gap-1.5">
+                <span className={isSender ? "text-primary-content/80" : "text-base-content/60"}>
+                  {formatVoiceTime(isPlaying || currentMs > 0 ? currentMs : totalMs)}
+                </span>
+                {(isPlaying || currentMs > 0) && (
+                  <button
+                    type="button"
+                    onClick={cycleSpeed}
+                    className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${
+                      isSender
+                        ? "bg-white/20 text-primary-content"
+                        : "bg-primary/15 text-primary"
+                    }`}
+                  >
+                    {speed}x
+                  </button>
+                )}
+              </div>
+
+              <div
+                className={`flex items-center gap-1 ${
+                  isSender ? "text-primary-content/75" : "text-base-content/55"
+                }`}
+              >
+                <span>{formattedTime}</span>
+                {isSender &&
+                  (message.read ? (
+                    <CheckCheck className="size-3.5 text-info" />
+                  ) : message.delivered ? (
+                    <CheckCheck className="size-3.5 opacity-80" />
+                  ) : (
+                    <Check className="size-3.5 opacity-60" />
+                  ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => onReply(message)}
+        className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
+        title="Reply"
+        aria-label="Reply to voice message"
+      >
+        <CornerUpLeft className="size-3.5" />
+      </button>
+    </div>
+  );
+});
+
+const ChatMessageRow = React.memo(function ChatMessageRow({
+  message,
+  isSender,
+  myId,
+  senderAvatar,
+  peerName,
+  isFreshLive,
+  isSaved,
+  protectScreenshots,
+  onPreviewSticker,
+  onSaveSticker,
+  onReply,
+  onRetry,
+  onDelete,
+  onImageLoad,
+}) {
+  const formattedTime = useMemo(
+    () => formatMessageTime(message.createdAt),
+    [message.createdAt]
+  );
+
+  const animClass = isFreshLive
+    ? message.isSticker
+      ? "sticker-pop-in"
+      : "msg-pop-in"
+    : "";
+
+  const isUploadingSticker = message.isSticker && message.stickerStatus === "uploading";
+  const isDownloadingSticker = message.isSticker && message.stickerStatus === "downloading";
+  const isQueuedSticker = message.isSticker && message.stickerStatus === "queued";
+
+  const isTemp = Boolean(message._id?.toString().startsWith("temp_"));
+  const isPending = isTemp || message.status === "queued" || message.status === "sending";
+  const isFailed = message.status === "failed";
+
+  const replyTo = message.replyTo?.messageId ? message.replyTo : null;
+  const replySenderLabel = replyTo
+    ? replyTo.senderId === myId
+      ? "You"
+      : replyTo.senderName || peerName || "User"
+    : "";
+  const replyPreviewText = replyTo
+    ? replyTo.isVoice
+      ? "Voice message"
+      : replyTo.isSticker
+      ? "Sticker"
+      : replyTo.hasImage && !replyTo.text
+      ? "Photo"
+      : replyTo.text || "Message"
+    : "";
+
+  return (
+    <div className={`group chat ${isSender ? "chat-end" : "chat-start"} ${animClass}`}>
+      <div className="chat-image avatar">
+        <div className="size-9 rounded-full ring-1 ring-base-300/80 bg-base-200">
+          <img src={senderAvatar || "/avatar.png"} alt="profile pic" />
+        </div>
+      </div>
+
+      {message.isSticker ? (
+        <div className={`flex flex-col ${isSender ? "items-end" : "items-start"}`}>
+          {replyTo && (
+            <div className="flex items-stretch rounded-lg overflow-hidden mb-1 text-xs bg-base-200/90 border border-base-300/70 max-w-[190px]">
+              <div className="w-0.5 shrink-0 bg-primary" />
+              <div className="px-2 py-1 min-w-0">
+                <div className="font-semibold text-[11px] text-primary truncate">
+                  {replySenderLabel}
+                </div>
+                <div className="truncate text-base-content/70">{replyPreviewText}</div>
+              </div>
+            </div>
+          )}
+
+          {message.stickerUri ? (
+            <div
+              className="group/stk relative cursor-pointer"
+              onClick={() => onPreviewSticker(message)}
+            >
+              <img
+                src={message.stickerUri}
+                alt="Sticker"
+                draggable={!protectScreenshots}
+                onLoad={onImageLoad}
+                className={`w-36 h-36 sm:w-40 sm:h-40 object-contain select-none bg-transparent transition-opacity ${
+                  isUploadingSticker || isDownloadingSticker ? "opacity-75" : ""
+                }`}
+              />
+
+              {(isUploadingSticker || isDownloadingSticker) && (
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                  <StickerTransferRing
+                    mode={isUploadingSticker ? "upload" : "download"}
+                  />
+                </div>
+              )}
+
+              {!isUploadingSticker && !isDownloadingSticker && (
+                <button
+                  type="button"
+                  onClick={(e) => onSaveSticker(message, e)}
+                  disabled={isSaved}
+                  className={`absolute top-1.5 right-1.5 px-2 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 shadow transition-opacity ${
+                    isSaved
+                      ? "bg-base-300/90 text-base-content/80 opacity-0 group-hover/stk:opacity-100"
+                      : "bg-black/75 text-white hover:bg-primary opacity-0 group-hover/stk:opacity-100"
+                  }`}
+                  title={isSaved ? "Saved in Chatter" : "Save sticker to Chatter"}
+                >
+                  {isSaved ? (
+                    <>
+                      <BookmarkCheck className="size-3" />
+                      <span>Saved</span>
+                    </>
+                  ) : (
+                    <>
+                      <BookmarkPlus className="size-3" />
+                      <span>Save</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="w-36 h-36 sm:w-40 sm:h-40 rounded-2xl bg-base-200/80 animate-pulse flex flex-col items-center justify-center gap-2 text-xs text-base-content/65">
+              <StickerTransferRing mode="download" />
+              <span>Downloading...</span>
+            </div>
+          )}
+
+          <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-base-200/85 text-[10px] text-base-content/60">
+            <span>{formattedTime}</span>
+            {isSender &&
+              (message.stickerStatus === "failed" ? (
+                <AlertCircle className="size-3 text-error" />
+              ) : isQueuedSticker ? (
+                <Clock className="size-3" />
+              ) : isUploadingSticker ? (
+                <ArrowUp className="size-3 text-primary animate-pulse" />
+              ) : message.read ? (
+                <CheckCheck className="size-3 text-info" />
+              ) : message.delivered ? (
+                <CheckCheck className="size-3 opacity-75" />
+              ) : (
+                <Check className="size-3 opacity-55" />
+              ))}
+          </div>
+
+          {isSender && message.stickerStatus === "failed" && (
+            <div className="mt-1 inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-error/15 text-error text-[11px] font-medium">
+              <button
+                type="button"
+                onClick={() => onRetry(message)}
+                className="inline-flex items-center gap-1 hover:underline"
+              >
+                <RotateCcw className="size-3" />
+                <span>Not sent · Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDelete(message)}
+                className="opacity-75 hover:opacity-100"
+                title="Discard sticker"
+              >
+                <Trash2 className="size-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      ) : message.isVoice ? (
+        <WebVoiceBubble
+          message={message}
+          isSender={isSender}
+          formattedTime={formattedTime}
+          replyTo={replyTo}
+          replySenderLabel={replySenderLabel}
+          replyPreviewText={replyPreviewText}
+          onReply={onReply}
+        />
+      ) : (
+        <div className={`flex items-center gap-1.5 max-w-[80%] ${isSender ? "flex-row-reverse" : "flex-row"}`}>
+          <div
+            className={`chat-bubble flex flex-col shadow-sm ${
+              isSender
+                ? "bg-primary text-primary-content rounded-[20px] rounded-br-md"
+                : "bg-base-200 text-base-content rounded-[20px] rounded-bl-md"
+            }`}
+          >
+            {replyTo && (
+              <div
+                className={`flex items-stretch rounded-lg overflow-hidden mb-1.5 text-xs ${
+                  isSender ? "bg-black/15" : "bg-base-300/70"
+                }`}
+              >
+                <div
+                  className={`w-0.5 shrink-0 ${
+                    isSender ? "bg-primary-content" : "bg-primary"
+                  }`}
+                />
+                <div className="px-2 py-1 min-w-0">
+                  <div
+                    className={`font-semibold text-[11px] truncate ${
+                      isSender ? "text-primary-content" : "text-primary"
+                    }`}
+                  >
+                    {replySenderLabel}
+                  </div>
+                  <div
+                    className={`truncate ${
+                      isSender ? "text-primary-content/80" : "text-base-content/70"
+                    }`}
+                  >
+                    {replyPreviewText}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {message.image && (
+              <div className="relative mb-1.5">
+                <img
+                  src={message.image}
+                  alt="Attachment"
+                  draggable={!protectScreenshots}
+                  onLoad={onImageLoad}
+                  className={`sm:max-w-[240px] max-h-[260px] object-cover rounded-xl transition-opacity ${
+                    isSender && (isPending || isFailed) ? "opacity-75" : ""
+                  }`}
+                />
+                {isSender && isPending && !isFailed && (
+                  <div className="absolute top-2 right-2 size-7 rounded-full bg-black/65 text-white flex items-center justify-center">
+                    {message.status === "sending" ? (
+                      <span className="loading loading-spinner loading-xs" />
+                    ) : (
+                      <Clock className="size-3.5" />
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {message.text && (
+              <p className="whitespace-pre-wrap break-words leading-relaxed">
+                {message.text}
+              </p>
+            )}
+
+            <div
+              className={`flex items-center gap-1 mt-1 text-[10px] ${
+                isSender
+                  ? "justify-end text-primary-content/75"
+                  : "justify-start text-base-content/55"
+              }`}
+            >
+              {message.isEdited && <span className="italic opacity-80">edited</span>}
+              <span>{formattedTime}</span>
+              {isSender &&
+                (isFailed ? (
+                  <AlertCircle className="size-3.5 text-warning" />
+                ) : isPending ? (
+                  <Clock className="size-3" />
+                ) : message.read ? (
+                  <CheckCheck className="size-3.5 text-info" />
+                ) : message.delivered ? (
+                  <CheckCheck className="size-3.5 opacity-80" />
+                ) : (
+                  <Check className="size-3.5 opacity-60" />
+                ))}
+            </div>
+
+            {isSender && isFailed && (
+              <div className="mt-1.5 pt-1.5 border-t border-primary-content/20 flex items-center justify-between gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => onRetry(message)}
+                  className="inline-flex items-center gap-1 font-semibold text-warning hover:underline"
+                >
+                  <RotateCcw className="size-3" />
+                  <span>Not sent · Retry</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(message)}
+                  className="opacity-75 hover:opacity-100"
+                  title="Discard message"
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {!isTemp && (
+            <button
+              type="button"
+              onClick={() => onReply(message)}
+              className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
+              title="Reply"
+              aria-label="Reply to message"
+            >
+              <CornerUpLeft className="size-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 function ChatContainer() {
-  const {
-    messages,
-    getMessages,
-    isMessagesLoading,
-    selectedUser,
-    typingUsers,
-  } = useChatStore();
-  const { authUser } = useAuthStore();
-  const { packs, saveStickerToCollection } = useStickerStore();
-  const { peerScreenshotPrivacy } = usePrivacyStore();
+  const messages = useChatStore((s) => s.messages);
+  const getMessages = useChatStore((s) => s.getMessages);
+  const isMessagesLoading = useChatStore((s) => s.isMessagesLoading);
+  const selectedUser = useChatStore((s) => s.selectedUser);
+  const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
+  const retryMessage = useChatStore((s) => s.retryMessage);
+  const retrySticker = useChatStore((s) => s.retrySticker);
+  const deleteLocalOrServerMessage = useChatStore((s) => s.deleteLocalOrServerMessage);
+  const isTyping = useChatStore((s) =>
+    Boolean(s.selectedUser?._id && s.typingUsers?.[s.selectedUser._id])
+  );
+  const typingActivity = useChatStore((s) =>
+    s.selectedUser?._id ? s.typingActivityByUser?.[s.selectedUser._id] || null : null
+  );
+  const authUser = useAuthStore((s) => s.authUser);
+  const isSocketConnected = useAuthStore((s) => s.isSocketConnected);
+  const packs = useStickerStore((s) => s.packs);
+  const saveStickerToCollection = useStickerStore((s) => s.saveStickerToCollection);
+  const peerPrivacyOverride = usePrivacyStore((s) =>
+    selectedUser?._id ? s.peerScreenshotPrivacy[selectedUser._id] : undefined
+  );
   const protectScreenshots = Boolean(
-    selectedUser?._id && peerScreenshotPrivacy[selectedUser._id] !== undefined
-      ? peerScreenshotPrivacy[selectedUser._id]
-      : selectedUser?.screenshotPrivacy
+    peerPrivacyOverride !== undefined ? peerPrivacyOverride : selectedUser?.screenshotPrivacy
   );
 
   const [previewSticker, setPreviewSticker] = useState(null);
@@ -83,11 +675,16 @@ function ChatContainer() {
     return hashes;
   }, [packs]);
 
-  const messageEndRef = useRef(null);
-  const initialLoadDone = useRef(false);
+  const scrollContainerRef = useRef(null);
+  const isNearBottomRef = useRef(true);
+  const lastPeerIdRef = useRef(null);
   const mountTimeRef = useRef(Date.now());
 
-  const isTyping = Boolean(selectedUser?._id && typingUsers?.[selectedUser._id]);
+  const scrollToBottom = useCallback((behavior = "auto") => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, []);
 
   useEffect(() => {
     if (!protectScreenshots) {
@@ -99,11 +696,13 @@ function ChatContainer() {
   }, [protectScreenshots]);
 
   useEffect(() => {
-    initialLoadDone.current = false;
+    if (!selectedUser?._id) return;
+    lastPeerIdRef.current = selectedUser._id;
+    isNearBottomRef.current = true;
     mountTimeRef.current = Date.now();
     useChatStore.getState().purgeExpiredLocalMessages();
     getMessages(selectedUser._id);
-  }, [selectedUser._id, getMessages]);
+  }, [selectedUser?._id, getMessages]);
 
   useEffect(() => {
     let earliestMs = Infinity;
@@ -122,259 +721,218 @@ function ChatContainer() {
     return () => clearTimeout(timer);
   }, [messages]);
 
+  // Smart scroll: snap on chat switch, smooth-scroll on new messages ONLY if user is near bottom or just sent
+  const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastMessageKey = lastMessage ? lastMessage.localId || lastMessage._id : null;
+  const prevSwitchedPeerRef = useRef(null);
+
   useEffect(() => {
-    if (messageEndRef.current) {
-      requestAnimationFrame(() => {
-        messageEndRef.current?.scrollIntoView({
-          behavior: initialLoadDone.current ? "smooth" : "auto",
-        });
-        initialLoadDone.current = true;
-      });
-    }
-  }, [messages.length, isTyping]);
-
-  const handleSaveSticker = async (stickerMsg, e) => {
-    if (e) e.stopPropagation();
-    if (!stickerMsg?.stickerHash || savingSticker) return;
-    setSavingSticker(true);
-    const res = await saveStickerToCollection({
-      stickerHash: stickerMsg.stickerHash,
-      stickerUri: stickerMsg.stickerUri,
-      isAnimated: stickerMsg.isAnimated,
-    });
-    setSavingSticker(false);
-    if (res.ok) {
-      toast.success(res.message);
-    } else {
-      toast.error(res.message);
-    }
-  };
-
-  if (isMessagesLoading) {
-    return (
-      <div className="flex-1 flex flex-col overflow-auto">
-        <ChatHeader />
-        <MessageSkeleton />
-        <MessageInput />
-      </div>
+    if (isMessagesLoading) return;
+    const switchedPeer = prevSwitchedPeerRef.current !== selectedUser?._id;
+    const sentByMe = Boolean(
+      lastMessage &&
+        lastMessage.senderId === authUser?._id &&
+        lastMessage.clientCreatedAt &&
+        lastMessage.clientCreatedAt >= mountTimeRef.current
     );
-  }
+
+    if (switchedPeer) {
+      prevSwitchedPeerRef.current = selectedUser?._id;
+      requestAnimationFrame(() => scrollToBottom("auto"));
+      return;
+    }
+
+    if (sentByMe || isNearBottomRef.current) {
+      requestAnimationFrame(() => scrollToBottom("smooth"));
+    }
+  }, [
+    selectedUser?._id,
+    isMessagesLoading,
+    messages.length,
+    lastMessageKey,
+    isTyping,
+    authUser?._id,
+    lastMessage,
+    scrollToBottom,
+  ]);
+
+  const handleScrollContainer = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  }, []);
+
+  const handleImageLoad = useCallback(() => {
+    if (isNearBottomRef.current) {
+      scrollToBottom("auto");
+    }
+  }, [scrollToBottom]);
+
+  const handleSaveSticker = useCallback(
+    async (stickerMsg, e) => {
+      if (e) e.stopPropagation();
+      if (!stickerMsg?.stickerHash || savingSticker) return;
+      setSavingSticker(true);
+      const res = await saveStickerToCollection({
+        stickerHash: stickerMsg.stickerHash,
+        stickerUri: stickerMsg.stickerUri,
+        isAnimated: stickerMsg.isAnimated,
+      });
+      setSavingSticker(false);
+      if (res.ok) {
+        toast.success(res.message);
+      } else {
+        toast.error(res.message);
+      }
+    },
+    [savingSticker, saveStickerToCollection]
+  );
+
+  const handleReply = useCallback(
+    (msg) => {
+      setReplyingToMessage(msg);
+    },
+    [setReplyingToMessage]
+  );
+
+  const handleRetry = useCallback(
+    (msg) => {
+      if (!selectedUser?._id) return;
+      if (msg.isSticker) {
+        retrySticker(msg._id, selectedUser._id);
+        return;
+      }
+      retryMessage(msg.localId || msg._id, selectedUser._id);
+    },
+    [retryMessage, retrySticker, selectedUser?._id]
+  );
+
+  const handleDelete = useCallback(
+    (msg) => {
+      if (!selectedUser?._id) return;
+      deleteLocalOrServerMessage(msg.localId || msg._id, selectedUser._id);
+    },
+    [deleteLocalOrServerMessage, selectedUser?._id]
+  );
+
+  if (!selectedUser) return null;
 
   const firstName = selectedUser?.fullName?.split(" ")[0] || "them";
   const previewIsSaved = Boolean(
     previewSticker?.stickerHash && savedHashes.has(previewSticker.stickerHash)
   );
 
+  // Stable component tree: ChatHeader -> content/skeleton -> MessageInput (never unmounts composer!)
   return (
-    <div className="flex-1 flex flex-col overflow-auto relative max-sm:pt-12 max-sm:-mt-2">
+    <div className="flex-1 flex flex-col overflow-hidden relative max-sm:pt-12 max-sm:-mt-2">
       <ChatHeader />
 
-      <div
-        onContextMenu={(e) => {
-          if (protectScreenshots) e.preventDefault();
-        }}
-        className={`flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2.5 chat-scroll-container relative max-sm:pb-28 ${
-          protectScreenshots ? "privacy-protected-media" : ""
-        }`}
-      >
-        {messages.length === 0 && !isTyping ? (
-          <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6 select-none">
-            <div className="size-20 rounded-full overflow-hidden ring-2 ring-base-300 shadow-md bg-base-200 mb-3.5">
-              <img
-                src={selectedUser.profilePic || "/avatar.png"}
-                alt={selectedUser.fullName}
-                className="w-full h-full object-cover"
-              />
-            </div>
-            <h3 className="text-lg font-semibold tracking-tight">
-              {selectedUser.fullName}
-            </h3>
-            <p className="text-sm text-base-content/55 mt-1">
-              Say hello to {firstName}
-            </p>
-          </div>
-        ) : (
-          messages.map((message) => {
-            const isSender = message.senderId === authUser?._id;
-            const isFreshLive = Boolean(
-              message.clientCreatedAt && message.clientCreatedAt >= mountTimeRef.current
-            );
-            const animClass = isFreshLive
-              ? message.isSticker
-                ? "sticker-pop-in"
-                : "msg-pop-in"
-              : "";
+      {!isSocketConnected && (
+        <div className="px-4 py-1.5 bg-warning/15 border-b border-warning/25 text-warning text-xs font-medium flex items-center justify-center gap-2 shrink-0">
+          <WifiOff className="size-3.5" />
+          <span>Connecting... Messages will send automatically when back online.</span>
+        </div>
+      )}
 
-            const isUploading = message.isSticker && message.stickerStatus === "uploading";
-            const isDownloading =
-              message.isSticker && message.stickerStatus === "downloading";
-            const isQueued = message.isSticker && message.stickerStatus === "queued";
-            const isSaved = Boolean(
-              message.stickerHash && savedHashes.has(message.stickerHash)
-            );
-
-            return (
-              <div
-                key={message.localId || message._id}
-                className={`chat ${isSender ? "chat-end" : "chat-start"} ${animClass}`}
-              >
-                <div className="chat-image avatar">
-                  <div className="size-9 rounded-full ring-1 ring-base-300/80 bg-base-200">
-                    <img
-                      src={
-                        isSender
-                          ? authUser.profilePic || "/avatar.png"
-                          : selectedUser.profilePic || "/avatar.png"
-                      }
-                      alt="profile pic"
-                    />
-                  </div>
-                </div>
-
-                {message.isSticker ? (
-                  <div
-                    className={`flex flex-col ${isSender ? "items-end" : "items-start"}`}
-                  >
-                    {message.stickerUri ? (
-                      <div
-                        className="group relative cursor-pointer"
-                        onClick={() => setPreviewSticker(message)}
-                      >
-                        <img
-                          src={message.stickerUri}
-                          alt="Sticker"
-                          draggable={!protectScreenshots}
-                          className={`w-36 h-36 sm:w-40 sm:h-40 object-contain select-none bg-transparent transition-opacity ${
-                            isUploading || isDownloading ? "opacity-75" : ""
-                          }`}
-                        />
-
-                        {(isUploading || isDownloading) && (
-                          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                            <StickerTransferRing
-                              mode={isUploading ? "upload" : "download"}
-                            />
-                          </div>
-                        )}
-
-                        {!isUploading && !isDownloading && (
-                          <button
-                            type="button"
-                            onClick={(e) => handleSaveSticker(message, e)}
-                            disabled={isSaved}
-                            className={`absolute top-1.5 right-1.5 px-2 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 shadow transition-opacity ${
-                              isSaved
-                                ? "bg-base-300/90 text-base-content/80 opacity-0 group-hover:opacity-100"
-                                : "bg-black/75 text-white hover:bg-primary opacity-0 group-hover:opacity-100"
-                            }`}
-                            title={isSaved ? "Saved in Chatter" : "Save sticker to Chatter"}
-                          >
-                            {isSaved ? (
-                              <>
-                                <BookmarkCheck className="size-3" />
-                                <span>Saved</span>
-                              </>
-                            ) : (
-                              <>
-                                <BookmarkPlus className="size-3" />
-                                <span>Save</span>
-                              </>
-                            )}
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="w-36 h-36 sm:w-40 sm:h-40 rounded-2xl bg-base-200/80 animate-pulse flex flex-col items-center justify-center gap-2 text-xs text-base-content/65">
-                        <StickerTransferRing mode="download" />
-                        <span>Downloading...</span>
-                      </div>
-                    )}
-
-                    <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-base-200/85 text-[10px] text-base-content/60">
-                      <span>{formatMessageTime(message.createdAt)}</span>
-                      {isSender &&
-                        (isQueued ? (
-                          <Clock className="size-3" />
-                        ) : isUploading ? (
-                          <ArrowUp className="size-3 text-primary animate-pulse" />
-                        ) : message.read ? (
-                          <CheckCheck className="size-3 text-info" />
-                        ) : message.delivered ? (
-                          <CheckCheck className="size-3 opacity-75" />
-                        ) : (
-                          <Check className="size-3 opacity-55" />
-                        ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div
-                    className={`chat-bubble flex flex-col shadow-sm ${
-                      isSender
-                        ? "bg-primary text-primary-content rounded-[20px] rounded-br-md"
-                        : "bg-base-200 text-base-content rounded-[20px] rounded-bl-md"
-                    }`}
-                  >
-                    {message.image && (
-                      <img
-                        src={message.image}
-                        alt="Attachment"
-                        draggable={!protectScreenshots}
-                        className="sm:max-w-[220px] rounded-xl mb-1.5"
-                      />
-                    )}
-                    {message.text && (
-                      <p className="whitespace-pre-wrap break-words leading-relaxed">
-                        {message.text}
-                      </p>
-                    )}
-
-                    <div
-                      className={`flex items-center gap-1 mt-1 text-[10px] ${
-                        isSender
-                          ? "justify-end text-primary-content/75"
-                          : "justify-start text-base-content/55"
-                      }`}
-                    >
-                      <span>{formatMessageTime(message.createdAt)}</span>
-                      {isSender &&
-                        (message._id?.toString().startsWith("temp_") ? (
-                          <Clock className="size-3" />
-                        ) : message.read ? (
-                          <CheckCheck className="size-3.5 text-info" />
-                        ) : message.delivered ? (
-                          <CheckCheck className="size-3.5 opacity-80" />
-                        ) : (
-                          <Check className="size-3.5 opacity-60" />
-                        ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
-
-        {isTyping && (
-          <div className="chat chat-start msg-pop-in">
-            <div className="chat-image avatar">
-              <div className="size-9 rounded-full ring-1 ring-base-300/80 bg-base-200">
+      {isMessagesLoading ? (
+        <MessageSkeleton />
+      ) : (
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScrollContainer}
+          onContextMenu={(e) => {
+            if (protectScreenshots) e.preventDefault();
+          }}
+          className={`flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-2.5 chat-scroll-container relative max-sm:pb-28 ${
+            protectScreenshots ? "privacy-protected-media" : ""
+          }`}
+        >
+          {messages.length === 0 && !isTyping ? (
+            <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6 select-none">
+              <div className="size-20 rounded-full overflow-hidden ring-2 ring-base-300 shadow-md bg-base-200 mb-3.5">
                 <img
                   src={selectedUser.profilePic || "/avatar.png"}
-                  alt="profile pic"
+                  alt={selectedUser.fullName}
+                  className="w-full h-full object-cover"
                 />
               </div>
+              <h3 className="text-lg font-semibold tracking-tight">
+                {selectedUser.fullName}
+              </h3>
+              <p className="text-sm text-base-content/55 mt-1">
+                Say hello to {firstName}
+              </p>
             </div>
-            <div className="chat-bubble bg-base-200 rounded-[20px] rounded-bl-md flex items-center gap-1.5 py-3 px-4">
-              <span className="size-2 rounded-full bg-base-content/55 animate-bounce [animation-delay:0ms]" />
-              <span className="size-2 rounded-full bg-base-content/55 animate-bounce [animation-delay:150ms]" />
-              <span className="size-2 rounded-full bg-base-content/55 animate-bounce [animation-delay:300ms]" />
-            </div>
-          </div>
-        )}
+          ) : (
+            messages.map((message) => {
+              const isSender = message.senderId === authUser?._id;
+              const isFreshLive = Boolean(
+                message.clientCreatedAt && message.clientCreatedAt >= mountTimeRef.current
+              );
+              const isSaved = Boolean(
+                message.stickerHash && savedHashes.has(message.stickerHash)
+              );
 
-        <div ref={messageEndRef} />
-        <ScrollToTheBottom />
-      </div>
+              return (
+                <ChatMessageRow
+                  key={message.localId || message._id}
+                  message={message}
+                  isSender={isSender}
+                  myId={authUser?._id}
+                  senderAvatar={
+                    isSender
+                      ? authUser?.profilePic || "/avatar.png"
+                      : selectedUser.profilePic || "/avatar.png"
+                  }
+                  peerName={selectedUser.fullName}
+                  isFreshLive={isFreshLive}
+                  isSaved={isSaved}
+                  protectScreenshots={protectScreenshots}
+                  onPreviewSticker={setPreviewSticker}
+                  onSaveSticker={handleSaveSticker}
+                  onReply={handleReply}
+                  onRetry={handleRetry}
+                  onDelete={handleDelete}
+                  onImageLoad={handleImageLoad}
+                />
+              );
+            })
+          )}
+
+          {isTyping && (
+            <div className="chat chat-start msg-pop-in">
+              <div className="chat-image avatar">
+                <div className="size-9 rounded-full ring-1 ring-base-300/80 bg-base-200">
+                  <img
+                    src={selectedUser.profilePic || "/avatar.png"}
+                    alt="profile pic"
+                  />
+                </div>
+              </div>
+              <div className="chat-bubble bg-base-200 rounded-[20px] rounded-bl-md flex items-center gap-1.5 py-2.5 px-4 min-h-0">
+                {typingActivity === "recording" ? (
+                  <>
+                    <Mic className="size-3.5 text-emerald-500 animate-pulse shrink-0" />
+                    <span className="text-xs font-medium text-base-content/75">
+                      Recording audio...
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="size-2 rounded-full bg-base-content/55 animate-bounce [animation-delay:0ms]" />
+                    <span className="size-2 rounded-full bg-base-content/55 animate-bounce [animation-delay:150ms]" />
+                    <span className="size-2 rounded-full bg-base-content/55 animate-bounce [animation-delay:300ms]" />
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          <ScrollToTheBottom scrollContainerRef={scrollContainerRef} />
+        </div>
+      )}
+
+      <MessageInput />
 
       {/* Sticker Preview & Save-to-Chatter Lightbox Modal */}
       {previewSticker && (
@@ -430,8 +988,6 @@ function ChatContainer() {
           </button>
         </div>
       )}
-
-      <MessageInput />
     </div>
   );
 }

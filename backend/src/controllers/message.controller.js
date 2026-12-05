@@ -1,13 +1,16 @@
 import User from "../models/user.model.js";
 import Message from '../models/message.model.js'
-import cloudinary from "../lib/cloudinary.js";
-import { getReciverSocketId, io } from "../lib/socket.js";
+import cloudinary, {
+    isTrustedCloudinaryUrl,
+    uploadChatImageBuffer,
+    uploadChatImageDataUri,
+} from "../lib/cloudinary.js";
+import { getReciverSocketId, hasActiveMobileSocket, io } from "../lib/socket.js";
 import Friendship from "../models/friendships.model.js";
 import mongoose from "mongoose";
 import { checkAreFriends } from "../lib/friendshipCache.js";
 import {
-    buildMessagePayload,
-    persistMessageInBackground,
+    createDurableMessage,
     markConversationReadFast,
     markMessagesDelivered,
     purgeExpiredMessagesNow,
@@ -18,8 +21,11 @@ import {
     cancelPendingMessageById,
     updatePendingMessageText,
     getPendingMessagesForUser,
+    recordDeletedTombstone,
     runWithMessageIdempotency,
+    primePairSeq,
 } from "../lib/messageService.js";
+import Conversation from "../models/conversation.model.js";
 import ConversationClear, { getConversationPairKey } from "../models/conversationClear.model.js";
 import ConversationSetting, { ALLOWED_DISAPPEAR_DURATIONS_MS } from "../models/conversationSetting.model.js";
 import {
@@ -61,18 +67,23 @@ export const getUserForSidebar = async (req, res) => {
 export const getMessages = async (req, res) => {
     try {
         const { id: userToChatId } = req.params;
-        const { after, before, limit } = req.query;
+        const { after, afterSeq, updatedAfter, before, limit } = req.query;
         const myId = req.user._id;
         const now = new Date();
+
+        if (!mongoose.Types.ObjectId.isValid(userToChatId)) {
+            return res.status(400).json({ message: "Invalid peer id" });
+        }
 
         if (await isBlockedBetween(myId, userToChatId)) {
             return res.status(403).json({ message: "This user is unavailable.", blocked: true });
         }
 
-        // Background delivery confirmation + expired purge
+        // Background delivery confirmation + throttled expired purge
         markMessagesDelivered(myId, io, userToChatId);
         purgeExpiredMessagesNow();
 
+        const pairKey = getConversationPairKey(myId, userToChatId);
         const baseFilter = {
             $or: [
                 { senderId: myId, receiverId: userToChatId },
@@ -89,27 +100,120 @@ export const getMessages = async (req, res) => {
             ],
         };
 
-        // Incremental delta sync: fetch only messages created after a cursor timestamp
+        const parsedUpdatedAfter =
+            typeof updatedAfter === "string" && updatedAfter.trim()
+                ? new Date(updatedAfter)
+                : null;
+        const hasValidUpdatedAfter = Boolean(
+            parsedUpdatedAfter && !Number.isNaN(parsedUpdatedAfter.getTime())
+        );
+
+        // Helper: fetch edits, delivery/read receipt updates, and single-message delete tombstones
+        const fetchDeltaUpdates = async (convDoc) => {
+            if (!hasValidUpdatedAfter) {
+                return { updatedMessages: [], deletedIds: [] };
+            }
+            const updatedMessages = await Message.find({
+                ...baseFilter,
+                updatedAt: { $gt: parsedUpdatedAfter },
+            })
+                .sort({ updatedAt: 1, _id: 1 })
+                .limit(200)
+                .lean();
+
+            const deletedIds = Array.isArray(convDoc?.deletedTombstones)
+                ? convDoc.deletedTombstones
+                      .filter(
+                          (t) =>
+                              t?.messageId &&
+                              t?.deletedAt &&
+                              new Date(t.deletedAt).getTime() > parsedUpdatedAfter.getTime()
+                      )
+                      .map((t) => t.messageId.toString())
+                : [];
+            return { updatedMessages, deletedIds };
+        };
+
+        // Preferred gap-free delta sync via monotonic per-conversation `afterSeq`
+        const parsedAfterSeq =
+            typeof afterSeq === "string" && afterSeq.trim() !== ""
+                ? Number.parseInt(afterSeq, 10)
+                : NaN;
+        if (!Number.isNaN(parsedAfterSeq) && parsedAfterSeq >= 0) {
+            const [deltaMessages, clearDoc, convDoc, disappearAfterMs, peerPrivacy] =
+                await Promise.all([
+                    Message.find({
+                        participantsKey: pairKey,
+                        seq: { $gt: parsedAfterSeq },
+                        $or: [
+                            { expiresAt: null },
+                            { expiresAt: { $exists: false } },
+                            { expiresAt: { $gt: now } },
+                        ],
+                    })
+                        .sort({ seq: 1, createdAt: 1, _id: 1 })
+                        .limit(250)
+                        .lean(),
+                    ConversationClear.findOne({ participantsKey: pairKey })
+                        .select("clearedAt")
+                        .lean(),
+                    Conversation.findOne({ participantsKey: pairKey })
+                        .select("lastSeq deletedTombstones")
+                        .lean(),
+                    getDisappearDurationMs(myId, userToChatId),
+                    getUserPrivacy(userToChatId),
+                ]);
+
+            primePairSeq(pairKey, convDoc?.lastSeq);
+            const { updatedMessages, deletedIds } = await fetchDeltaUpdates(convDoc);
+
+            return res.status(200).json({
+                messages: deltaMessages,
+                updatedMessages,
+                deletedIds,
+                lastSeq: Number(convDoc?.lastSeq) || 0,
+                clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
+                disappearAfterMs,
+                peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
+                serverNow: new Date().toISOString(),
+            });
+        }
+
+        // Backward-compatible incremental delta sync via `after=<ISO>` (with >= 1ms overlap safety handled by client dedupe)
         if (typeof after === "string" && after.trim()) {
             const afterDate = new Date(after);
             if (!Number.isNaN(afterDate.getTime())) {
+                // Subtract 1ms so same-millisecond sibling messages are NEVER skipped across cursors
+                const safeAfterDate = new Date(afterDate.getTime() - 1);
                 if (req.query.syncMeta === "1") {
-                    const pairKey = getConversationPairKey(myId, userToChatId);
-                    const [deltaMessages, clearDoc, serverCount, disappearAfterMs, peerPrivacy] = await Promise.all([
-                        Message.find({
-                            ...baseFilter,
-                            createdAt: { $gt: afterDate },
-                        }).sort({ createdAt: 1 }),
-                        ConversationClear.findOne({ participantsKey: pairKey })
-                            .select("clearedAt")
-                            .lean(),
-                        Message.countDocuments(baseFilter),
-                        getDisappearDurationMs(myId, userToChatId),
-                        getUserPrivacy(userToChatId),
-                    ]);
+                    const [deltaMessages, clearDoc, convDoc, serverCount, disappearAfterMs, peerPrivacy] =
+                        await Promise.all([
+                            Message.find({
+                                ...baseFilter,
+                                createdAt: { $gt: safeAfterDate },
+                            })
+                                .sort({ createdAt: 1, _id: 1 })
+                                .limit(250)
+                                .lean(),
+                            ConversationClear.findOne({ participantsKey: pairKey })
+                                .select("clearedAt")
+                                .lean(),
+                            Conversation.findOne({ participantsKey: pairKey })
+                                .select("lastSeq deletedTombstones")
+                                .lean(),
+                            Message.countDocuments(baseFilter),
+                            getDisappearDurationMs(myId, userToChatId),
+                            getUserPrivacy(userToChatId),
+                        ]);
+
+                    primePairSeq(pairKey, convDoc?.lastSeq);
+            const { updatedMessages, deletedIds } = await fetchDeltaUpdates(convDoc);
 
                     return res.status(200).json({
                         messages: deltaMessages,
+                        updatedMessages,
+                        deletedIds,
+                        lastSeq: Number(convDoc?.lastSeq) || 0,
                         clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                         serverCount,
                         disappearAfterMs,
@@ -120,8 +224,11 @@ export const getMessages = async (req, res) => {
 
                 const deltaMessages = await Message.find({
                     ...baseFilter,
-                    createdAt: { $gt: afterDate },
-                }).sort({ createdAt: 1 });
+                    createdAt: { $gt: safeAfterDate },
+                })
+                    .sort({ createdAt: 1, _id: 1 })
+                    .limit(250)
+                    .lean();
                 return res.status(200).json(deltaMessages);
             }
         }
@@ -140,18 +247,23 @@ export const getMessages = async (req, res) => {
             }
 
             if (req.query.syncMeta === "1" && !before) {
-                const pairKey = getConversationPairKey(myId, userToChatId);
-                const [recentDesc, clearDoc, disappearAfterMs, peerPrivacy] = await Promise.all([
-                    Message.find(queryFilter).sort({ createdAt: -1 }).limit(safeLimit),
+                const [recentDesc, clearDoc, convDoc, disappearAfterMs, peerPrivacy] = await Promise.all([
+                    Message.find(queryFilter).sort({ createdAt: -1, _id: -1 }).limit(safeLimit).lean(),
                     ConversationClear.findOne({ participantsKey: pairKey })
                         .select("clearedAt")
+                        .lean(),
+                    Conversation.findOne({ participantsKey: pairKey })
+                        .select("lastSeq")
                         .lean(),
                     getDisappearDurationMs(myId, userToChatId),
                     getUserPrivacy(userToChatId),
                 ]);
 
+                primePairSeq(pairKey, convDoc?.lastSeq);
+
                 return res.status(200).json({
                     messages: recentDesc.reverse(),
+                    lastSeq: Number(convDoc?.lastSeq) || 0,
                     clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                     disappearAfterMs,
                     peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
@@ -160,24 +272,28 @@ export const getMessages = async (req, res) => {
             }
 
             const recentDesc = await Message.find(queryFilter)
-                .sort({ createdAt: -1 })
-                .limit(safeLimit);
+                .sort({ createdAt: -1, _id: -1 })
+                .limit(safeLimit)
+                .lean();
 
             return res.status(200).json(recentDesc.reverse());
         }
 
         if (req.query.syncMeta === "1") {
-            const pairKey = getConversationPairKey(myId, userToChatId);
-            const [messages, clearDoc, disappearAfterMs, peerPrivacy] = await Promise.all([
-                Message.find(baseFilter).sort({ createdAt: 1 }),
+            const [recentDesc, clearDoc, convDoc, disappearAfterMs, peerPrivacy] = await Promise.all([
+                Message.find(baseFilter).sort({ createdAt: -1, _id: -1 }).limit(300).lean(),
                 ConversationClear.findOne({ participantsKey: pairKey })
                     .select("clearedAt")
+                    .lean(),
+                Conversation.findOne({ participantsKey: pairKey })
+                    .select("lastSeq")
                     .lean(),
                 getDisappearDurationMs(myId, userToChatId),
                 getUserPrivacy(userToChatId),
             ]);
             return res.status(200).json({
-                messages,
+                messages: recentDesc.reverse(),
+                lastSeq: Number(convDoc?.lastSeq) || 0,
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                 disappearAfterMs,
                 peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
@@ -185,20 +301,64 @@ export const getMessages = async (req, res) => {
             });
         }
 
-        // Default unpaginated response (100% backward compatible with Web client)
-        const messages = await Message.find(baseFilter).sort({ createdAt: 1 });
-        res.status(200).json(messages);
+        // Default response (capped safely to prevent OOM on huge histories)
+        const recentDesc = await Message.find(baseFilter)
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(300)
+            .lean();
+        res.status(200).json(recentDesc.reverse());
     } catch (error) {
         console.log('Error in Getmessages: ', error.message);
         res.status(500).json({ message: 'Internal Server Error' });
     }
 }
 
+export const uploadChatImageHttp = async (req, res) => {
+    try {
+        const contentType = req.headers["content-type"] || "image/jpeg";
+        const body = req.body;
+
+        if (Buffer.isBuffer(body) && body.length > 0) {
+            const uploaded = await uploadChatImageBuffer(body, contentType);
+            return res.status(200).json({ ok: true, ...uploaded });
+        }
+
+        // Optional JSON data-URI fallback for environments that cannot send raw binary
+        if (body && typeof body.image === "string" && body.image.startsWith("data:image/")) {
+            const imageUrl = await uploadChatImageDataUri(body.image);
+            return res.status(200).json({ ok: true, imageUrl });
+        }
+
+        return res.status(400).json({ ok: false, message: "Missing image payload" });
+    } catch (error) {
+        console.log("Error in uploadChatImageHttp:", error?.message || error);
+        return res.status(500).json({ ok: false, message: "Image upload failed" });
+    }
+};
+
 export const sendMessages = async (req, res) => {
     try {
-        const { text, image, localId, replyTo } = req.body;
+        const { text, image, imageUrl: preUploadedUrl, localId, replyTo } = req.body || {};
         const { id: receiverId } = req.params;
         const senderId = req.user._id;
+
+        if (!mongoose.Types.ObjectId.isValid(receiverId)) {
+            return res.status(400).json({ message: "Invalid recipient" });
+        }
+
+        const cleanText = typeof text === "string" ? text.trim() : "";
+        const trustedPreUrl = isTrustedCloudinaryUrl(preUploadedUrl)
+            ? preUploadedUrl.trim()
+            : isTrustedCloudinaryUrl(image)
+            ? image.trim()
+            : null;
+        const hasRawImage = !trustedPreUrl && typeof image === "string" && image.trim().length > 0;
+        if (!cleanText && !trustedPreUrl && !hasRawImage) {
+            return res.status(400).json({ message: "Message text or image is required" });
+        }
+        if (cleanText.length > 4000) {
+            return res.status(400).json({ message: "Message text is too long" });
+        }
 
         const { wire } = await runWithMessageIdempotency(senderId, localId, async () => {
             const [blocked, areFriends, disappearAfterMs] = await Promise.all([
@@ -220,50 +380,62 @@ export const sendMessages = async (req, res) => {
                 throw err;
             }
 
-            let imageUrl;
-            if (image) {
-                const uploadResponse = await cloudinary.uploader.upload(image);
-                imageUrl = uploadResponse.secure_url;
+            let imageUrl = trustedPreUrl || undefined;
+            if (!imageUrl && hasRawImage) {
+                imageUrl = await uploadChatImageDataUri(image);
             }
+
+            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
             const reciverSocketId = getReciverSocketId(receiverId);
             const isTargetOnline = Boolean(reciverSocketId);
-            const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+            const targetHasMobile = hasActiveMobileSocket(receiverId);
 
-            const { doc, wire: builtWire } = buildMessagePayload({
+            const { wire: builtWire, deduplicated: dbDeduplicated, broadcasted } = await createDurableMessage({
                 senderId,
                 receiverId,
-                text,
+                text: cleanText || undefined,
                 imageUrl,
                 replyTo,
-                delivered: isTargetOnline,
+                localId,
                 expiresAt,
+                onReadyToBroadcast: (liveWire) => {
+                    if (isTargetOnline) {
+                        io.to(reciverSocketId).emit("newMessage", liveWire);
+                    }
+                    io.to(senderId.toString()).emit("newMessage", liveWire);
+                },
             });
 
-            // Relay over Socket.IO and respond immediately, persisting asynchronously to MongoDB
-            if (isTargetOnline) {
-                io.to(reciverSocketId).emit("newMessage", builtWire);
-            } else if (req.user) {
-                User.findById(receiverId)
-                    .select("expoPushToken muteAllNotifications")
-                    .lean()
-                    .then((target) => {
-                        if (target?.expoPushToken && !target?.muteAllNotifications) {
-                            sendNewMessagePush({
-                                expoPushToken: target.expoPushToken,
-                                senderId,
-                                senderName: req.user.fullName || "New message",
-                                senderAvatar: req.user.profilePic || "",
-                                messageId: builtWire._id,
-                                text: text || "",
-                                hasImage: Boolean(imageUrl),
-                            });
-                        }
-                    })
-                    .catch(() => {});
+            if (!dbDeduplicated) {
+                if (!broadcasted) {
+                    if (isTargetOnline) {
+                        io.to(reciverSocketId).emit("newMessage", builtWire);
+                    }
+                    io.to(senderId.toString()).emit("newMessage", builtWire);
+                }
+
+                if (!targetHasMobile && req.user) {
+                    User.findById(receiverId)
+                        .select("expoPushToken muteAllNotifications")
+                        .lean()
+                        .then((target) => {
+                            if (target?.expoPushToken && !target?.muteAllNotifications) {
+                                sendNewMessagePush({
+                                    expoPushToken: target.expoPushToken,
+                                    senderId,
+                                    senderName: req.user.fullName || "New message",
+                                    senderAvatar: req.user.profilePic || "",
+                                    messageId: builtWire._id,
+                                    text: cleanText || "",
+                                    hasImage: Boolean(imageUrl),
+                                });
+                            }
+                        })
+                        .catch(() => {});
+                }
             }
 
-            persistMessageInBackground(doc);
             return builtWire;
         });
 
@@ -291,10 +463,12 @@ export const sendStickerHttp = async (req, res) => {
             width,
             height,
             dataBase64,
+            replyTo,
             createdAt,
         } = req.body || {};
 
         const isTargetOnline = Boolean(getReciverSocketId(targetId));
+        const targetHasMobile = hasActiveMobileSocket(targetId);
         const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
         const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
@@ -307,13 +481,14 @@ export const sendStickerHttp = async (req, res) => {
             width,
             height,
             dataBase64,
+            replyTo,
             createdAt,
             expiresAt,
             io,
             isTargetOnline,
         });
 
-        if (result?.ok && !isTargetOnline && req.user) {
+        if (result?.ok && !result.deduplicated && !targetHasMobile && req.user) {
             User.findById(targetId)
                 .select("expoPushToken muteAllNotifications")
                 .lean()
@@ -349,10 +524,12 @@ export const sendVoiceHttp = async (req, res) => {
             waveform,
             mimeType,
             dataBase64,
+            replyTo,
             createdAt,
         } = req.body || {};
 
         const isTargetOnline = Boolean(getReciverSocketId(targetId));
+        const targetHasMobile = hasActiveMobileSocket(targetId);
         const disappearAfterMs = await getDisappearDurationMs(senderId, targetId);
         const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
@@ -364,18 +541,19 @@ export const sendVoiceHttp = async (req, res) => {
             waveform,
             mimeType,
             dataBase64,
+            replyTo,
             createdAt,
             expiresAt,
             io,
             isTargetOnline,
         });
 
-        if (result?.ok && !isTargetOnline && req.user) {
+        if (result?.ok && !result.deduplicated && !targetHasMobile && req.user) {
             User.findById(targetId)
                 .select("expoPushToken muteAllNotifications")
                 .lean()
                 .then((target) => {
-                    if (target?.expoPushToken) {
+                    if (target?.expoPushToken && !target?.muteAllNotifications) {
                         sendVoiceMessagePush({
                             expoPushToken: target.expoPushToken,
                             senderId,
@@ -542,7 +720,7 @@ export const deleteSingleMessage = async (req, res) => {
         }
 
         const cleanId = messageId.toString();
-        const cancelledDoc = cancelPendingMessageById(cleanId);
+        const cancelledDoc = cancelPendingMessageById(cleanId, myIdStr);
         let peerId = requestedPeerId ? requestedPeerId.toString() : null;
 
         if (cancelledDoc) {
@@ -563,11 +741,6 @@ export const deleteSingleMessage = async (req, res) => {
                 const s = deleted.senderId?.toString();
                 const r = deleted.receiverId?.toString();
                 peerId = s === myIdStr ? r : s;
-            }
-            if (cancelledDoc) {
-                setTimeout(() => {
-                    Message.deleteOne({ _id: cleanId }).catch(() => {});
-                }, 500);
             }
         } else {
             // Local-only sticker or voice message: also clear any uncollected cloud copy
@@ -596,6 +769,7 @@ export const deleteSingleMessage = async (req, res) => {
         }
 
         if (peerId) {
+            recordDeletedTombstone(myIdStr, peerId, cleanId);
             io.to(peerId).emit("messageDeleted", {
                 messageId: cleanId,
                 peerId: myIdStr,
@@ -784,6 +958,7 @@ function toSummaryMessage(doc) {
         _id: doc._id?.toString(),
         senderId,
         receiverId,
+        ...(typeof doc.seq === "number" && doc.seq > 0 ? { seq: doc.seq } : {}),
         ...(doc.text !== undefined ? { text: doc.text } : {}),
         ...(doc.image !== undefined ? { image: doc.image } : {}),
         ...(doc.isSticker ? { isSticker: true } : {}),
@@ -839,7 +1014,7 @@ async function buildConversationSummaries(userId, clearDocs, now = new Date(), b
                     lastMessage: { $first: "$$ROOT" },
                 },
             },
-        ]),
+        ]).allowDiskUse(true),
         getLatestPendingStickersForUser(userId, now),
         getLatestPendingVoicesForUser(userId, now),
     ]);
@@ -1092,6 +1267,10 @@ export const markMessagesAsRead = async (req, res) => {
     try {
         const receiverId = req.user._id;
         const senderId = req.params.id;
+
+        if (await isBlockedBetween(receiverId, senderId)) {
+            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
+        }
 
         await markConversationReadFast(senderId, receiverId, io);
 

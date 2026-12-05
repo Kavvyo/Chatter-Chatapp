@@ -46,6 +46,10 @@ const pendingStickerSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    replyTo: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
     clientCreatedAt: {
       type: String,
       default: () => new Date().toISOString(),

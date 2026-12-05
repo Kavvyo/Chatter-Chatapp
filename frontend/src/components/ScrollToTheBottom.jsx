@@ -1,29 +1,37 @@
 import { ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
 
-function ScrollToTheBottom() {
+function ScrollToTheBottom({ scrollContainerRef }) {
   const [showButton, setShowButton] = useState(false);
 
   useEffect(() => {
-    const container = document.querySelector(".chat-scroll-container");
-    if (!container) return;
+    const container =
+      scrollContainerRef?.current || document.querySelector(".chat-scroll-container");
+    if (!container) return undefined;
 
+    let rafId = null;
     const handleScroll = () => {
-      const atBottom =
-        container.scrollHeight - container.scrollTop - container.clientHeight < 100;
-      setShowButton(!atBottom);
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const atBottom =
+          container.scrollHeight - container.scrollTop - container.clientHeight < 120;
+        setShowButton((prev) => (prev === !atBottom ? prev : !atBottom));
+      });
     };
 
-    container.addEventListener("scroll", handleScroll);
-    handleScroll(); // trigger once in case already scrolled
+    container.addEventListener("scroll", handleScroll, { passive: true });
+    handleScroll();
 
     return () => {
       container.removeEventListener("scroll", handleScroll);
+      if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [scrollContainerRef]);
 
   const scrollToBottom = () => {
-    const container = document.querySelector(".chat-scroll-container");
+    const container =
+      scrollContainerRef?.current || document.querySelector(".chat-scroll-container");
     if (container) {
       container.scrollTo({
         top: container.scrollHeight,
@@ -32,17 +40,17 @@ function ScrollToTheBottom() {
     }
   };
 
+  if (!showButton) return null;
+
   return (
-    showButton && (
-      <button
-        className="fixed bottom-[7rem] right-[4.5rem] max-sm:right-[1.5rem] z-50
-                  size-8 rounded-full bg-neutral border border-gray-600 shadow-lg flex items-center 
-                  justify-center "
-        onClick={scrollToBottom}
-      >
-        <ChevronDown className="text-white"/>
-      </button>
-    )
+    <button
+      type="button"
+      onClick={scrollToBottom}
+      aria-label="Scroll to latest messages"
+      className="sticky bottom-3 ml-auto mr-1 z-30 size-9 rounded-full bg-base-100/95 border border-base-300 text-base-content shadow-md hover:bg-base-200 flex items-center justify-center transition-all"
+    >
+      <ChevronDown className="size-4" />
+    </button>
   );
 }
 

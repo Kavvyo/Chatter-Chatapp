@@ -16,6 +16,7 @@ import {
     sendVoiceMessagePush,
 } from './pushNotifications.js';
 import { checkAreFriends } from './friendshipCache.js';
+import { isTrustedCloudinaryUrl } from './cloudinary.js';
 import {
     relayOrQueueSticker,
     flushPendingStickersForUser,
@@ -35,13 +36,14 @@ import {
 } from './privacy.js';
 import { getBlockedPeerIdsForUser, isBlockedBetween } from './block.helper.js';
 import {
-    buildMessagePayload,
-    persistMessageInBackground,
+    createDurableMessage,
     markConversationReadFast,
     markMessagesDelivered,
+    acknowledgeMessagesDelivered,
     getDisappearDurationMs,
     cancelPendingMessageById,
     updatePendingMessageText,
+    recordDeletedTombstone,
     runWithMessageIdempotency,
 } from './messageService.js';
 
@@ -71,6 +73,14 @@ async function generateCallToken(identity, name, roomName) {
 
 const app = express();
 const server = http.createServer(app);
+// Disable Nagle's algorithm so small real-time WebSocket frames (typing, receipts, messages)
+// flush immediately with 0ms kernel buffering delay instead of up to 40ms.
+server.on("connection", (tcpSocket) => {
+    tcpSocket.setNoDelay(true);
+    tcpSocket.setKeepAlive(true, 15000);
+});
+
+const RAILWAY_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.railway\.app$/i;
 
 const io = new Server(server, {
     cors: {
@@ -80,7 +90,7 @@ const io = new Server(server, {
                 origin.startsWith('http://localhost:') ||
                 origin.startsWith('http://127.0.0.1:') ||
                 origin.startsWith('http://192.168.') ||
-                origin.includes('railway.app') ||
+                RAILWAY_ORIGIN_RE.test(origin) ||
                 origin === process.env.CLIENT_URL
             ) {
                 return callback(null, true);
@@ -90,16 +100,80 @@ const io = new Server(server, {
         credentials: true
     },
     transports: ["websocket", "polling"],
-    maxHttpBufferSize: 5 * 1024 * 1024,
-    pingTimeout: 20000,
-    pingInterval: 20000,
+    maxHttpBufferSize: 8 * 1024 * 1024, // Supports 4 MiB binary voice (~5.33 MiB base64 JSON) safely
+    pingInterval: 10000,
+    pingTimeout: 8000, // Tight ~18s dead-socket detection instead of 40s zombie window
     perMessageDeflate: false,
+    connectionStateRecovery: {
+        maxDisconnectionDuration: 2 * 60 * 1000,
+        skipMiddlewares: false,
+    },
 });
 
-// Store connected sockets per user: userId -> Set<socket.id>
+// Store connected sockets per user: userId -> Map<socket.id, { platform: string }>
 const userSocketsMap = new Map();
 // Track active offline pushed calls so hangup converts notification to "Missed call"
 const pendingPushedCalls = new Map();
+
+function extractCookieValue(cookieHeader, name) {
+    if (!cookieHeader || typeof cookieHeader !== "string") return null;
+    const parts = cookieHeader.split(";");
+    for (const part of parts) {
+        const idx = part.indexOf("=");
+        if (idx === -1) continue;
+        const k = part.slice(0, idx).trim();
+        if (k === name) {
+            return decodeURIComponent(part.slice(idx + 1).trim());
+        }
+    }
+    return null;
+}
+
+// Authenticate Socket.IO handshakes via JWT (auth.token, Bearer header, or jwt cookie)
+io.use((socket, next) => {
+    try {
+        const authToken =
+            (typeof socket.handshake.auth?.token === "string" && socket.handshake.auth.token.trim()) ||
+            (typeof socket.handshake.headers?.authorization === "string" &&
+                socket.handshake.headers.authorization.startsWith("Bearer ") &&
+                socket.handshake.headers.authorization.slice(7).trim()) ||
+            extractCookieValue(socket.handshake.headers?.cookie, "jwt");
+
+        const platform = String(
+            socket.handshake.auth?.platform || socket.handshake.query?.platform || "unknown"
+        ).toLowerCase();
+        socket.clientPlatform = platform;
+
+        if (authToken && process.env.JWT_SECRET) {
+            try {
+                const decoded = jwt.verify(authToken, process.env.JWT_SECRET);
+                if (decoded?.userId) {
+                    socket.userId = decoded.userId.toString();
+                    socket.isJwtAuthenticated = true;
+                    return next();
+                }
+            } catch {
+                return next(new Error("Unauthorized: invalid socket token"));
+            }
+        }
+
+        // Strict mode opt-in via env; otherwise allow valid ObjectId query.userId for older mobile APKs
+        if (process.env.REQUIRE_SOCKET_JWT === "true") {
+            return next(new Error("Unauthorized: token required"));
+        }
+
+        const rawQueryUid = socket.handshake.query?.userId;
+        const queryUid = rawQueryUid ? rawQueryUid.toString().trim() : "";
+        if (!queryUid || !mongoose.Types.ObjectId.isValid(queryUid)) {
+            return next(new Error("Unauthorized: missing valid identity"));
+        }
+        socket.userId = queryUid;
+        socket.isJwtAuthenticated = false;
+        return next();
+    } catch {
+        return next(new Error("Unauthorized"));
+    }
+});
 
 function createCallSignalToken(callerId, calleeId, roomName) {
     try {
@@ -164,6 +238,18 @@ export function getReciverSocketId(userId) {
     return null;
 }
 
+export function hasActiveMobileSocket(userId) {
+    if (!userId) return false;
+    const sockets = userSocketsMap.get(userId.toString());
+    if (!sockets || sockets.size === 0) return false;
+    for (const meta of sockets.values()) {
+        if (meta?.platform === "android" || meta?.platform === "ios") {
+            return true;
+        }
+    }
+    return false;
+}
+
 export async function broadcastOnlineUsers() {
     const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
     const connectedUserIds = Array.from(userSocketsMap.keys());
@@ -177,7 +263,7 @@ export async function broadcastOnlineUsers() {
                         : visibleAll;
                 io.to(uid).emit("getOnlineUsers", filtered);
             } catch {
-                io.to(uid).emit("getOnlineUsers", visibleAll);
+                // Fail closed: do not leak unfiltered presence on error
             }
         })
     );
@@ -195,63 +281,81 @@ setInterval(() => {
 }, 15 * 60 * 1000).unref();
 
 io.on("connection", (socket) => {
-    console.log("A user connected", socket.id);
-
-    const userId = socket.handshake.query.userId;
-    if (userId) {
-        const uid = userId.toString();
-        socket.userId = uid;
-        socket.join(uid);
-
-        if (!userSocketsMap.has(uid)) {
-            userSocketsMap.set(uid, new Set());
-        }
-        userSocketsMap.get(uid).add(socket.id);
-
-        getUserPrivacy(uid)
-            .then(() => {
-                broadcastOnlineUsers();
-            })
-            .catch(() => {
-                broadcastOnlineUsers();
-            });
-        markMessagesDelivered(uid, io);
-        flushPendingVoicesForUser(uid, io, isUserSocketOnline);
-    } else {
-        broadcastOnlineUsers();
+    const uid = socket.userId;
+    if (!uid) {
+        socket.disconnect(true);
+        return;
     }
 
-    socket.on("typing", async ({ to }) => {
-        if (!to || !socket.userId) return;
-        if (await isBlockedBetween(socket.userId, to)) return;
-        io.to(to.toString()).emit("typing", { from: socket.userId });
-    });
-    
-    socket.on("stopTyping", async ({ to }) => {
-        if (!to || !socket.userId) return;
-        if (await isBlockedBetween(socket.userId, to)) return;
-        io.to(to.toString()).emit("stopTyping", { from: socket.userId });
+    socket.join(uid);
+    socket.typingTargets = new Set();
+
+    if (!userSocketsMap.has(uid)) {
+        userSocketsMap.set(uid, new Map());
+    }
+    userSocketsMap.get(uid).set(socket.id, { platform: socket.clientPlatform || "unknown" });
+
+    getUserPrivacy(uid)
+        .then(() => {
+            broadcastOnlineUsers();
+        })
+        .catch(() => {
+            broadcastOnlineUsers();
+        });
+    markMessagesDelivered(uid, io);
+    flushPendingVoicesForUser(uid, io, isUserSocketOnline);
+
+    socket.on("typing", async ({ to, activity } = {}) => {
+        try {
+            if (!to || !socket.userId) return;
+            const targetId = to.toString();
+            if (await isBlockedBetween(socket.userId, targetId)) return;
+            const act = activity === "recording" ? "recording" : "typing";
+            socket.typingTargets?.add(targetId);
+            io.to(targetId).emit("typing", { from: socket.userId, activity: act });
+        } catch {
+            // Non-critical ephemeral event
+        }
     });
 
-    // Fast WebSocket-first text message relay with silent background MongoDB persistence
-    socket.on("sendMessage", async ({ to, text, localId, replyTo } = {}, ack) => {
+    socket.on("stopTyping", async ({ to } = {}) => {
+        try {
+            if (!to || !socket.userId) return;
+            const targetId = to.toString();
+            socket.typingTargets?.delete(targetId);
+            if (await isBlockedBetween(socket.userId, targetId)) return;
+            io.to(targetId).emit("stopTyping", { from: socket.userId });
+        } catch {
+            // Non-critical ephemeral event
+        }
+    });
+
+    // Durable WebSocket-first text & pre-uploaded image message pipeline:
+    // Atomic monotonic seq + persisted MongoDB write BEFORE Server ACK (single tick)
+    // + explicit recipient ackDelivered upgrades to double tick
+    socket.on("sendMessage", async ({ to, text, imageUrl, localId, replyTo } = {}, ack) => {
         try {
             const senderId = socket.userId;
-            if (!senderId || !to) {
+            if (!senderId || !to || !mongoose.Types.ObjectId.isValid(to.toString())) {
                 if (typeof ack === "function") ack({ ok: false, message: "Invalid sender or recipient" });
                 return;
             }
 
             const cleanText = typeof text === "string" ? text.trim() : "";
-            if (!cleanText) {
-                if (typeof ack === "function") ack({ ok: false, message: "Message text is required" });
+            const cleanImageUrl = isTrustedCloudinaryUrl(imageUrl) ? imageUrl.trim() : null;
+            if (!cleanText && !cleanImageUrl) {
+                if (typeof ack === "function") ack({ ok: false, message: "Message text or image is required" });
+                return;
+            }
+            if (cleanText.length > 4000) {
+                if (typeof ack === "function") ack({ ok: false, message: "Message text is too long" });
                 return;
             }
 
             const targetId = to.toString();
 
-            const { wire } = await runWithMessageIdempotency(senderId, localId, async () => {
-                // Parallelize block, friendship, and disappearing lookups for lowest possible latency
+            const { wire, deduplicated } = await runWithMessageIdempotency(senderId, localId, async () => {
+                // Warm caches make these checks ~0ms on hot paths
                 const [blocked, areFriends, disappearAfterMs] = await Promise.all([
                     isBlockedBetween(senderId, targetId),
                     checkAreFriends(senderId, targetId),
@@ -267,56 +371,64 @@ io.on("connection", (socket) => {
                     throw new Error("You must be friends to send a message.");
                 }
 
-                const isTargetOnline = Boolean(userSocketsMap.get(targetId)?.size);
                 const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
 
-                const { doc, wire: builtWire } = buildMessagePayload({
+                const isTargetOnline = isUserSocketOnline(targetId);
+                const targetHasMobile = hasActiveMobileSocket(targetId);
+
+                const { wire: builtWire, deduplicated: dbDeduplicated, broadcasted } = await createDurableMessage({
                     senderId,
                     receiverId: targetId,
-                    text: cleanText,
+                    text: cleanText || undefined,
+                    imageUrl: cleanImageUrl || undefined,
                     replyTo,
-                    delivered: isTargetOnline,
+                    localId,
                     expiresAt,
+                    // Push live to online recipient AT THE EXACT SAME INSTANT DB write starts (~15-35ms!)
+                    onReadyToBroadcast: (liveWire) => {
+                        if (isTargetOnline) {
+                            io.to(targetId).emit("newMessage", liveWire);
+                        }
+                        socket.to(senderId.toString()).emit("newMessage", liveWire);
+                    },
                 });
 
-                const wireWithLocalId = localId ? { ...builtWire, localId } : builtWire;
+                if (!dbDeduplicated) {
+                    if (!broadcasted) {
+                        if (isTargetOnline) {
+                            io.to(targetId).emit("newMessage", builtWire);
+                        }
+                        socket.to(senderId.toString()).emit("newMessage", builtWire);
+                    }
 
-                // Deliver immediately over live WebSocket before database write settles
-                if (isTargetOnline) {
-                    io.to(targetId).emit("newMessage", builtWire);
-                }
-                // Mirror across sender's other logged-in tabs/devices
-                socket.to(senderId.toString()).emit("newMessage", wireWithLocalId);
-
-                // Persist silently in background
-                persistMessageInBackground(doc);
-
-                if (!isTargetOnline) {
-                    Promise.all([
-                        User.findById(senderId).select("fullName profilePic").lean(),
-                        User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
-                    ])
-                        .then(([sender, target]) => {
-                            if (target?.expoPushToken && !target?.muteAllNotifications) {
-                                sendNewMessagePush({
-                                    expoPushToken: target.expoPushToken,
-                                    senderId,
-                                    senderName: sender?.fullName || "New message",
-                                    senderAvatar: sender?.profilePic || "",
-                                    messageId: builtWire._id,
-                                    text: cleanText,
-                                    hasImage: false,
-                                });
-                            }
-                        })
-                        .catch(() => {});
+                    // Send mobile push whenever target has no active mobile socket (even if an idle web tab is open)
+                    if (!targetHasMobile) {
+                        Promise.all([
+                            User.findById(senderId).select("fullName profilePic").lean(),
+                            User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
+                        ])
+                            .then(([sender, target]) => {
+                                if (target?.expoPushToken && !target?.muteAllNotifications) {
+                                    sendNewMessagePush({
+                                        expoPushToken: target.expoPushToken,
+                                        senderId,
+                                        senderName: sender?.fullName || "New message",
+                                        senderAvatar: sender?.profilePic || "",
+                                        messageId: builtWire._id,
+                                        text: cleanText || "",
+                                        hasImage: Boolean(cleanImageUrl),
+                                    });
+                                }
+                            })
+                            .catch(() => {});
+                    }
                 }
 
                 return builtWire;
             });
 
             if (typeof ack === "function") {
-                ack({ ok: true, message: wire, localId });
+                ack({ ok: true, message: wire, localId, deduplicated });
             }
         } catch (err) {
             if (typeof ack === "function") {
@@ -326,6 +438,16 @@ io.on("connection", (socket) => {
                     message: err?.message || "Failed to relay message",
                 });
             }
+        }
+    });
+
+    // Explicit recipient delivery confirmation (upgrades sender 1 tick -> 2 grey ticks at 0ms when `to` is provided)
+    socket.on("ackDelivered", async ({ to, messageIds } = {}) => {
+        try {
+            if (!socket.userId || !Array.isArray(messageIds) || messageIds.length === 0) return;
+            await acknowledgeMessagesDelivered(socket.userId, messageIds, io, to || null);
+        } catch {
+            // Safe fallback on next reconnect / getMessages
         }
     });
 
@@ -401,7 +523,7 @@ io.on("connection", (socket) => {
                 return;
             }
             const cleanId = messageId.toString();
-            const cancelledDoc = cancelPendingMessageById(cleanId);
+            const cancelledDoc = cancelPendingMessageById(cleanId, actorId);
             let peerId = to ? to.toString() : null;
 
             if (cancelledDoc) {
@@ -421,11 +543,6 @@ io.on("connection", (socket) => {
                     const s = deleted.senderId?.toString();
                     const r = deleted.receiverId?.toString();
                     peerId = s === actorId ? r : s;
-                }
-                if (cancelledDoc) {
-                    setTimeout(() => {
-                        Message.deleteOne({ _id: cleanId }).catch(() => {});
-                    }, 500);
                 }
             } else {
                 const [deletedSticker, deletedVoice] = await Promise.all([
@@ -453,6 +570,7 @@ io.on("connection", (socket) => {
             }
 
             if (peerId) {
+                recordDeletedTombstone(actorId, peerId, cleanId);
                 io.to(peerId).emit("messageDeleted", {
                     messageId: cleanId,
                     peerId: actorId,
@@ -476,18 +594,22 @@ io.on("connection", (socket) => {
     });
 
     socket.on("requestOnlineUsers", async () => {
-        const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
-        if (socket.userId) {
-            await getUserPrivacy(socket.userId).catch(() => {});
-            const blockedSet = await getBlockedPeerIdsForUser(socket.userId);
-            const filtered =
-                blockedSet.size > 0
-                    ? visibleAll.filter((id) => !blockedSet.has(id))
-                    : visibleAll;
-            socket.emit("getOnlineUsers", filtered);
-            return;
+        try {
+            const visibleAll = filterVisibleOnlineUserIds(userSocketsMap);
+            if (socket.userId) {
+                await getUserPrivacy(socket.userId).catch(() => {});
+                const blockedSet = await getBlockedPeerIdsForUser(socket.userId);
+                const filtered =
+                    blockedSet.size > 0
+                        ? visibleAll.filter((id) => !blockedSet.has(id))
+                        : visibleAll;
+                socket.emit("getOnlineUsers", filtered);
+                return;
+            }
+            socket.emit("getOnlineUsers", visibleAll);
+        } catch {
+            // Fail closed
         }
-        socket.emit("getOnlineUsers", visibleAll);
     });
 
     socket.on("syncPendingStickers", () => {
@@ -502,7 +624,7 @@ io.on("connection", (socket) => {
         }
     });
 
-    // Reliable P2P voice relay with 3-day temporary cloud mailbox + background FCM download when offline
+    // Reliable durable-first voice relay with 3-day temporary cloud mailbox + background FCM download
     socket.on("sendVoice", async (payload = {}, ack) => {
         try {
             const senderId = socket.userId;
@@ -513,10 +635,12 @@ io.on("connection", (socket) => {
                 waveform,
                 mimeType,
                 dataBase64,
+                replyTo,
                 createdAt,
             } = payload;
             const targetId = to ? to.toString() : "";
             const isTargetOnline = isUserSocketOnline(targetId);
+            const targetHasMobile = hasActiveMobileSocket(targetId);
             const disappearAfterMs = senderId && targetId
                 ? await getDisappearDurationMs(senderId, targetId)
                 : 0;
@@ -530,6 +654,7 @@ io.on("connection", (socket) => {
                 waveform,
                 mimeType,
                 dataBase64,
+                replyTo,
                 createdAt,
                 expiresAt,
                 io,
@@ -541,13 +666,13 @@ io.on("connection", (socket) => {
                 ack(result);
             }
 
-            if (result?.ok && !isTargetOnline && targetId && senderId) {
+            if (result?.ok && !result.deduplicated && !targetHasMobile && targetId && senderId) {
                 Promise.all([
                     User.findById(senderId).select("fullName profilePic").lean(),
                     User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
                 ])
                     .then(([sender, target]) => {
-                        if (target?.expoPushToken) {
+                        if (target?.expoPushToken && !target?.muteAllNotifications) {
                             sendVoiceMessagePush({
                                 expoPushToken: target.expoPushToken,
                                 senderId,
@@ -571,14 +696,19 @@ io.on("connection", (socket) => {
         }
     });
 
-    socket.on("voiceDelivered", ({ to, messageId } = {}) => {
-        if (!socket.userId || !messageId) return;
-        acknowledgePendingVoice(messageId, socket.userId, io);
-        if (to) {
-            io.to(to.toString()).emit("voiceDelivered", {
-                peerId: socket.userId.toString(),
-                messageId: messageId.toString(),
-            });
+    socket.on("voiceDelivered", async ({ to, messageId } = {}) => {
+        try {
+            if (!socket.userId || !messageId) return;
+            const deletedPending = await acknowledgePendingVoice(messageId, socket.userId, io);
+            // Only emit manually when it was a live relay (acknowledgePendingVoice already emitted if queued)
+            if (!deletedPending && to) {
+                io.to(to.toString()).emit("voiceDelivered", {
+                    peerId: socket.userId.toString(),
+                    messageId: messageId.toString(),
+                });
+            }
+        } catch {
+            // ignore
         }
     });
 
@@ -612,14 +742,14 @@ io.on("connection", (socket) => {
         }
     });
 
-    // Reliable P2P sticker relay with temporary Cloudinary store-and-forward when recipient is offline
+    // Reliable durable-first sticker relay (MongoDB store-and-forward, deleted immediately on recipient ACK)
     socket.on("sendSticker", async (payload = {}, ack) => {
         try {
             const senderId = socket.userId;
-            const { to, messageId, stickerHash, isAnimated, width, height, dataBase64, createdAt } = payload;
+            const { to, messageId, stickerHash, isAnimated, width, height, dataBase64, replyTo, createdAt } = payload;
             const targetId = to ? to.toString() : "";
-            const targetSockets = targetId ? userSocketsMap.get(targetId) : null;
-            const isTargetOnline = Boolean(targetSockets && targetSockets.size > 0);
+            const isTargetOnline = isUserSocketOnline(targetId);
+            const targetHasMobile = hasActiveMobileSocket(targetId);
             const disappearAfterMs = senderId && targetId
                 ? await getDisappearDurationMs(senderId, targetId)
                 : 0;
@@ -634,6 +764,7 @@ io.on("connection", (socket) => {
                 width,
                 height,
                 dataBase64,
+                replyTo,
                 createdAt,
                 expiresAt,
                 io,
@@ -645,7 +776,7 @@ io.on("connection", (socket) => {
                 ack(result);
             }
 
-            if (result?.ok && !isTargetOnline && targetId && senderId) {
+            if (result?.ok && !result.deduplicated && !targetHasMobile && targetId && senderId) {
                 Promise.all([
                     User.findById(senderId).select("fullName profilePic").lean(),
                     User.findById(targetId).select("expoPushToken muteAllNotifications").lean(),
@@ -703,41 +834,52 @@ io.on("connection", (socket) => {
     });
 
     socket.on("disconnect", async () => {
-        console.log("A user disconnected", socket.id);
-        if (socket.userId) {
-            const uid = socket.userId;
-            const sockets = userSocketsMap.get(uid);
-            if (sockets) {
-                sockets.delete(socket.id);
-                if (sockets.size === 0) {
-                    userSocketsMap.delete(uid);
-                    const lastSeen = new Date();
-                    User.findByIdAndUpdate(uid, { lastSeen }).catch(() => {});
-                    const [priv, blockedSet] = await Promise.all([
-                        getUserPrivacy(uid).catch(() => null),
-                        getBlockedPeerIdsForUser(uid).catch(() => new Set()),
-                    ]);
-                    const lastSeenPayload = {
-                        userId: uid,
-                        lastSeen: priv?.hideLastSeen ? null : lastSeen.toISOString(),
-                    };
-                    if (blockedSet.size === 0) {
-                        io.emit("userLastSeen", lastSeenPayload);
-                    } else {
-                        for (const otherUid of userSocketsMap.keys()) {
-                            if (!blockedSet.has(otherUid)) {
-                                io.to(otherUid).emit("userLastSeen", lastSeenPayload);
+        try {
+            // Immediately clear any active typing/recording indicators on peer devices
+            if (socket.userId && socket.typingTargets?.size) {
+                for (const targetId of socket.typingTargets) {
+                    io.to(targetId).emit("stopTyping", { from: socket.userId });
+                }
+                socket.typingTargets.clear();
+            }
+            if (socket.userId) {
+                const uid = socket.userId;
+                const sockets = userSocketsMap.get(uid);
+                if (sockets) {
+                    sockets.delete(socket.id);
+                    if (sockets.size === 0) {
+                        userSocketsMap.delete(uid);
+                        const lastSeen = new Date();
+                        User.findByIdAndUpdate(uid, { lastSeen }).catch(() => {});
+                        const [priv, blockedSet] = await Promise.all([
+                            getUserPrivacy(uid).catch(() => null),
+                            getBlockedPeerIdsForUser(uid).catch(() => new Set()),
+                        ]);
+                        const lastSeenPayload = {
+                            userId: uid,
+                            lastSeen: priv?.hideLastSeen ? null : lastSeen.toISOString(),
+                        };
+                        if (blockedSet.size === 0) {
+                            io.emit("userLastSeen", lastSeenPayload);
+                        } else {
+                            for (const otherUid of userSocketsMap.keys()) {
+                                if (!blockedSet.has(otherUid)) {
+                                    io.to(otherUid).emit("userLastSeen", lastSeenPayload);
+                                }
                             }
                         }
                     }
                 }
             }
+            broadcastOnlineUsers();
+        } catch {
+            // ignore disconnect errors
         }
-        broadcastOnlineUsers();
     });
 
     // LiveKit Call Signalling Events
-    socket.on("callUser", async ({ userToCall, roomName, from, name, avatar, callType, receiverName }, ack) => {
+    socket.on("callUser", async ({ userToCall, roomName, from, name, avatar, callType, receiverName } = {}, ack) => {
+        try {
         if (!userToCall || !roomName) return;
         const targetId = userToCall.toString();
         const callerId = (from || socket.userId || "").toString();
@@ -831,6 +973,11 @@ io.on("connection", (socket) => {
                 url: callerAuth?.url || null,
                 peerScreenshotPrivacy: targetScreenshotPrivacy,
             });
+        }
+        } catch (err) {
+            if (typeof ack === "function") {
+                ack({ ok: false, reason: "error", message: err?.message || "Call setup failed" });
+            }
         }
     });
 

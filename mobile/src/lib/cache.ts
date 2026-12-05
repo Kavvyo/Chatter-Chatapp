@@ -4,11 +4,36 @@ import { Image as ExpoImage } from 'expo-image';
 
 const AUTH_USER_CACHE_KEY = 'chatter_cached_auth_user';
 const MAX_CACHED_MESSAGES_PER_CHAT = 80;
+const WRITE_COALESCE_MS = 160;
 
 const isSSR = Platform.OS === 'web' && typeof window === 'undefined';
 
+// Per-key serialized & coalesced write engine so bursty message/receipt updates
+// trigger a single off-frame JSON.stringify + AsyncStorage write in strict order.
+const pendingWriteValues = new Map<string, unknown>();
+const writeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const keyWriteChains = new Map<string, Promise<void>>();
+
+function enqueueSerializedOp(key: string, op: () => Promise<void>): Promise<void> {
+  const prev = keyWriteChains.get(key) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(op)
+    .catch(() => {});
+  keyWriteChains.set(key, next);
+  next.finally(() => {
+    if (keyWriteChains.get(key) === next) {
+      keyWriteChains.delete(key);
+    }
+  });
+  return next;
+}
+
 async function readJson<T>(key: string): Promise<T | null> {
   if (isSSR) return null;
+  if (pendingWriteValues.has(key)) {
+    return pendingWriteValues.get(key) as T;
+  }
   try {
     const raw = await AsyncStorage.getItem(key);
     if (!raw) return null;
@@ -18,12 +43,58 @@ async function readJson<T>(key: string): Promise<T | null> {
   }
 }
 
-async function writeJson(key: string, value: unknown): Promise<void> {
+async function writeJsonImmediate(key: string, value: unknown): Promise<void> {
   if (isSSR) return;
-  try {
-    await AsyncStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore storage quota or serialization issues cleanly
+  const existingTimer = writeTimers.get(key);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    writeTimers.delete(key);
+  }
+  pendingWriteValues.delete(key);
+  await enqueueSerializedOp(key, async () => {
+    try {
+      await AsyncStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // Ignore storage quota or serialization issues cleanly
+    }
+  });
+}
+
+function writeJsonCoalesced(key: string, value: unknown): Promise<void> {
+  if (isSSR) return Promise.resolve();
+  pendingWriteValues.set(key, value);
+  const existingTimer = writeTimers.get(key);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+  }
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      writeTimers.delete(key);
+      const latest = pendingWriteValues.get(key);
+      pendingWriteValues.delete(key);
+      if (latest === undefined) {
+        resolve();
+        return;
+      }
+      enqueueSerializedOp(key, async () => {
+        try {
+          await AsyncStorage.setItem(key, JSON.stringify(latest));
+        } catch {
+          // ignore
+        }
+      }).finally(resolve);
+    }, WRITE_COALESCE_MS);
+    writeTimers.set(key, timer);
+  });
+}
+
+export function cancelPendingWritesForPrefix(prefix: string): void {
+  for (const [key, timer] of writeTimers.entries()) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer);
+      writeTimers.delete(key);
+      pendingWriteValues.delete(key);
+    }
   }
 }
 
@@ -36,7 +107,7 @@ export async function getCachedAuthUser<T>(): Promise<T | null> {
 }
 
 export async function setCachedAuthUser(user: unknown): Promise<void> {
-  await writeJson(AUTH_USER_CACHE_KEY, user);
+  await writeJsonImmediate(AUTH_USER_CACHE_KEY, user);
 }
 
 export async function clearCachedAuthUser(): Promise<void> {
@@ -53,7 +124,7 @@ export async function getCachedFriends<T>(userId: string): Promise<T[] | null> {
 }
 
 export async function setCachedFriends<T>(userId: string, friends: T[]): Promise<void> {
-  await writeJson(`${userPrefix(userId)}friends`, friends);
+  await writeJsonCoalesced(`${userPrefix(userId)}friends`, friends);
 }
 
 export async function getCachedUsers<T>(userId: string): Promise<T[] | null> {
@@ -61,7 +132,7 @@ export async function getCachedUsers<T>(userId: string): Promise<T[] | null> {
 }
 
 export async function setCachedUsers<T>(userId: string, users: T[]): Promise<void> {
-  await writeJson(`${userPrefix(userId)}users`, users);
+  await writeJsonCoalesced(`${userPrefix(userId)}users`, users);
 }
 
 export async function getCachedPendingRequests<T>(userId: string): Promise<T[] | null> {
@@ -69,7 +140,7 @@ export async function getCachedPendingRequests<T>(userId: string): Promise<T[] |
 }
 
 export async function setCachedPendingRequests<T>(userId: string, requests: T[]): Promise<void> {
-  await writeJson(`${userPrefix(userId)}pending_reqs`, requests);
+  await writeJsonCoalesced(`${userPrefix(userId)}pending_reqs`, requests);
 }
 
 export async function getCachedUnreadCounts(userId: string): Promise<Record<string, number> | null> {
@@ -80,7 +151,7 @@ export async function setCachedUnreadCounts(
   userId: string,
   counts: Record<string, number>
 ): Promise<void> {
-  await writeJson(`${userPrefix(userId)}unread`, counts);
+  await writeJsonCoalesced(`${userPrefix(userId)}unread`, counts);
 }
 
 export async function getCachedLastMessages<T>(userId: string): Promise<Record<string, T> | null> {
@@ -97,7 +168,7 @@ export async function setCachedLastMessages<T extends { _id?: string; localId?: 
     const { localId: _l, ...rest } = msg;
     cleanMap[peerId] = rest;
   }
-  await writeJson(`${userPrefix(userId)}last_messages`, cleanMap);
+  await writeJsonCoalesced(`${userPrefix(userId)}last_messages`, cleanMap);
 }
 
 export async function getCachedConversationPeers<T>(userId: string): Promise<Record<string, T> | null> {
@@ -108,7 +179,7 @@ export async function setCachedConversationPeers<T>(
   userId: string,
   peers: Record<string, T>
 ): Promise<void> {
-  await writeJson(`${userPrefix(userId)}conversation_peers`, peers);
+  await writeJsonCoalesced(`${userPrefix(userId)}conversation_peers`, peers);
 }
 
 export async function getAllCachedMessagesByPeer<T>(userId: string): Promise<Record<string, T[]>> {
@@ -140,13 +211,93 @@ export async function getAllCachedMessagesByPeer<T>(userId: string): Promise<Rec
   }
 }
 
+export interface PendingMessageOutboxItem {
+  localId: string;
+  peerId: string;
+  text?: string;
+  localImageUri?: string;
+  uploadedImageUrl?: string;
+  image?: string;
+  replyTo?: {
+    messageId: string;
+    senderId: string;
+    senderName?: string;
+    text?: string;
+    hasImage?: boolean;
+    isSticker?: boolean;
+    isVoice?: boolean;
+    voiceDurationMs?: number;
+  } | null;
+  createdAt: string;
+  expiresAt?: string | null;
+  status: 'queued' | 'failed';
+  errorMessage?: string;
+  attempts: number;
+}
+
+export async function getPendingMessageOutbox(
+  userId: string
+): Promise<PendingMessageOutboxItem[]> {
+  return (await readJson<PendingMessageOutboxItem[]>(`${userPrefix(userId)}message_outbox`)) || [];
+}
+
+export async function setPendingMessageOutbox(
+  userId: string,
+  items: PendingMessageOutboxItem[]
+): Promise<void> {
+  await writeJsonImmediate(`${userPrefix(userId)}message_outbox`, items.slice(-100));
+}
+
+export async function upsertPendingMessageOutboxItem(
+  userId: string,
+  item: PendingMessageOutboxItem
+): Promise<void> {
+  const key = `${userPrefix(userId)}message_outbox`;
+  await enqueueSerializedOp(key, async () => {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      const list: PendingMessageOutboxItem[] = raw ? JSON.parse(raw) : [];
+      const next = Array.isArray(list) ? list.filter((x) => x.localId !== item.localId) : [];
+      next.push(item);
+      await AsyncStorage.setItem(key, JSON.stringify(next.slice(-100)));
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export async function removePendingMessageOutboxItem(
+  userId: string,
+  localId: string
+): Promise<void> {
+  const key = `${userPrefix(userId)}message_outbox`;
+  await enqueueSerializedOp(key, async () => {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (!raw) return;
+      const list: PendingMessageOutboxItem[] = JSON.parse(raw);
+      if (!Array.isArray(list)) return;
+      const next = list.filter((x) => x.localId !== localId);
+      if (next.length !== list.length) {
+        await AsyncStorage.setItem(key, JSON.stringify(next));
+      }
+    } catch {
+      // ignore
+    }
+  });
+}
+
 export interface PendingStickerOutboxItem {
   messageId: string;
   peerId: string;
   stickerHash: string;
   stickerUri?: string;
   isAnimated?: boolean;
+  replyTo?: PendingMessageOutboxItem['replyTo'];
   createdAt: string;
+  status?: 'queued' | 'failed';
+  errorMessage?: string;
+  attempts?: number;
 }
 
 export async function getPendingStickerOutbox(
@@ -159,7 +310,46 @@ export async function setPendingStickerOutbox(
   userId: string,
   items: PendingStickerOutboxItem[]
 ): Promise<void> {
-  await writeJson(`${userPrefix(userId)}sticker_outbox`, items.slice(-60));
+  await writeJsonImmediate(`${userPrefix(userId)}sticker_outbox`, items.slice(-60));
+}
+
+export async function upsertPendingStickerOutboxItem(
+  userId: string,
+  item: PendingStickerOutboxItem
+): Promise<void> {
+  const key = `${userPrefix(userId)}sticker_outbox`;
+  await enqueueSerializedOp(key, async () => {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      const list: PendingStickerOutboxItem[] = raw ? JSON.parse(raw) : [];
+      const next = Array.isArray(list) ? list.filter((x) => x.messageId !== item.messageId) : [];
+      next.push(item);
+      await AsyncStorage.setItem(key, JSON.stringify(next.slice(-60)));
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export async function removePendingStickerOutboxItem(
+  userId: string,
+  messageId: string
+): Promise<void> {
+  const key = `${userPrefix(userId)}sticker_outbox`;
+  await enqueueSerializedOp(key, async () => {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (!raw) return;
+      const list: PendingStickerOutboxItem[] = JSON.parse(raw);
+      if (!Array.isArray(list)) return;
+      const next = list.filter((x) => x.messageId !== messageId);
+      if (next.length !== list.length) {
+        await AsyncStorage.setItem(key, JSON.stringify(next));
+      }
+    } catch {
+      // ignore
+    }
+  });
 }
 
 export interface PendingVoiceOutboxItem {
@@ -169,7 +359,11 @@ export interface PendingVoiceOutboxItem {
   durationMs: number;
   waveform: number[];
   mimeType?: string;
+  replyTo?: PendingMessageOutboxItem['replyTo'];
   createdAt: string;
+  status?: 'queued' | 'failed';
+  errorMessage?: string;
+  attempts?: number;
 }
 
 export async function getPendingVoiceOutbox(
@@ -182,7 +376,46 @@ export async function setPendingVoiceOutbox(
   userId: string,
   items: PendingVoiceOutboxItem[]
 ): Promise<void> {
-  await writeJson(`${userPrefix(userId)}voice_outbox`, items.slice(-60));
+  await writeJsonImmediate(`${userPrefix(userId)}voice_outbox`, items.slice(-60));
+}
+
+export async function upsertPendingVoiceOutboxItem(
+  userId: string,
+  item: PendingVoiceOutboxItem
+): Promise<void> {
+  const key = `${userPrefix(userId)}voice_outbox`;
+  await enqueueSerializedOp(key, async () => {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      const list: PendingVoiceOutboxItem[] = raw ? JSON.parse(raw) : [];
+      const next = Array.isArray(list) ? list.filter((x) => x.messageId !== item.messageId) : [];
+      next.push(item);
+      await AsyncStorage.setItem(key, JSON.stringify(next.slice(-60)));
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export async function removePendingVoiceOutboxItem(
+  userId: string,
+  messageId: string
+): Promise<void> {
+  const key = `${userPrefix(userId)}voice_outbox`;
+  await enqueueSerializedOp(key, async () => {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (!raw) return;
+      const list: PendingVoiceOutboxItem[] = JSON.parse(raw);
+      if (!Array.isArray(list)) return;
+      const next = list.filter((x) => x.messageId !== messageId);
+      if (next.length !== list.length) {
+        await AsyncStorage.setItem(key, JSON.stringify(next));
+      }
+    } catch {
+      // ignore
+    }
+  });
 }
 
 export async function getCachedMessages<T>(userId: string, peerId: string): Promise<T[] | null> {
@@ -194,19 +427,21 @@ export async function setCachedMessages<T extends { _id?: string; localId?: stri
   peerId: string,
   messages: T[]
 ): Promise<void> {
-  // Persist confirmed (non-optimistic) recent slice capped to keep disk reads fast
+  // Persist confirmed (non-optimistic) recent slice capped to keep disk reads fast;
+  // optimistic/queued/failed messages live in the durable message_outbox.
   const clean = messages
     .filter((m) => !m._id || !m._id.startsWith('temp_'))
     .slice(-MAX_CACHED_MESSAGES_PER_CHAT)
     .map(({ localId: _l, clientCreatedAt: _c, ...rest }) => rest);
-  await writeJson(`${userPrefix(userId)}chat_${peerId}`, clean);
+  await writeJsonCoalesced(`${userPrefix(userId)}chat_${peerId}`, clean);
 }
 
 export async function clearUserDataCaches(userId: string): Promise<void> {
   if (isSSR) return;
+  const prefix = userPrefix(userId);
+  cancelPendingWritesForPrefix(prefix);
   try {
     const keys = await AsyncStorage.getAllKeys();
-    const prefix = userPrefix(userId);
     const matching = keys.filter((k) => k.startsWith(prefix));
     if (matching.length > 0) {
       await AsyncStorage.multiRemove(matching);
@@ -221,9 +456,10 @@ export async function clearAllChatDataCaches(
   beforeIso?: string | null
 ): Promise<void> {
   if (isSSR || !userId) return;
+  const prefix = userPrefix(userId);
+  cancelPendingWritesForPrefix(prefix);
   try {
     const keys = await AsyncStorage.getAllKeys();
-    const prefix = userPrefix(userId);
     const chatPrefix = `${prefix}chat_`;
     const beforeMs = beforeIso ? new Date(beforeIso).getTime() : NaN;
     const hasCutoff = !Number.isNaN(beforeMs);
@@ -231,6 +467,7 @@ export async function clearAllChatDataCaches(
     const keysToRemove = keys.filter(
       (k) =>
         k === `${prefix}unread` ||
+        k === `${prefix}message_outbox` ||
         k === `${prefix}sticker_outbox` ||
         k === `${prefix}voice_outbox` ||
         (!hasCutoff && k === `${prefix}last_messages`) ||
@@ -306,7 +543,7 @@ export async function setKnownStickerHashesMap(
   userId: string,
   map: Record<string, string[]>
 ): Promise<void> {
-  await writeJson(`${userPrefix(userId)}known_stickers`, map);
+  await writeJsonCoalesced(`${userPrefix(userId)}known_stickers`, map);
 }
 
 const prefetchedUrls = new Set<string>();
@@ -330,6 +567,26 @@ export function prefetchImageUrls(urls: (string | null | undefined)[]): void {
   if (toFetch.length === 0) return;
   try {
     ExpoImage.prefetch(toFetch, 'memory-disk').catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Prefetches a single remote URL and resolves once cached (or after timeoutMs)
+ * so local optimistic photo URIs swap seamlessly with zero visual reload flash.
+ */
+export async function prefetchImageUrlWithTimeout(
+  url: string | null | undefined,
+  timeoutMs = 1500
+): Promise<void> {
+  if (Platform.OS === 'web' || !url || !url.startsWith('http')) return;
+  prefetchedUrls.add(url);
+  try {
+    await Promise.race([
+      ExpoImage.prefetch([url], 'memory-disk').catch(() => false),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
   } catch {
     // ignore
   }
