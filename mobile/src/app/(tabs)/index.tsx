@@ -29,9 +29,11 @@ import {
   X,
 } from 'lucide-react-native';
 import { formatVoiceDuration } from '../../lib/voiceMessages';
+import { setScreenshotProtection } from '../../lib/callAudio';
 import { useChatStore, ChatUser, Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import Avatar from '../../components/ui/Avatar';
@@ -125,7 +127,14 @@ export default function ChatsTab() {
   useFocusEffect(
     useCallback(() => {
       purgeExpiredLocalMessages();
-    }, [])
+      if (Platform.OS === 'android' && authUser?._id) {
+        const { appPreset, notesVaultUnlocked } = usePrivacyStore.getState();
+        const disguised = appPreset === 'notes' && !notesVaultUnlocked;
+        if (!disguised) {
+          setScreenshotProtection(true);
+        }
+      }
+    }, [authUser?._id, purgeExpiredLocalMessages])
   );
 
   const onRefresh = async () => {

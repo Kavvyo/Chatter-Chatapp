@@ -209,9 +209,14 @@ export default function RootLayout() {
     return () => sub.remove();
   }, [biometricsEnabled, authUser, isCallActiveOrRinging, isNotesModeActive, lockToNotesDisguise]);
 
-  // Enforce Android FLAG_SECURE on Chat and Voice/Video Call screens when the peer enables Screenshot Privacy
+  // Enforce Android FLAG_SECURE (blocks screenshots, screen recording, screen sharing, & recents preview)
+  // always on the Chat List, plus on Chat and Voice/Video Call screens when the peer enables Screenshot Privacy
   useEffect(() => {
     const segs = segments as string[];
+    const inChatListScreen =
+      Boolean(authUser) &&
+      !showNotesDisguise &&
+      (segs.length === 0 || (segs[0] === '(tabs)' && (!segs[1] || segs[1] === 'index')));
     const inChatScreen = segs[0] === 'chat';
     const routeChatPeerId = inChatScreen && segs[1] ? String(segs[1]) : null;
     const chatPeerId = chatPeerUser?._id ? String(chatPeerUser._id) : routeChatPeerId;
@@ -223,6 +228,7 @@ export default function RootLayout() {
       : false;
 
     const shouldProtect =
+      inChatListScreen ||
       (inChatScreen && Boolean(chatPeerProtected)) ||
       (isCallActiveOrRinging && Boolean(callPeerProtected));
     setScreenshotProtection(shouldProtect);
@@ -235,6 +241,8 @@ export default function RootLayout() {
     });
     return () => sub.remove();
   }, [
+    authUser,
+    showNotesDisguise,
     peerScreenshotPrivacy,
     segments,
     isCallActiveOrRinging,
