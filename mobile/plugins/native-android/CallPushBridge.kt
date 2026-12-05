@@ -35,6 +35,7 @@ import android.provider.Settings
 import android.util.Rational
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactApplicationContext
@@ -184,6 +185,12 @@ object CallPushBridge {
 
   @Volatile
   private var lastHandledAtMs: Long = 0L
+
+  @Volatile
+  private var lastSignalSignature: String? = null
+
+  @Volatile
+  private var lastSignalAtMs: Long = 0L
 
   @Volatile
   private var autoCloseHandledAtMs: Long = 0L
@@ -455,6 +462,35 @@ object CallPushBridge {
 
   fun attachMainActivity(activity: MainActivity?) {
     mainActivityRef = activity?.let { WeakReference(it) }
+  }
+
+  fun startCallForegroundService(
+    context: Context,
+    callerName: String,
+    callType: String,
+    callStatus: String,
+    isMicMuted: Boolean,
+    hasCamera: Boolean,
+    connectedAtMs: Long,
+  ) {
+    CallForegroundService.startOrUpdate(
+      context = context.applicationContext,
+      callerName = callerName,
+      callType = callType,
+      callStatus = callStatus,
+      isMicMuted = isMicMuted,
+      hasCamera = hasCamera,
+      connectedAtMs = connectedAtMs,
+    )
+  }
+
+  fun stopCallForegroundService(context: Context) {
+    CallForegroundService.stop(context.applicationContext)
+  }
+
+  fun isReactContextActive(): Boolean {
+    val ctx = reactContextRef ?: return false
+    return ctx.hasActiveReactInstance()
   }
 
   fun updateCallPipState(
@@ -734,6 +770,13 @@ object CallPushBridge {
     signalToken: String = "",
   ) {
     if (callerId.isBlank()) return
+    val sig = "$action:$callerId:$callId"
+    val now = System.currentTimeMillis()
+    if (sig == lastSignalSignature && now - lastSignalAtMs < 4000L) {
+      return
+    }
+    lastSignalSignature = sig
+    lastSignalAtMs = now
     val p = prefs(context)
     val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
       ?: DEFAULT_API_URL
@@ -837,21 +880,16 @@ object CallPushBridge {
     val canDirectLaunchOverApps =
       Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
 
+    var launchedDirectly = false
     if (fullScreenEnabled && canDirectLaunchOverApps) {
       wakeScreenBrieflyIfNeeded(context)
-      var launchedDirectly = false
       try {
         context.startActivity(fullScreenIntent)
         launchedDirectly = true
       } catch (_: Throwable) {
       }
       if (launchedDirectly) {
-        try {
-          nm.cancel(CALL_NOTIFICATION_ID)
-        } catch (_: Throwable) {
-        }
         startIncomingAlerts(context)
-        return
       }
     }
 
@@ -903,15 +941,38 @@ object CallPushBridge {
       .setAutoCancel(false)
       .setTimeoutAfter(55_000L)
       .setContentIntent(fullScreenPi)
-      .addAction(0, "Decline", declinePi)
-      .addAction(0, "Accept", acceptPi)
 
-    if (fullScreenEnabled) {
+    // Keep notification silent when IncomingCallActivity already owns ringtone/vibration so it never double-rings,
+    // while preserving the WhatsApp-style CallStyle Answer/Decline fallback in the shade & heads-up.
+    if (launchedDirectly) {
+      builder.setSilent(true).setOnlyAlertOnce(true)
+    }
+
+    try {
+      val callerPerson = Person.Builder()
+        .setName(resolvedName)
+        .setImportant(true)
+        .build()
+      val callStyle = NotificationCompat.CallStyle.forIncomingCall(
+        callerPerson,
+        declinePi,
+        acceptPi,
+      ).setIsVideo(resolvedType == "video")
+      builder.setStyle(callStyle)
+    } catch (_: Throwable) {
+      builder
+        .addAction(0, "Decline", declinePi)
+        .addAction(0, "Accept", acceptPi)
+    }
+
+    if (fullScreenEnabled && !launchedDirectly) {
       builder.setFullScreenIntent(fullScreenPi, true)
     }
 
     val notification = builder.build().apply {
-      flags = flags or Notification.FLAG_INSISTENT
+      if (!launchedDirectly) {
+        flags = flags or Notification.FLAG_INSISTENT
+      }
     }
     nm.notify(CALL_NOTIFICATION_ID, notification)
   }
@@ -1112,6 +1173,18 @@ object CallPushBridge {
 
     intent.removeExtra(EXTRA_CALL_ACTION)
     dismissIncomingCall(context, callId.ifEmpty { null })
+
+    // Immediately notify caller over HTTP on accept so caller stops ringing at ~60ms even during cold app launch
+    if (action == "accept") {
+      markAcceptInitiated()
+      sendNativeCallSignal(
+        context = context.applicationContext,
+        action = "accept",
+        callerId = callerId,
+        callId = callId,
+        signalToken = signalToken,
+      )
+    }
 
     dispatchAction(
       NativeCallActionPayload(

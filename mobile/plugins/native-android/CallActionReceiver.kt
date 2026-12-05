@@ -20,6 +20,9 @@ class CallActionReceiver : BroadcastReceiver() {
       }
       ACTION_PIP_END_CALL -> {
         CallPushBridge.emitCallControlEvent("end_call")
+        if (!CallPushBridge.isReactContextActive()) {
+          CallPushBridge.stopCallForegroundService(context)
+        }
         return
       }
       ACTION_DECLINE_CALL -> Unit

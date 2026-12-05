@@ -1,3 +1,4 @@
+import '../lib/initLiveKit';
 import React, { useEffect, useRef, useState } from 'react';
 import { AppState, BackHandler, View, StyleSheet, Platform, NativeEventEmitter, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';

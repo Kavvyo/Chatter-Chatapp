@@ -30,13 +30,13 @@ function createOptimizedRoom() {
       channelCount: 1,
     },
     videoCaptureDefaults: {
-      resolution: VideoPresets.h360.resolution,
+      resolution: VideoPresets.h720.resolution,
       facingMode: "user",
       frameRate: 24,
     },
     publishDefaults: {
-      simulcast: true, // Lightweight 180p layer protects smoothness on cellular
-      videoSimulcastLayers: [VideoPresets.h180],
+      simulcast: true, // Smooth 180p/360p fallback protects cellular peers while keeping HD on Wi-Fi
+      videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
       dtx: true,
       red: true,
       audioPreset: {
@@ -47,7 +47,7 @@ function createOptimizedRoom() {
       backupCodec: true,
       degradationPreference: "maintain-framerate",
       videoEncoding: {
-        maxBitrate: 450_000,
+        maxBitrate: 1_200_000,
         maxFramerate: 24,
         priority: "low",
       },
@@ -66,6 +66,7 @@ export const useCallStore = create((set, get) => ({
   remoteVideoMuted: false,
   remoteAudioMuted: false,
   audioBlocked: false,
+  isReconnecting: false,
   localConnectionQuality: "unknown",
 
   receivingCall: false,
@@ -83,6 +84,7 @@ export const useCallStore = create((set, get) => ({
   facingMode: "user",
   callStatus: "idle", // "idle" | "calling" | "ringing" | "connecting" | "connected" | "ended"
   callDuration: 0,
+  callConnectedAtMs: null,
   callTimeoutId: null,
   timerIntervalId: null,
 
@@ -247,12 +249,24 @@ export const useCallStore = create((set, get) => ({
   },
 
   startDurationTimer: () => {
-    const { timerIntervalId } = get();
+    const { timerIntervalId, callConnectedAtMs } = get();
+    const startMs = callConnectedAtMs || Date.now();
+    if (!callConnectedAtMs) {
+      set({ callConnectedAtMs: startMs });
+    }
     if (timerIntervalId) return;
 
-    const interval = setInterval(() => {
-      set((state) => ({ callDuration: state.callDuration + 1 }));
-    }, 1000);
+    const tick = () => {
+      const started = get().callConnectedAtMs;
+      if (!started) return;
+      const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
+      if (elapsed !== get().callDuration) {
+        set({ callDuration: elapsed });
+      }
+    };
+
+    tick();
+    const interval = setInterval(tick, 1000);
 
     set({ timerIntervalId: interval });
   },
@@ -307,7 +321,7 @@ export const useCallStore = create((set, get) => ({
           audio: false,
           video: {
             facingMode: "user",
-            resolution: VideoPresets.h360.resolution,
+            resolution: VideoPresets.h720.resolution,
             frameRate: 24,
           },
         });
@@ -348,7 +362,13 @@ export const useCallStore = create((set, get) => ({
         stopCallSounds();
         const { callTimeoutId } = get();
         if (callTimeoutId) clearTimeout(callTimeoutId);
-        set({ callStatus: "connected", callAccepted: true, callTimeoutId: null });
+        set({
+          callStatus: "connected",
+          callAccepted: true,
+          callConnectedAtMs: get().callConnectedAtMs || Date.now(),
+          callTimeoutId: null,
+          isReconnecting: false,
+        });
         get().startDurationTimer();
       };
 
@@ -501,6 +521,19 @@ export const useCallStore = create((set, get) => ({
         }
       });
 
+      room.on(RoomEvent.Reconnecting, () => {
+        if (get().room === room && get().callActive) {
+          set({ isReconnecting: true, localConnectionQuality: "poor" });
+        }
+      });
+
+      room.on(RoomEvent.Reconnected, () => {
+        if (get().room === room && get().callActive) {
+          set({ isReconnecting: false });
+          room.startAudio().catch(() => {});
+        }
+      });
+
       room.on(RoomEvent.Disconnected, () => {
         if (mutedFallbackTimer) {
           clearTimeout(mutedFallbackTimer);
@@ -581,10 +614,10 @@ export const useCallStore = create((set, get) => ({
         .publishTrack(camTrack, {
           source: Track.Source.Camera,
           simulcast: true,
-          videoSimulcastLayers: [VideoPresets.h180],
+          videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
           degradationPreference: "maintain-framerate",
           videoEncoding: {
-            maxBitrate: 450_000,
+            maxBitrate: 1_200_000,
             maxFramerate: 24,
             priority: "low",
           },
@@ -630,6 +663,8 @@ export const useCallStore = create((set, get) => ({
       isCaller: true,
       callStatus: "ringing",
       callDuration: 0,
+      callConnectedAtMs: null,
+      isReconnecting: false,
       isMicMuted: false,
       isCameraOff: type === "voice",
       remoteVideoTrack: null,
@@ -710,6 +745,8 @@ export const useCallStore = create((set, get) => ({
       receivingCall: false,
       callStatus: "connecting",
       callDuration: 0,
+      callConnectedAtMs: null,
+      isReconnecting: false,
       isCaller: false,
     });
 
@@ -782,6 +819,7 @@ export const useCallStore = create((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      isReconnecting: false,
       localConnectionQuality: "unknown",
       receivingCall: false,
       caller: null,
@@ -796,6 +834,7 @@ export const useCallStore = create((set, get) => ({
       isCameraOff: false,
       facingMode: "user",
       callDuration: 0,
+      callConnectedAtMs: null,
       callTimeoutId: null,
       timerIntervalId: null,
     });

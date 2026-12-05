@@ -20,6 +20,24 @@ function isValidExpoToken(token) {
   );
 }
 
+async function postExpoPush(payload, retries = 0) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      await expoPushClient.post(EXPO_PUSH_URL, payload);
+      return true;
+    } catch (error) {
+      const status = error?.response?.status;
+      const retryable = !status || status >= 500 || status === 429;
+      if (attempt < retries && retryable) {
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+      throw error;
+    }
+  }
+  return false;
+}
+
 export async function sendIncomingCallPush({
   expoPushToken,
   roomName,
@@ -57,7 +75,7 @@ export async function sendIncomingCallPush({
   };
 
   try {
-    await expoPushClient.post(EXPO_PUSH_URL, payload);
+    await postExpoPush(payload, 1);
     return true;
   } catch (error) {
     console.warn("Failed to dispatch incoming call push notification:", error.message);
@@ -86,7 +104,7 @@ export async function sendCallCancelledPush({
   };
 
   try {
-    await expoPushClient.post(EXPO_PUSH_URL, payload);
+    await postExpoPush(payload, 1);
     return true;
   } catch {
     return false;
@@ -106,19 +124,20 @@ export async function sendMissedCallPush({
     to: expoPushToken,
     sound: "default",
     priority: "normal",
-    channelId: "incoming_calls",
+    channelId: "missed_calls",
     title: callerName || "Missed Call",
     body: callType === "voice" ? "Missed voice call" : "Missed video call",
     data: {
       type: "missed_call",
       roomName,
       from: callerId,
+      senderId: callerId,
       callType: callType || "video",
     },
   };
 
   try {
-    await expoPushClient.post(EXPO_PUSH_URL, payload);
+    await postExpoPush(payload, 1);
     return true;
   } catch {
     return false;

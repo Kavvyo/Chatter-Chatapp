@@ -201,6 +201,38 @@ export function dismissIncomingCallUi(callId?: string | null): void {
   }
 }
 
+export function startNativeCallForegroundService(state: {
+  callerName: string;
+  callType: 'voice' | 'video';
+  callStatus: string;
+  isMicMuted: boolean;
+  hasCamera: boolean;
+  connectedAtMs?: number;
+}): void {
+  if (!nativeModule?.startCallForegroundService) return;
+  try {
+    nativeModule.startCallForegroundService({
+      callerName: state.callerName || 'Chatter Call',
+      callType: state.callType || 'voice',
+      callStatus: state.callStatus || 'connecting',
+      isMicMuted: Boolean(state.isMicMuted),
+      hasCamera: Boolean(state.hasCamera),
+      connectedAtMs: Number(state.connectedAtMs) || 0,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export function stopNativeCallForegroundService(): void {
+  if (!nativeModule?.stopCallForegroundService) return;
+  try {
+    nativeModule.stopCallForegroundService();
+  } catch {
+    // ignore
+  }
+}
+
 export function updateNativeCallPipState(state: {
   active: boolean;
   callType: 'voice' | 'video';

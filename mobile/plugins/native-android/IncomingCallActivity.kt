@@ -446,6 +446,14 @@ class IncomingCallActivity : Activity() {
       signalToken = signalToken,
     )
     if (callerId.isNotEmpty()) {
+      // Immediately signal accept over native HTTP at tap-time (0ms) so caller transitions to Connecting right away
+      CallPushBridge.sendNativeCallSignal(
+        context = applicationContext,
+        action = "accept",
+        callerId = callerId,
+        callId = callId,
+        signalToken = signalToken,
+      )
       CallPushBridge.stageAcceptedCall(acceptPayload)
     }
 

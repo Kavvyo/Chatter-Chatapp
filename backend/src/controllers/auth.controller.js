@@ -5,7 +5,7 @@ import { genrateToken } from '../lib/utils.js';
 import { sendEmail } from '../lib/sendEmail.js'
 import { cacheUserPrivacy, sanitizeUserForPeer } from '../lib/privacy.js';
 import { getBlockedPeerIdsForUser } from '../lib/block.helper.js';
-import { io, broadcastOnlineUsers } from '../lib/socket.js';
+import { io, broadcastOnlineUsers, invalidateCallTargetCache } from '../lib/socket.js';
 
 export const signup = async (req, res) => {
     const {fullName, email, password} = req.body;
@@ -216,6 +216,7 @@ export const savePushToken = async (req, res) => {
         }
 
         await User.findByIdAndUpdate(userId, { expoPushToken: cleanToken });
+        invalidateCallTargetCache(userId);
         res.status(200).json({ ok: true });
     } catch (error) {
         console.log("Error in savePushToken", error.message);
@@ -260,6 +261,7 @@ export const updatePrivacy = async (req, res) => {
         }
 
         cacheUserPrivacy(updatedUser);
+        invalidateCallTargetCache(userId);
 
         // Broadcast public-facing peer privacy updates without exposing notification prefs or hidden fields
         const hasPeerFacingChange =

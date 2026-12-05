@@ -4,22 +4,43 @@ import { Socket } from 'socket.io-client';
 import { useAuthStore } from './useAuthStore';
 import { useToastStore } from './useToastStore';
 import { playRingtone, playOutgoingRingback, playEndCallTone, stopCallSounds } from '../lib/sound';
-import { requestCallPermissions, type CallPermissionResult } from '../lib/permissions';
+import { hasCallPermissions, requestCallPermissions, type CallPermissionResult } from '../lib/permissions';
 import { axiosInstance } from '../lib/axios';
+import { setProximityEnabled } from '../lib/callAudio';
 import {
-  startCallAudio,
-  setSpeakerphoneOn,
-  setProximityEnabled,
-  stopCallAudio,
-} from '../lib/callAudio';
+  startLiveKitCallAudio,
+  setLiveKitSpeakerphoneOn,
+  stopLiveKitCallAudio,
+} from '../lib/livekitAudio';
 import {
   areNotificationsMuted,
   presentIncomingCallLocalNotification,
   dismissIncomingCallNotifications,
 } from '../lib/notifications';
-import { showNativeIncomingCallUi, updateNativeCallPipState } from '../lib/callPush';
-import type { BridgeOutgoingMessage } from '../lib/callBridgeHtml';
+import {
+  showNativeIncomingCallUi,
+  startNativeCallForegroundService,
+  stopNativeCallForegroundService,
+  updateNativeCallPipState,
+} from '../lib/callPush';
 import type { ConnectionQualityLevel } from '../components/call/SignalBars';
+
+export type CallEngineEvent =
+  | { type: 'CONNECTED' }
+  | { type: 'RECONNECTING' }
+  | { type: 'RECONNECTED' }
+  | { type: 'PARTICIPANT_CONNECTED'; identity: string; name?: string }
+  | { type: 'PARTICIPANT_DISCONNECTED'; identity: string }
+  | { type: 'ROOM_DISCONNECTED'; reason?: string }
+  | { type: 'LOCAL_MEDIA_STATE'; cameraOff: boolean; micMuted: boolean; hasAudio?: boolean; facingMode?: 'user' | 'environment' }
+  | { type: 'REMOTE_VIDEO_STATE'; hasVideo: boolean; muted: boolean }
+  | { type: 'REMOTE_AUDIO_STATE'; muted: boolean }
+  | { type: 'AUDIO_PLAYBACK_BLOCKED'; blocked: boolean }
+  | { type: 'LOCAL_CONNECTION_QUALITY'; quality: string }
+  | { type: 'SWAP_CHANGED'; isSwapped: boolean }
+  | { type: 'TOGGLE_CONTROLS' }
+  | { type: 'ERROR'; message: string }
+  | { type: 'LOG'; level: 'info' | 'warn' | 'error'; message: string };
 
 export interface CallTargetUser {
   _id: string;
@@ -65,6 +86,7 @@ interface CallState {
   remoteVideoMuted: boolean;
   remoteAudioMuted: boolean;
   audioBlocked: boolean;
+  isReconnecting: boolean;
   localConnectionQuality: ConnectionQualityLevel;
   receivingCall: boolean;
   caller: string | null;
@@ -86,6 +108,7 @@ interface CallState {
   facingMode: 'user' | 'environment';
   callStatus: 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'ended';
   callDuration: number;
+  callConnectedAtMs: number | null;
   callTimeoutId: any;
   timerIntervalId: any;
   pendingDeclineCallerId: string | null;
@@ -94,8 +117,9 @@ interface CallState {
   initializeSocketListeners: (socketInstance?: Socket | null) => void;
   uninitializeSocketListeners: () => void;
   startDurationTimer: () => void;
+  syncDurationNow: () => void;
   registerBridgeCommandHandler: (handler: ((cmd: BridgeCommand) => void) | null) => void;
-  handleBridgeEvent: (msg: BridgeOutgoingMessage) => void;
+  handleBridgeEvent: (msg: CallEngineEvent) => void;
   resolveCallCredentials: (
     roomName: string,
     tokenOverride?: string | null,
@@ -125,6 +149,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   remoteVideoMuted: false,
   remoteAudioMuted: false,
   audioBlocked: false,
+  isReconnecting: false,
   localConnectionQuality: 'unknown',
   receivingCall: false,
   caller: null,
@@ -146,6 +171,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   facingMode: 'user',
   callStatus: 'idle',
   callDuration: 0,
+  callConnectedAtMs: null,
   callTimeoutId: null,
   timerIntervalId: null,
   pendingDeclineCallerId: null,
@@ -157,18 +183,54 @@ export const useCallStore = create<CallState>((set, get) => ({
 
   handleBridgeEvent: (msg) => {
     switch (msg.type) {
+      case 'RECONNECTING': {
+        if (get().callActive) {
+          set({ isReconnecting: true, localConnectionQuality: 'poor' });
+        }
+        break;
+      }
+
+      case 'RECONNECTED': {
+        if (get().callActive) {
+          set({ isReconnecting: false });
+        }
+        break;
+      }
+
       case 'PARTICIPANT_CONNECTED': {
         if (!get().callActive) return;
         stopCallSounds();
-        const { callTimeoutId, isSpeakerOn, callType, isMinimized, isSystemPip } = get();
+        const {
+          callTimeoutId,
+          isSpeakerOn,
+          callType,
+          isMinimized,
+          isSystemPip,
+          callConnectedAtMs,
+          targetUser,
+          callerName,
+          isMicMuted,
+          isCameraOff,
+        } = get();
         if (callTimeoutId) clearTimeout(callTimeoutId);
-        // Only update ear proximity sensor here; avoid re-calling setSpeakerphoneOn which resets Android AudioHAL
+        const connectedAt = callConnectedAtMs || Date.now();
         setProximityEnabled(callType === 'voice' && !isSpeakerOn && !isMinimized && !isSystemPip);
         set({
           callStatus: 'connected',
           callAccepted: true,
+          callConnectedAtMs: connectedAt,
           callTimeoutId: null,
         });
+        if (Platform.OS === 'android') {
+          startNativeCallForegroundService({
+            callerName: targetUser?.fullName || callerName || 'Chatter Call',
+            callType,
+            callStatus: 'connected',
+            isMicMuted,
+            hasCamera: !isCameraOff,
+            connectedAtMs: connectedAt,
+          });
+        }
         get().startDurationTimer();
         break;
       }
@@ -210,10 +272,6 @@ export const useCallStore = create<CallState>((set, get) => ({
         if (Object.keys(updates).length > 0) {
           set(updates);
         }
-        // Re-assert earpiece output after WebView activates WebRTC mic stream on voice calls
-        if (msg.hasAudio && get().callType === 'voice' && !get().isSpeakerOn) {
-          setSpeakerphoneOn(false);
-        }
         break;
       }
 
@@ -221,7 +279,7 @@ export const useCallStore = create<CallState>((set, get) => ({
         set((state) => {
           const upgradingToVideo = msg.hasVideo && !msg.muted && state.callType === 'voice';
           if (upgradingToVideo) {
-            setSpeakerphoneOn(true);
+            setLiveKitSpeakerphoneOn(true).catch(() => {});
             setProximityEnabled(false);
           }
           return {
@@ -436,14 +494,35 @@ export const useCallStore = create<CallState>((set, get) => ({
   },
 
   startDurationTimer: () => {
-    const { timerIntervalId } = get();
+    const { timerIntervalId, callConnectedAtMs } = get();
+    const startMs = callConnectedAtMs || Date.now();
+    if (!callConnectedAtMs) {
+      set({ callConnectedAtMs: startMs });
+    }
     if (timerIntervalId) return;
 
-    const interval = setInterval(() => {
-      set((state) => ({ callDuration: state.callDuration + 1 }));
-    }, 1000);
+    const tick = () => {
+      const started = get().callConnectedAtMs;
+      if (!started) return;
+      const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
+      if (elapsed !== get().callDuration) {
+        set({ callDuration: elapsed });
+      }
+    };
+
+    tick();
+    const interval = setInterval(tick, 1000);
 
     set({ timerIntervalId: interval });
+  },
+
+  syncDurationNow: () => {
+    const started = get().callConnectedAtMs;
+    if (!started) return;
+    const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
+    if (elapsed !== get().callDuration) {
+      set({ callDuration: elapsed });
+    }
   },
 
   resolveCallCredentials: async (roomName, tokenOverride, urlOverride) => {
@@ -491,8 +570,21 @@ export const useCallStore = create<CallState>((set, get) => ({
     const roomName = `call_${authUser._id}_${userToCall._id}_${Date.now()}`;
     const initialSpeaker = type === 'video';
 
-    // Initialize Android audio communication routing, ear proximity & outgoing ringback
-    startCallAudio(initialSpeaker, type === 'voice' && !initialSpeaker);
+    // Start Android Foreground Service (phoneCall|microphone|camera + WakeLock + WifiLock)
+    // BEFORE activating WebRTC audio/mic so Android 14+ never silences capture in background/screen-off.
+    if (Platform.OS === 'android') {
+      startNativeCallForegroundService({
+        callerName: userToCall.fullName || 'Chatter Call',
+        callType: type,
+        callStatus: 'ringing',
+        isMicMuted: false,
+        hasCamera: type === 'video',
+        connectedAtMs: 0,
+      });
+    }
+
+    // Start LiveKit communication audio session (Bluetooth/headset/speaker/earpiece) & ringback
+    startLiveKitCallAudio(initialSpeaker, type === 'voice' && !initialSpeaker).catch(() => {});
     playOutgoingRingback();
 
     set({
@@ -508,6 +600,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       isCaller: true,
       callStatus: 'ringing',
       callDuration: 0,
+      callConnectedAtMs: null,
       isMicMuted: false,
       isCameraOff: type === 'voice',
       isSpeakerOn: initialSpeaker,
@@ -519,6 +612,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      isReconnecting: false,
       localConnectionQuality: 'unknown',
     });
 
@@ -643,33 +737,48 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     const socket = useAuthStore.getState().socket;
 
-    // Wait briefly if launched from overlay before MainActivity reaches active state so permission dialog attaches cleanly
-    if (Platform.OS === 'android' && AppState.currentState !== 'active') {
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          sub.remove();
-          resolve();
-        };
-        const sub = AppState.addEventListener('change', (s) => {
-          if (s === 'active') finish();
+    // Fast-path: if permissions are already granted (99% of calls), skip AppState wait completely (saves up to 750ms!)
+    const alreadyGranted = await hasCallPermissions(callType);
+    if (!alreadyGranted) {
+      if (Platform.OS === 'android' && AppState.currentState !== 'active') {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            sub.remove();
+            resolve();
+          };
+          const sub = AppState.addEventListener('change', (s) => {
+            if (s === 'active') finish();
+          });
+          const timer = setTimeout(finish, 750);
         });
-        const timer = setTimeout(finish, 750);
-      });
-    }
+      }
 
-    // 1. Request required system permissions on incoming call accept
-    const perm = await requestCallPermissions(callType);
-    if (!perm.granted) {
-      showPermissionAlert(perm, `join this ${callType} call`);
-      return;
+      const perm = await requestCallPermissions(callType);
+      if (!perm.granted) {
+        showPermissionAlert(perm, `join this ${callType} call`);
+        return;
+      }
     }
 
     const initialSpeaker = callType === 'video';
-    startCallAudio(initialSpeaker, callType === 'voice' && !initialSpeaker);
+    const currentTargetName = get().targetUser?.fullName || get().callerName || 'Chatter Call';
+
+    if (Platform.OS === 'android') {
+      startNativeCallForegroundService({
+        callerName: currentTargetName,
+        callType,
+        callStatus: 'connecting',
+        isMicMuted: false,
+        hasCamera: callType === 'video',
+        connectedAtMs: 0,
+      });
+    }
+
+    startLiveKitCallAudio(initialSpeaker, callType === 'voice' && !initialSpeaker).catch(() => {});
 
     set({
       callAccepted: true,
@@ -677,6 +786,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       receivingCall: false,
       callStatus: 'connecting',
       callDuration: 0,
+      callConnectedAtMs: null,
       isCaller: false,
       isMicMuted: false,
       isCameraOff: callType === 'voice',
@@ -689,6 +799,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      isReconnecting: false,
       localConnectionQuality: 'unknown',
     });
 
@@ -779,7 +890,20 @@ export const useCallStore = create<CallState>((set, get) => ({
       playEndCallTone();
     }
 
-    stopCallAudio();
+    if (Platform.OS === 'android') {
+      stopNativeCallForegroundService();
+    }
+    setProximityEnabled(false);
+    if (shouldPlayEndTone) {
+      // Allow the brief 340ms end-call chime to finish playing cleanly before tearing down AudioSession
+      setTimeout(() => {
+        if (!get().callActive) {
+          stopLiveKitCallAudio().catch(() => {});
+        }
+      }, 420);
+    } else {
+      stopLiveKitCallAudio().catch(() => {});
+    }
     updateNativeCallPipState({
       active: false,
       callType: 'video',
@@ -813,6 +937,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
       audioBlocked: false,
+      isReconnecting: false,
       localConnectionQuality: 'unknown',
       receivingCall: false,
       caller: null,
@@ -832,6 +957,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       controlsVisible: true,
       facingMode: 'user',
       callDuration: 0,
+      callConnectedAtMs: null,
       callTimeoutId: null,
       timerIntervalId: null,
     });
@@ -875,8 +1001,20 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (callActive) {
       if (!nextCameraOff) {
-        setSpeakerphoneOn(true);
+        setLiveKitSpeakerphoneOn(true).catch(() => {});
         setProximityEnabled(false);
+        // Immediately upgrade Android FGS type mask to include CAMERA once permission is granted
+        if (Platform.OS === 'android') {
+          const { targetUser, callerName, callStatus, isMicMuted, callConnectedAtMs } = get();
+          startNativeCallForegroundService({
+            callerName: targetUser?.fullName || callerName || 'Chatter Call',
+            callType: nextCallType,
+            callStatus,
+            isMicMuted,
+            hasCamera: true,
+            connectedAtMs: callConnectedAtMs || 0,
+          });
+        }
       } else {
         setProximityEnabled(nextCallType === 'voice' && !nextSpeaker);
       }
@@ -893,7 +1031,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   toggleSpeaker: () => {
     const { isSpeakerOn, callActive, callType, isMinimized, isSystemPip } = get();
     const nextSpeaker = !isSpeakerOn;
-    setSpeakerphoneOn(nextSpeaker);
+    setLiveKitSpeakerphoneOn(nextSpeaker).catch(() => {});
     if (callActive) {
       setProximityEnabled(callType === 'voice' && !nextSpeaker && !isMinimized && !isSystemPip);
     }

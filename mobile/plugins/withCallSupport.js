@@ -12,6 +12,7 @@ const {
 const NATIVE_KOTLIN_FILES = [
   'CallPushBridge.kt',
   'CallActionReceiver.kt',
+  'CallForegroundService.kt',
   'IncomingCallActivity.kt',
   'ChatterFirebaseMessagingService.kt',
   'CallPushPackage.kt',
@@ -31,10 +32,16 @@ const REQUIRED_PERMISSIONS = [
   'android.permission.MODIFY_AUDIO_SETTINGS',
   'android.permission.ACCESS_NETWORK_STATE',
   'android.permission.WAKE_LOCK',
+  'android.permission.BLUETOOTH',
   'android.permission.BLUETOOTH_CONNECT',
   'android.permission.VIBRATE',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_PHONE_CALL',
+  'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+  'android.permission.FOREGROUND_SERVICE_CAMERA',
+  'android.permission.MANAGE_OWN_CALLS',
   'android.permission.USE_BIOMETRIC',
   'android.permission.USE_FINGERPRINT',
   'android.permission.SYSTEM_ALERT_WINDOW',
@@ -140,6 +147,23 @@ function ensureAppCloseService(application) {
   }
 }
 
+function ensureCallForegroundService(application) {
+  application.service = application.service || [];
+  const name = '.CallForegroundService';
+  let entry = application.service.find((item) => item?.$?.['android:name'] === name);
+  const serviceAttrs = {
+    'android:name': name,
+    'android:exported': 'false',
+    'android:stopWithTask': 'false',
+    'android:foregroundServiceType': 'phoneCall|microphone|camera',
+  };
+  if (!entry) {
+    application.service.push({ $: serviceAttrs });
+  } else {
+    entry.$ = { ...entry.$, ...serviceAttrs };
+  }
+}
+
 /**
  * Finds the matching closing brace '}' for the opening brace at `openIdx`,
  * skipping Groovy/Java comments and quoted strings.
@@ -223,6 +247,7 @@ module.exports = function withCallSupport(config) {
     ensureApkFileProvider(application);
     ensureFcmService(application);
     ensureAppCloseService(application);
+    ensureCallForegroundService(application);
 
     return cfg;
   });

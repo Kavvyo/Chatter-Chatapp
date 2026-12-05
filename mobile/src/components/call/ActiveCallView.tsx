@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   TouchableOpacity,
+  Pressable,
   Platform,
   PanResponder,
   Animated,
@@ -13,7 +14,24 @@ import {
   type ScaledSize,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+import {
+  AudioPresets,
+  ConnectionQuality,
+  ConnectionState,
+  LocalAudioTrack,
+  LocalVideoTrack,
+  Room,
+  RoomEvent,
+  Track,
+  TrackEvent,
+  VideoPresets,
+  createLocalTracks,
+  type LocalTrack,
+  type Participant,
+  type RemoteParticipant,
+  type TrackPublication,
+} from 'livekit-client';
+import { VideoTrack } from '@livekit/react-native';
 import {
   ChevronDown,
   Maximize2,
@@ -29,24 +47,83 @@ import {
 } from 'lucide-react-native';
 import { useCallStore, type BridgeCommand } from '../../store/useCallStore';
 import { useToastStore } from '../../store/useToastStore';
-import {
-  BRIDGE_HTML,
-  WEBRTC_SECURE_ORIGIN,
-  getSdkInjectionScripts,
-  type BridgeOutgoingMessage,
-} from '../../lib/callBridgeHtml';
 import { isInSystemPictureInPicture } from '../../lib/callAudio';
 import {
+  ensureLiveKitGlobals,
+  isNativeLiveKitAvailable,
+  setLiveKitSpeakerphoneOn,
+  startLiveKitCallAudio,
+} from '../../lib/livekitAudio';
+import {
+  startNativeCallForegroundService,
+  stopNativeCallForegroundService,
   subscribeNativePipChanged,
   updateNativeCallPipState,
 } from '../../lib/callPush';
 import Avatar from '../ui/Avatar';
 import { CallFullScreenBackdrop } from './CallFullScreenBackdrop';
 
+interface LiveTrackRef {
+  participant: Participant;
+  publication: TrackPublication;
+  source: Track.Source;
+}
+
 function formatDuration(seconds: number) {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+function mapConnectionQuality(q: ConnectionQuality): string {
+  switch (q) {
+    case ConnectionQuality.Excellent:
+      return 'excellent';
+    case ConnectionQuality.Good:
+      return 'good';
+    case ConnectionQuality.Poor:
+      return 'poor';
+    case ConnectionQuality.Lost:
+      return 'lost';
+    default:
+      return 'unknown';
+  }
+}
+
+function createCallRoom(): Room {
+  return new Room({
+    adaptiveStream: { pixelDensity: 'screen' },
+    dynacast: true,
+    stopLocalTrackOnUnpublish: true,
+    audioCaptureDefaults: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    videoCaptureDefaults: {
+      facingMode: 'user',
+      resolution: VideoPresets.h540.resolution,
+      frameRate: 24,
+    },
+    publishDefaults: {
+      dtx: true,
+      red: true,
+      audioPreset: {
+        maxBitrate: AudioPresets.speech.maxBitrate,
+        priority: 'high',
+      },
+      simulcast: true,
+      videoCodec: 'h264',
+      backupCodec: true,
+      degradationPreference: 'maintain-framerate',
+      videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
+      videoEncoding: {
+        maxBitrate: 900_000,
+        maxFramerate: 24,
+        priority: 'low',
+      },
+    },
+  });
 }
 
 const VIDEO_PIP_W = 122;
@@ -62,6 +139,7 @@ export const ActiveCallView = () => {
     callType,
     callStatus,
     callDuration,
+    callConnectedAtMs,
     roomName,
     preparedToken,
     preparedUrl,
@@ -72,7 +150,7 @@ export const ActiveCallView = () => {
     remoteHasVideo,
     remoteVideoMuted,
     remoteAudioMuted,
-    audioBlocked,
+    isReconnecting,
     localConnectionQuality,
     isMicMuted,
     isCameraOff,
@@ -84,20 +162,28 @@ export const ActiveCallView = () => {
     toggleMic,
     toggleCamera,
     toggleSpeaker,
+    toggleSwap,
     setMinimized,
     setSystemPip,
     setControlsVisible,
     switchCamera,
     leaveCall,
+    syncDurationNow,
     registerBridgeCommandHandler,
     handleBridgeEvent,
   } = useCallStore();
 
-  const webViewRef = useRef<WebView<{}> | null>(null);
-  const sdkInjectedRef = useRef(false);
+  const roomRef = useRef<Room | null>(null);
+  const pendingTracksRef = useRef<LocalTrack[]>([]);
+  const prewarmedKeyRef = useRef<string | null>(null);
   const connectedSessionRef = useRef<string | null>(null);
-  const [sdkReady, setSdkReady] = useState(false);
+  const userInitiatedDisconnectRef = useRef(false);
+  const micRecoveringRef = useRef(false);
+  const lastMicRecoveryAtRef = useRef(0);
+  const localMicEndedUnsubRef = useRef<(() => void) | null>(null);
 
+  const [remoteVideoRef, setRemoteVideoRef] = useState<LiveTrackRef | null>(null);
+  const [localVideoRef, setLocalVideoRef] = useState<LiveTrackRef | null>(null);
   const [windowSize, setWindowSize] = useState(() => Dimensions.get('window'));
   const controlsOpacity = useRef(new Animated.Value(1)).current;
 
@@ -110,6 +196,176 @@ export const ActiveCallView = () => {
   const initialY = 86;
   const pan = useRef(new Animated.ValueXY({ x: initialX, y: initialY })).current;
   const currentPosRef = useRef({ x: initialX, y: initialY });
+
+  const detachMicWatcher = useCallback(() => {
+    try {
+      localMicEndedUnsubRef.current?.();
+    } catch {
+      // ignore
+    }
+    localMicEndedUnsubRef.current = null;
+  }, []);
+
+  const teardownRoom = useCallback(() => {
+    detachMicWatcher();
+    if (pendingTracksRef.current.length > 0) {
+      for (const track of pendingTracksRef.current) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      pendingTracksRef.current = [];
+    }
+    const room = roomRef.current;
+    roomRef.current = null;
+    prewarmedKeyRef.current = null;
+    connectedSessionRef.current = null;
+    setRemoteVideoRef(null);
+    setLocalVideoRef(null);
+
+    if (room) {
+      userInitiatedDisconnectRef.current = true;
+      try {
+        room.removeAllListeners();
+        room.disconnect(true).catch(() => {});
+      } catch {
+        // ignore teardown errors
+      }
+    }
+  }, [detachMicWatcher]);
+
+  const recoverLocalMicrophone = useCallback(
+    async (room: Room, reason: string) => {
+      if (micRecoveringRef.current) return;
+      const store = useCallStore.getState();
+      if (!store.callActive || store.isMicMuted) return;
+      if (room.state !== ConnectionState.Connected) return;
+
+      const now = Date.now();
+      if (now - lastMicRecoveryAtRef.current < 3000) return;
+
+      const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const mediaTrack = micPub?.track?.mediaStreamTrack;
+      const trackEnded = mediaTrack?.readyState === 'ended';
+      const needsRecovery = !micPub || !micPub.track || micPub.isMuted || trackEnded;
+      if (!needsRecovery) return;
+
+      micRecoveringRef.current = true;
+      lastMicRecoveryAtRef.current = now;
+      console.log(`[LiveKit] Recovering local mic (${reason})`);
+
+      try {
+        if (micPub?.track instanceof LocalAudioTrack && !trackEnded) {
+          await micPub.track.restartTrack({
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          });
+        } else {
+          await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+          await room.localParticipant.setMicrophoneEnabled(true, {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          });
+        }
+        await setLiveKitSpeakerphoneOn(useCallStore.getState().isSpeakerOn);
+      } catch (err) {
+        console.warn('[LiveKit] Mic recovery attempt failed:', err);
+      } finally {
+        micRecoveringRef.current = false;
+      }
+    },
+    []
+  );
+
+  const syncRoomMedia = useCallback(
+    (room: Room) => {
+      if (roomRef.current !== room) return;
+
+      // 1. Local camera + mic state
+      const localCamPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const localCamActive = Boolean(localCamPub?.track && !localCamPub.isMuted);
+      if (localCamActive && localCamPub) {
+        setLocalVideoRef({
+          participant: room.localParticipant,
+          publication: localCamPub,
+          source: Track.Source.Camera,
+        });
+      } else {
+        setLocalVideoRef(null);
+      }
+
+      const localMicPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const localMicActive = Boolean(localMicPub?.track && !localMicPub.isMuted);
+
+      // Attach ended listener on active local microphone track so OS interruptions self-heal immediately
+      detachMicWatcher();
+      const localMicTrack = localMicPub?.track;
+      if (localMicTrack instanceof LocalAudioTrack) {
+        const onEnded = () => {
+          recoverLocalMicrophone(room, 'track_ended').catch(() => {});
+        };
+        localMicTrack.on(TrackEvent.Ended, onEnded);
+        localMicEndedUnsubRef.current = () => {
+          localMicTrack.off(TrackEvent.Ended, onEnded);
+        };
+      }
+
+      // Never overwrite user's desired isMicMuted state from transient track states;
+      // only sync cameraOff when camera state changes cleanly.
+      handleBridgeEvent({
+        type: 'LOCAL_MEDIA_STATE',
+        cameraOff: !localCamActive,
+        micMuted: useCallStore.getState().isMicMuted,
+        hasAudio: localMicActive,
+      });
+
+      // 2. Remote participant video + audio state (1:1 call)
+      let firstRemote: RemoteParticipant | null = null;
+      for (const participant of room.remoteParticipants.values()) {
+        firstRemote = participant;
+        break;
+      }
+
+      if (!firstRemote) {
+        setRemoteVideoRef(null);
+        handleBridgeEvent({ type: 'REMOTE_VIDEO_STATE', hasVideo: false, muted: true });
+        handleBridgeEvent({ type: 'REMOTE_AUDIO_STATE', muted: false });
+        return;
+      }
+
+      const remoteCamPub = firstRemote.getTrackPublication(Track.Source.Camera);
+      const hasRemoteCam = Boolean(remoteCamPub?.track);
+      const remoteCamMuted = !hasRemoteCam || Boolean(remoteCamPub?.isMuted);
+
+      if (hasRemoteCam && !remoteCamMuted && remoteCamPub) {
+        setRemoteVideoRef({
+          participant: firstRemote,
+          publication: remoteCamPub,
+          source: Track.Source.Camera,
+        });
+      } else {
+        setRemoteVideoRef(null);
+      }
+
+      handleBridgeEvent({
+        type: 'REMOTE_VIDEO_STATE',
+        hasVideo: hasRemoteCam,
+        muted: remoteCamMuted,
+      });
+
+      const remoteMicPub = firstRemote.getTrackPublication(Track.Source.Microphone);
+      const remoteMicMuted = Boolean(remoteMicPub ? remoteMicPub.isMuted : false);
+      handleBridgeEvent({
+        type: 'REMOTE_AUDIO_STATE',
+        muted: remoteMicMuted,
+      });
+    },
+    [detachMicWatcher, handleBridgeEvent, recoverLocalMicrophone]
+  );
 
   useEffect(() => {
     const sub = Dimensions.addEventListener('change', ({ window }: { window: ScaledSize }) => {
@@ -126,7 +382,7 @@ export const ActiveCallView = () => {
     const clampedY = Math.max(54, Math.min(maxY, currentPosRef.current.y));
     currentPosRef.current = { x: clampedX, y: clampedY };
     pan.setValue({ x: clampedX, y: clampedY });
-  }, [pipWidth, pipHeight, windowSize.width, windowSize.height, isMinimized]);
+  }, [pipWidth, pipHeight, windowSize.width, windowSize.height, isMinimized, pan]);
 
   const panResponder = useMemo(
     () =>
@@ -178,63 +434,92 @@ export const ActiveCallView = () => {
     [pan, setMinimized]
   );
 
-  const webViewSource = useMemo(
-    () => ({ html: BRIDGE_HTML, baseUrl: WEBRTC_SECURE_ORIGIN }),
-    []
-  );
+  const shouldKeepEngineAlive = Platform.OS !== 'web' && (callActive || receivingCall);
 
-  const shouldKeepBridgeAlive =
-    Platform.OS !== 'web' && (callActive || receivingCall);
-
-  // Register imperative command dispatcher for mute, camera, flip, swap & PiP
+  // Register imperative native LiveKit command handler for mute, camera, flip & disconnect
   useEffect(() => {
-    if (!shouldKeepBridgeAlive) {
-      sdkInjectedRef.current = false;
-      connectedSessionRef.current = null;
-      setSdkReady(false);
+    if (!shouldKeepEngineAlive) {
+      teardownRoom();
       registerBridgeCommandHandler(null);
       return;
     }
 
     const dispatch = (cmd: BridgeCommand) => {
-      const wv = webViewRef.current;
-      if (!wv) return;
+      const room = roomRef.current;
 
       switch (cmd.type) {
-        case 'SET_MIC':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setMic(${cmd.muted ? 'true' : 'false'});true;`
-          );
+        case 'SET_MIC': {
+          if (!room || room.state !== ConnectionState.Connected) return;
+          room.localParticipant
+            .setMicrophoneEnabled(!cmd.muted, {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            })
+            .then(() => {
+              syncRoomMedia(room);
+            })
+            .catch((err) => {
+              console.warn('[LiveKit] Failed to toggle mic:', err);
+            });
           break;
-        case 'SET_CAMERA':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setCamera(${cmd.enabled ? 'true' : 'false'});true;`
-          );
+        }
+        case 'SET_CAMERA': {
+          if (!room || room.state !== ConnectionState.Connected) return;
+          const currentFacing = useCallStore.getState().facingMode;
+          room.localParticipant
+            .setCameraEnabled(
+              cmd.enabled,
+              cmd.enabled
+                ? {
+                    facingMode: currentFacing,
+                    resolution: VideoPresets.h540.resolution,
+                    frameRate: 24,
+                  }
+                : undefined
+            )
+            .then(() => {
+              syncRoomMedia(room);
+            })
+            .catch((err) => {
+              console.warn('[LiveKit] Failed to toggle camera:', err);
+            });
           break;
-        case 'SWITCH_CAMERA':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.switchCamera(${JSON.stringify(cmd.facingMode)});true;`
-          );
+        }
+        case 'SWITCH_CAMERA': {
+          if (!room || room.state !== ConnectionState.Connected) return;
+          const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+          const camTrack = camPub?.track;
+          const switchPromise =
+            camTrack instanceof LocalVideoTrack
+              ? camTrack.restartTrack({
+                  facingMode: cmd.facingMode,
+                  resolution: VideoPresets.h540.resolution,
+                  frameRate: 24,
+                })
+              : room.localParticipant.setCameraEnabled(true, {
+                  facingMode: cmd.facingMode,
+                  resolution: VideoPresets.h540.resolution,
+                  frameRate: 24,
+                });
+
+          switchPromise
+            .then(() => {
+              syncRoomMedia(room);
+            })
+            .catch((err) => {
+              console.warn('[LiveKit] Failed to switch camera:', err);
+            });
           break;
+        }
+        case 'DISCONNECT': {
+          teardownRoom();
+          break;
+        }
         case 'SET_SWAPPED':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.toggleSwap(${cmd.swapped ? 'true' : 'false'});true;`
-          );
-          break;
         case 'SET_MINIMIZED':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setMinimized(${cmd.minimized ? 'true' : 'false'});true;`
-          );
-          break;
         case 'SET_CONTROLS_VISIBLE':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setControlsVisible(${cmd.visible ? 'true' : 'false'});true;`
-          );
-          break;
-        case 'DISCONNECT':
-          wv.injectJavaScript(
-            `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.disconnect();true;`
-          );
+          // Handled directly by React Native state in native LiveKit mode
           break;
       }
     };
@@ -242,10 +527,10 @@ export const ActiveCallView = () => {
     registerBridgeCommandHandler(dispatch);
 
     return () => {
-      dispatch({ type: 'DISCONNECT' });
       registerBridgeCommandHandler(null);
+      teardownRoom();
     };
-  }, [shouldKeepBridgeAlive, registerBridgeCommandHandler]);
+  }, [shouldKeepEngineAlive, registerBridgeCommandHandler, syncRoomMedia, teardownRoom]);
 
   // Pre-warm LiveKit DNS, TLS & signaling socket while phone rings so Accept connects instantly
   useEffect(() => {
@@ -253,22 +538,31 @@ export const ActiveCallView = () => {
       Platform.OS === 'web' ||
       callActive ||
       !receivingCall ||
-      !sdkReady ||
       !preparedUrl ||
-      !preparedToken
+      !preparedToken ||
+      !isNativeLiveKitAvailable()
     ) {
       return;
     }
-    webViewRef.current?.injectJavaScript(
-      `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.prepare(${JSON.stringify(preparedUrl)}, ${JSON.stringify(preparedToken)}, ${JSON.stringify(facingMode)});true;`
-    );
-  }, [callActive, receivingCall, sdkReady, preparedUrl, preparedToken, facingMode]);
 
+    ensureLiveKitGlobals();
+    const key = `${preparedUrl}:${preparedToken}`;
+    if (prewarmedKeyRef.current === key && roomRef.current) {
+      return;
+    }
+
+    if (!roomRef.current) {
+      roomRef.current = createCallRoom();
+    }
+    prewarmedKeyRef.current = key;
+    roomRef.current.prepareConnection(preparedUrl, preparedToken).catch(() => {});
+  }, [callActive, receivingCall, preparedUrl, preparedToken]);
+
+  // Connect native LiveKit room & publish local tracks once callActive + credentials are ready
   useEffect(() => {
     if (
       Platform.OS === 'web' ||
       !callActive ||
-      !sdkReady ||
       !roomName ||
       !preparedToken ||
       !preparedUrl
@@ -276,28 +570,385 @@ export const ActiveCallView = () => {
       return;
     }
 
-    const sessionKey = `${roomName}:${preparedToken}`;
-    if (connectedSessionRef.current === sessionKey) {
+    if (!isNativeLiveKitAvailable()) {
+      useToastStore.getState().showToast('Native call module unavailable in this build', 'error');
       return;
     }
 
-    connectedSessionRef.current = sessionKey;
-    const latest = useCallStore.getState();
+    const sessionKey = `${roomName}:${preparedToken}`;
+    if (connectedSessionRef.current === sessionKey && roomRef.current) {
+      return;
+    }
 
-    const connectPayload = {
-      url: preparedUrl,
-      token: preparedToken,
-      roomName,
-      callType: latest.callType,
-      isMicMuted: latest.isMicMuted,
-      isCameraOff: latest.isCameraOff,
-      facingMode: latest.facingMode,
+    ensureLiveKitGlobals();
+    connectedSessionRef.current = sessionKey;
+    userInitiatedDisconnectRef.current = false;
+
+    const canReusePrewarmed =
+      roomRef.current &&
+      prewarmedKeyRef.current === `${preparedUrl}:${preparedToken}` &&
+      roomRef.current.state === ConnectionState.Disconnected;
+
+    let room: Room;
+    if (canReusePrewarmed && roomRef.current) {
+      room = roomRef.current;
+      room.removeAllListeners();
+    } else {
+      teardownRoom();
+      connectedSessionRef.current = sessionKey;
+      userInitiatedDisconnectRef.current = false;
+      room = createCallRoom();
+      roomRef.current = room;
+    }
+
+    let cancelled = false;
+    let localAudioSettled = useCallStore.getState().isMicMuted;
+    let remoteMediaReady = false;
+    let connectedNotified = false;
+    let mutedFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const notifyConnectedOnce = (identity: string, name?: string) => {
+      if (connectedNotified || cancelled || roomRef.current !== room) return;
+      connectedNotified = true;
+      if (mutedFallbackTimer) {
+        clearTimeout(mutedFallbackTimer);
+        mutedFallbackTimer = null;
+      }
+      handleBridgeEvent({
+        type: 'PARTICIPANT_CONNECTED',
+        identity,
+        name,
+      });
     };
 
-    webViewRef.current?.injectJavaScript(
-      `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.connect(${JSON.stringify(connectPayload)});true;`
-    );
-  }, [callActive, sdkReady, roomName, preparedToken, preparedUrl]);
+    const checkMediaReady = () => {
+      if (connectedNotified || cancelled || roomRef.current !== room) return;
+      const firstRemote = Array.from(room.remoteParticipants.values())[0];
+      if (!firstRemote) return;
+
+      if (remoteMediaReady || localAudioSettled) {
+        notifyConnectedOnce(firstRemote.identity, firstRemote.name);
+        return;
+      }
+      if (!mutedFallbackTimer) {
+        mutedFallbackTimer = setTimeout(() => {
+          const remoteNow = Array.from(room.remoteParticipants.values())[0];
+          if (remoteNow && !connectedNotified && !cancelled && roomRef.current === room) {
+            notifyConnectedOnce(remoteNow.identity, remoteNow.name);
+          }
+        }, 550);
+      }
+    };
+
+    const onParticipantConnected = () => {
+      syncRoomMedia(room);
+      checkMediaReady();
+    };
+
+    const onParticipantDisconnected = (participant: RemoteParticipant) => {
+      syncRoomMedia(room);
+      if (room.remoteParticipants.size === 0) {
+        handleBridgeEvent({
+          type: 'PARTICIPANT_DISCONNECTED',
+          identity: participant.identity,
+        });
+      }
+    };
+
+    const onDisconnected = () => {
+      if (mutedFallbackTimer) {
+        clearTimeout(mutedFallbackTimer);
+        mutedFallbackTimer = null;
+      }
+      if (userInitiatedDisconnectRef.current) return;
+      handleBridgeEvent({ type: 'ROOM_DISCONNECTED' });
+    };
+
+    const onTrackSubscribed = () => {
+      remoteMediaReady = true;
+      syncRoomMedia(room);
+      checkMediaReady();
+    };
+
+    const onMediaChanged = () => {
+      syncRoomMedia(room);
+    };
+
+    const onLocalTrackUnpublished = (publication: TrackPublication) => {
+      syncRoomMedia(room);
+      if (
+        !userInitiatedDisconnectRef.current &&
+        publication.source === Track.Source.Microphone &&
+        !useCallStore.getState().isMicMuted
+      ) {
+        recoverLocalMicrophone(room, 'local_unpublished').catch(() => {});
+      }
+    };
+
+    const onConnectionQualityChanged = (quality: ConnectionQuality, participant: Participant) => {
+      if (participant.isLocal) {
+        handleBridgeEvent({
+          type: 'LOCAL_CONNECTION_QUALITY',
+          quality: mapConnectionQuality(quality),
+        });
+      }
+    };
+
+    const onReconnecting = () => {
+      handleBridgeEvent({ type: 'RECONNECTING' });
+    };
+
+    const onReconnected = () => {
+      handleBridgeEvent({ type: 'RECONNECTED' });
+      syncRoomMedia(room);
+      recoverLocalMicrophone(room, 'room_reconnected').catch(() => {});
+      setLiveKitSpeakerphoneOn(useCallStore.getState().isSpeakerOn).catch(() => {});
+    };
+
+    room
+      .on(RoomEvent.ParticipantConnected, onParticipantConnected)
+      .on(RoomEvent.ParticipantDisconnected, onParticipantDisconnected)
+      .on(RoomEvent.Disconnected, onDisconnected)
+      .on(RoomEvent.TrackSubscribed, onTrackSubscribed)
+      .on(RoomEvent.TrackUnsubscribed, onMediaChanged)
+      .on(RoomEvent.TrackPublished, onMediaChanged)
+      .on(RoomEvent.TrackUnpublished, onMediaChanged)
+      .on(RoomEvent.LocalTrackPublished, onMediaChanged)
+      .on(RoomEvent.LocalTrackUnpublished, onLocalTrackUnpublished)
+      .on(RoomEvent.TrackMuted, onMediaChanged)
+      .on(RoomEvent.TrackUnmuted, onMediaChanged)
+      .on(RoomEvent.TrackStreamStateChanged, onMediaChanged)
+      .on(RoomEvent.ConnectionQualityChanged, onConnectionQualityChanged)
+      .on(RoomEvent.Reconnecting, onReconnecting)
+      .on(RoomEvent.Reconnected, onReconnected);
+
+    const startSession = async () => {
+      try {
+        const latest = useCallStore.getState();
+
+        // Capture mic & camera CONCURRENTLY with AudioSession + LiveKit WARP ICE/DTLS connect
+        // so tracks publish at 0ms the instant room.connect() finishes (zero serial hardware stall!).
+        const micCapturePromise: Promise<LocalAudioTrack | null> = latest.isMicMuted
+          ? Promise.resolve(null)
+          : createLocalTracks({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+              video: false,
+            })
+              .then((tracks) => {
+                const audioTrack =
+                  (tracks.find((t) => t.kind === Track.Kind.Audio) as LocalAudioTrack | undefined) || null;
+                if (audioTrack) {
+                  if (cancelled || roomRef.current !== room) {
+                    audioTrack.stop();
+                    return null;
+                  }
+                  pendingTracksRef.current.push(audioTrack);
+                }
+                return audioTrack;
+              })
+              .catch(() => null);
+
+        const camCapturePromise: Promise<LocalVideoTrack | null> =
+          latest.callType === 'video' && !latest.isCameraOff
+            ? createLocalTracks({
+                audio: false,
+                video: {
+                  facingMode: latest.facingMode,
+                  resolution: VideoPresets.h540.resolution,
+                  frameRate: 24,
+                },
+              })
+                .then((tracks) => {
+                  const videoTrack =
+                    (tracks.find((t) => t.kind === Track.Kind.Video) as LocalVideoTrack | undefined) || null;
+                  if (videoTrack) {
+                    if (cancelled || roomRef.current !== room) {
+                      videoTrack.stop();
+                      return null;
+                    }
+                    pendingTracksRef.current.push(videoTrack);
+                  }
+                  return videoTrack;
+                })
+                .catch(() => null)
+            : Promise.resolve(null);
+
+        const [, , micTrack] = await Promise.all([
+          startLiveKitCallAudio(
+            latest.isSpeakerOn,
+            latest.callType === 'voice' && !latest.isSpeakerOn && !latest.isMinimized && !latest.isSystemPip
+          ),
+          room.connect(preparedUrl, preparedToken, {
+            autoSubscribe: true,
+            rtcConfig: {
+              iceCandidatePoolSize: 4,
+            },
+          }),
+          micCapturePromise,
+        ]);
+
+        if (cancelled || roomRef.current !== room) {
+          if (micTrack) micTrack.stop();
+          return;
+        }
+
+        handleBridgeEvent({ type: 'CONNECTED' });
+
+        // Publish pre-captured microphone track at 0ms (or fallback to setMicrophoneEnabled)
+        const postConnectState = useCallStore.getState();
+        if (!postConnectState.isMicMuted) {
+          if (micTrack) {
+            await room.localParticipant.publishTrack(micTrack, {
+              source: Track.Source.Microphone,
+              dtx: true,
+              red: true,
+              audioPreset: {
+                maxBitrate: AudioPresets.speech.maxBitrate,
+                priority: 'high',
+              },
+            });
+            pendingTracksRef.current = pendingTracksRef.current.filter((t) => t !== micTrack);
+          } else {
+            await room.localParticipant.setMicrophoneEnabled(true, {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            });
+          }
+        } else if (micTrack) {
+          micTrack.stop();
+          pendingTracksRef.current = pendingTracksRef.current.filter((t) => t !== micTrack);
+        }
+
+        localAudioSettled = true;
+        if (cancelled || roomRef.current !== room) return;
+
+        syncRoomMedia(room);
+        checkMediaReady();
+
+        // Publish pre-captured camera track asynchronously so video never delays voice connect
+        camCapturePromise
+          .then(async (camTrack) => {
+            if (cancelled || roomRef.current !== room) {
+              if (camTrack) camTrack.stop();
+              return;
+            }
+            const camState = useCallStore.getState();
+            if (camState.callType === 'video' && !camState.isCameraOff) {
+              if (camTrack) {
+                await room.localParticipant.publishTrack(camTrack, {
+                  source: Track.Source.Camera,
+                  simulcast: true,
+                  videoCodec: 'h264',
+                  backupCodec: true,
+                  degradationPreference: 'maintain-framerate',
+                  videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
+                  videoEncoding: {
+                    maxBitrate: 900_000,
+                    maxFramerate: 24,
+                    priority: 'low',
+                  },
+                });
+                pendingTracksRef.current = pendingTracksRef.current.filter((t) => t !== camTrack);
+              } else {
+                await room.localParticipant.setCameraEnabled(true, {
+                  facingMode: camState.facingMode,
+                  resolution: VideoPresets.h540.resolution,
+                  frameRate: 24,
+                });
+              }
+              if (!cancelled && roomRef.current === room) {
+                syncRoomMedia(room);
+              }
+            } else if (camTrack) {
+              camTrack.stop();
+              pendingTracksRef.current = pendingTracksRef.current.filter((t) => t !== camTrack);
+            }
+          })
+          .catch((camErr) => {
+            console.warn('[LiveKit] Camera publish failed, continuing with audio:', camErr);
+          });
+      } catch (err: any) {
+        if (cancelled || userInitiatedDisconnectRef.current) return;
+        console.warn('[LiveKit] Failed to connect native room:', err);
+        handleBridgeEvent({
+          type: 'ERROR',
+          message: err?.message || 'Could not connect to call',
+        });
+      }
+    };
+
+    startSession();
+
+    return () => {
+      cancelled = true;
+      if (mutedFallbackTimer) {
+        clearTimeout(mutedFallbackTimer);
+        mutedFallbackTimer = null;
+      }
+    };
+  }, [
+    callActive,
+    roomName,
+    preparedToken,
+    preparedUrl,
+    handleBridgeEvent,
+    recoverLocalMicrophone,
+    syncRoomMedia,
+    teardownRoom,
+  ]);
+
+  // Periodic lightweight mic health check + AppState resume drift-free timer & mic verification
+  useEffect(() => {
+    if (!callActive || Platform.OS === 'web') return;
+
+    const healthTimer = setInterval(() => {
+      const room = roomRef.current;
+      if (room && room.state === ConnectionState.Connected) {
+        recoverLocalMicrophone(room, 'periodic_check').catch(() => {});
+      }
+      syncDurationNow();
+    }, 10_000);
+
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        syncDurationNow();
+        const room = roomRef.current;
+        if (room && room.state === ConnectionState.Connected) {
+          recoverLocalMicrophone(room, 'app_resume').catch(() => {});
+        }
+      }
+    });
+
+    return () => {
+      clearInterval(healthTimer);
+      appSub.remove();
+    };
+  }, [callActive, recoverLocalMicrophone, syncDurationNow]);
+
+  // Keep Android CallForegroundService (CallStyle notification + WakeLock + WifiLock) synced
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+
+    if (!callActive) {
+      stopNativeCallForegroundService();
+      return;
+    }
+
+    const displayName = targetUser?.fullName || callerName || 'Chatter Call';
+    startNativeCallForegroundService({
+      callerName: displayName,
+      callType,
+      callStatus,
+      isMicMuted,
+      hasCamera: !isCameraOff,
+      connectedAtMs: callConnectedAtMs || 0,
+    });
+  }, [callActive, targetUser?.fullName, callerName, callType, callStatus, isMicMuted, isCameraOff, callConnectedAtMs]);
 
   // Android Hardware Back minimizes fullscreen call into floating In-App PiP
   useEffect(() => {
@@ -311,7 +962,7 @@ export const ActiveCallView = () => {
     return () => sub.remove();
   }, [callActive, isMinimized, setMinimized]);
 
-  // Keep native Android Picture-in-Picture auto-enter, aspect ratio, & RemoteActions synced with active voice/video call
+  // Keep native Android Picture-in-Picture auto-enter, aspect ratio, & RemoteActions synced
   useEffect(() => {
     if (Platform.OS !== 'android') return;
     updateNativeCallPipState({
@@ -338,13 +989,6 @@ export const ActiveCallView = () => {
     setSystemPip(isInSystemPictureInPicture());
     const unsubPip = subscribeNativePipChanged((inPip) => {
       setSystemPip(inPip);
-      const store = useCallStore.getState();
-      if (store.callActive && store.callType !== 'voice') {
-        const hideSelfCorner = inPip || store.isMinimized;
-        webViewRef.current?.injectJavaScript(
-          `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setMinimized(${hideSelfCorner ? 'true' : 'false'});true;`
-        );
-      }
     });
     const appSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
@@ -357,15 +1001,6 @@ export const ActiveCallView = () => {
       setSystemPip(false);
     };
   }, [setSystemPip]);
-
-  // Keep WebView video layout cleanly minimized during both In-App PiP and Android System PiP
-  useEffect(() => {
-    if (!callActive || Platform.OS === 'web') return;
-    const hideSelfCorner = isMinimized || isSystemPip;
-    webViewRef.current?.injectJavaScript(
-      `window.__CALL_BRIDGE__ && window.__CALL_BRIDGE__.setMinimized(${hideSelfCorner ? 'true' : 'false'});true;`
-    );
-  }, [callActive, isMinimized, isSystemPip]);
 
   // Auto-hide controls after 4.5s ONLY when live remote video is visible
   useEffect(() => {
@@ -386,47 +1021,45 @@ export const ActiveCallView = () => {
     return () => clearTimeout(timer);
   }, [controlsVisible, callActive, isVoice, callStatus, isMinimized, isSystemPip, controlsOpacity, setControlsVisible]);
 
-  const injectSdkIfNeeded = () => {
-    if (sdkInjectedRef.current || !webViewRef.current) return;
-    sdkInjectedRef.current = true;
-    const scripts = getSdkInjectionScripts();
-    scripts.forEach((script) => {
-      webViewRef.current?.injectJavaScript(script);
-    });
-  };
-
-  const handleWebViewMessage = (event: WebViewMessageEvent) => {
-    try {
-      const msg = JSON.parse(event.nativeEvent.data) as BridgeOutgoingMessage;
-
-      if (msg.type === 'BRIDGE_READY') {
-        injectSdkIfNeeded();
-        return;
-      }
-
-      if (msg.type === 'SDK_LOADED') {
-        setSdkReady(true);
-        return;
-      }
-
-      handleBridgeEvent(msg);
-    } catch {
-      // Ignore malformed messages
-    }
-  };
-
-  if (!shouldKeepBridgeAlive) return null;
+  // Only render visible UI when callActive is true (pre-warming happens headlessly in Room ref!)
+  if (!callActive) return null;
 
   const isInAppMinimized = isMinimized && !isSystemPip;
   const participantName = targetUser?.fullName || callerName || 'User';
   const participantAvatar = targetUser?.profilePic || callerAvatar || '';
   const isConnected = callStatus === 'connected';
-  const showRemoteVideo = !isVoice && remoteHasVideo && !remoteVideoMuted;
-  const showFullScreenPhoto = !showRemoteVideo && !(isSwapped && !isCameraOff);
-  const showControls = (isVoice || !showRemoteVideo || controlsVisible) && !isInAppMinimized && !isSystemPip;
-  const audioOnlyMode = isVoice && isCameraOff && !showRemoteVideo;
 
-  const topSubtitle = isConnected
+  const hasLiveRemoteVideo = Boolean(!isVoice && remoteHasVideo && !remoteVideoMuted && remoteVideoRef);
+  const hasLiveLocalVideo = Boolean(!isCameraOff && localVideoRef);
+
+  const mainTrackRef = isSwapped
+    ? hasLiveLocalVideo
+      ? localVideoRef
+      : remoteVideoRef
+    : hasLiveRemoteVideo
+    ? remoteVideoRef
+    : null;
+  const mainIsLocal = Boolean(mainTrackRef && mainTrackRef === localVideoRef);
+
+  const cornerTrackRef =
+    !isInAppMinimized && !isSystemPip
+      ? isSwapped
+        ? hasLiveRemoteVideo
+          ? remoteVideoRef
+          : null
+        : hasLiveLocalVideo
+        ? localVideoRef
+        : null
+      : null;
+  const cornerIsLocal = Boolean(cornerTrackRef && cornerTrackRef === localVideoRef);
+
+  const showMainVideo = Boolean(mainTrackRef);
+  const showFullScreenPhoto = !showMainVideo;
+  const showControls = (isVoice || !hasLiveRemoteVideo || controlsVisible) && !isInAppMinimized && !isSystemPip;
+
+  const topSubtitle = isReconnecting
+    ? 'Reconnecting...'
+    : isConnected
     ? formatDuration(callDuration)
     : callStatus === 'ringing'
     ? isVoice
@@ -436,9 +1069,7 @@ export const ActiveCallView = () => {
     ? 'Calling...'
     : 'Connecting...';
 
-  const containerStyle = !callActive
-    ? styles.prewarmContainer
-    : isInAppMinimized
+  const containerStyle = isInAppMinimized
     ? [
         styles.minimizedContainer,
         {
@@ -454,11 +1085,11 @@ export const ActiveCallView = () => {
       ];
 
   return (
-    <Animated.View style={containerStyle} pointerEvents={callActive ? 'box-none' : 'none'}>
-      {callActive && !isInAppMinimized && !isSystemPip && <StatusBar style="light" />}
+    <Animated.View style={containerStyle} pointerEvents="box-none">
+      {!isInAppMinimized && !isSystemPip && <StatusBar style="light" />}
 
       {/* Layer 0: Full-Screen Profile Image Backdrop (shown on audio calls & before video starts) */}
-      {callActive && !isInAppMinimized && !isSystemPip && (
+      {!isInAppMinimized && !isSystemPip && (
         <CallFullScreenBackdrop
           avatarUri={participantAvatar}
           name={participantName}
@@ -470,51 +1101,55 @@ export const ActiveCallView = () => {
         />
       )}
 
-      {/* Layer 1: Single persistent WebView pre-warmed during incoming ring & reused live */}
-      {Platform.OS !== 'web' && (
-        <View
+      {/* Layer 1: Native Hardware-Accelerated LiveKit Main Video Surface */}
+      {showMainVideo && mainTrackRef && !(isSystemPip && isVoice) && (
+        <Pressable
           style={[
-            styles.webviewWrapper,
-            (!callActive || audioOnlyMode || (isSystemPip && isVoice)) && styles.hiddenAudioWebView,
-            callActive &&
-              isInAppMinimized &&
-              !audioOnlyMode && {
-                borderRadius: isVoice ? 34 : 18,
-                overflow: 'hidden',
-                backgroundColor: '#0b141a',
-              },
+            styles.mainVideoContainer,
+            isInAppMinimized && {
+              borderRadius: isVoice ? 34 : 18,
+              overflow: 'hidden',
+            },
           ]}
-          pointerEvents={!callActive || isInAppMinimized || isSystemPip || audioOnlyMode ? 'none' : 'auto'}
+          disabled={isInAppMinimized || isSystemPip}
+          onPress={() => {
+            if (!isVoice && hasLiveRemoteVideo) {
+              setControlsVisible(!controlsVisible);
+            }
+          }}
         >
-          <WebView<{}>
-            ref={webViewRef}
-            source={webViewSource}
-            style={styles.webview}
-            originWhitelist={['*']}
-            javaScriptEnabled={true}
-            domStorageEnabled={true}
-            allowsInlineMediaPlayback={true}
-            mediaPlaybackRequiresUserAction={false}
-            mediaCapturePermissionGrantType="grant"
-            mixedContentMode="compatibility"
-            allowsFullscreenVideo={false}
-            bounces={false}
-            scrollEnabled={false}
-            overScrollMode="never"
-            showsHorizontalScrollIndicator={false}
-            showsVerticalScrollIndicator={false}
-            onLoadEnd={injectSdkIfNeeded}
-            onMessage={handleWebViewMessage}
-            onRenderProcessGone={() => {
-              useToastStore.getState().showToast('Call engine restarted unexpectedly', 'error');
-              leaveCall(true);
-            }}
+          <VideoTrack
+            trackRef={mainTrackRef}
+            style={styles.videoFill}
+            objectFit="cover"
+            zOrder={isInAppMinimized ? 1 : 0}
+            mirror={mainIsLocal && facingMode === 'user'}
           />
-        </View>
+        </Pressable>
+      )}
+
+      {/* Layer 2: Tappable Self/Remote Corner Preview Card (fullscreen video calls only) */}
+      {cornerTrackRef && (
+        <TouchableOpacity
+          activeOpacity={0.9}
+          onPress={toggleSwap}
+          style={[
+            styles.cornerPreviewCard,
+            { bottom: showControls ? 132 : 34 },
+          ]}
+        >
+          <VideoTrack
+            trackRef={cornerTrackRef}
+            style={styles.videoFill}
+            objectFit="cover"
+            zOrder={1}
+            mirror={cornerIsLocal && facingMode === 'user'}
+          />
+        </TouchableOpacity>
       )}
 
       {/* SYSTEM-WIDE ANDROID PIP OR IN-APP FLOATING PIP OVERLAY */}
-      {!callActive ? null : isSystemPip ? (
+      {isSystemPip ? (
         isVoice ? (
           <View style={styles.systemVoicePipCard}>
             <Avatar uri={participantAvatar} size={42} />
@@ -534,7 +1169,7 @@ export const ActiveCallView = () => {
               </View>
             </View>
           </View>
-        ) : !showRemoteVideo && !(isSwapped && !isCameraOff) ? (
+        ) : !showMainVideo ? (
           <View style={styles.videoPipAvatarBg} pointerEvents="none">
             <Avatar uri={participantAvatar} size={56} />
           </View>
@@ -565,7 +1200,7 @@ export const ActiveCallView = () => {
             </View>
           ) : (
             <View style={styles.videoPipOverlay}>
-              {!showRemoteVideo && (
+              {!showMainVideo && (
                 <View style={styles.videoPipAvatarBg}>
                   <Avatar uri={participantAvatar} size={52} />
                 </View>
@@ -584,7 +1219,7 @@ export const ActiveCallView = () => {
           )}
         </View>
       ) : (
-        /* FULLSCREEN REFERENCE-INSPIRED CALL OVERLAY */
+        /* FULLSCREEN CALL OVERLAY */
         <>
           {/* Minimal Top Corner Utilities */}
           <Animated.View
@@ -796,31 +1431,36 @@ const styles = StyleSheet.create({
     shadowRadius: 16,
     overflow: 'hidden',
   },
-  webviewWrapper: {
+  mainVideoContainer: {
     position: 'absolute',
     top: 0,
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: 'transparent',
+    backgroundColor: '#0b141a',
     zIndex: 4,
   },
-  hiddenAudioWebView: {
-    opacity: 0.01,
-  },
-  prewarmContainer: {
-    position: 'absolute',
-    bottom: 0,
-    right: 0,
-    width: 2,
-    height: 2,
-    opacity: 0.01,
-    zIndex: -1,
-    overflow: 'hidden',
-  },
-  webview: {
+  videoFill: {
     flex: 1,
-    backgroundColor: 'transparent',
+    width: '100%',
+    height: '100%',
+  },
+  cornerPreviewCard: {
+    position: 'absolute',
+    right: 16,
+    width: 108,
+    height: 156,
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#182229',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.28)',
+    zIndex: 20,
+    elevation: 14,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.4,
+    shadowRadius: 12,
   },
   pipTouchLayer: {
     flex: 1,
@@ -950,9 +1590,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 255, 255, 0.16)',
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  cornerCircleActive: {
-    backgroundColor: '#ffffff',
   },
   cornerSpacer: {
     width: 38,

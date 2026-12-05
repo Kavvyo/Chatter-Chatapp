@@ -6,6 +6,7 @@ import { axiosInstance } from './axios';
 import { dismissIncomingCallUi } from './callPush';
 
 export const INCOMING_CALL_CHANNEL_ID = 'incoming_calls';
+export const MISSED_CALLS_CHANNEL_ID = 'missed_calls';
 export const CHAT_MESSAGES_CHANNEL_ID = 'chat_messages';
 export const INCOMING_CALL_CATEGORY_ID = 'INCOMING_CALL';
 export const ACTION_ACCEPT_CALL = 'ACCEPT_CALL';
@@ -89,6 +90,14 @@ export async function configureCallNotifications() {
       importance: Notifications.AndroidImportance.HIGH,
       vibrationPattern: [0, 250, 150, 250],
       lightColor: '#10b981',
+      sound: 'default',
+    }).catch(() => {});
+
+    await Notifications.setNotificationChannelAsync(MISSED_CALLS_CHANNEL_ID, {
+      name: 'Missed Calls',
+      importance: Notifications.AndroidImportance.DEFAULT,
+      vibrationPattern: [0, 200, 120, 200],
+      lightColor: '#ef4444',
       sound: 'default',
     }).catch(() => {});
   }
@@ -251,10 +260,10 @@ export function setupCallNotificationListeners(handlers: {
     if (handledResponseIds.has(notifId)) return;
 
     const data = response.notification.request.content.data as any;
-    if (data?.type === 'new_message') {
+    if (data?.type === 'new_message' || data?.type === 'missed_call') {
       handledResponseIds.add(notifId);
       Notifications.dismissNotificationAsync(notifId).catch(() => {});
-      const senderId = data.senderId ? String(data.senderId) : '';
+      const senderId = data.senderId ? String(data.senderId) : data.from ? String(data.from) : '';
       if (senderId) {
         handlers.onNewMessageNotificationTap?.(senderId);
       }

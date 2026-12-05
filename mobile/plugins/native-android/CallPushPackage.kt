@@ -134,6 +134,54 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun startCallForegroundService(data: ReadableMap) {
+    try {
+      val callerName = if (data.hasKey("callerName") && !data.isNull("callerName")) {
+        data.getString("callerName").orEmpty()
+      } else {
+        "Chatter Call"
+      }
+      val callType = if (data.hasKey("callType") && !data.isNull("callType")) {
+        data.getString("callType").orEmpty()
+      } else {
+        "voice"
+      }
+      val callStatus = if (data.hasKey("callStatus") && !data.isNull("callStatus")) {
+        data.getString("callStatus").orEmpty()
+      } else {
+        "connecting"
+      }
+      val isMicMuted = data.hasKey("isMicMuted") && !data.isNull("isMicMuted") && data.getBoolean("isMicMuted")
+      val hasCamera = data.hasKey("hasCamera") && !data.isNull("hasCamera") && data.getBoolean("hasCamera")
+      val connectedAtMs = if (data.hasKey("connectedAtMs") && !data.isNull("connectedAtMs")) {
+        data.getDouble("connectedAtMs").toLong()
+      } else {
+        0L
+      }
+      CallPushBridge.startCallForegroundService(
+        context = reactContext,
+        callerName = callerName,
+        callType = callType,
+        callStatus = callStatus,
+        isMicMuted = isMicMuted,
+        hasCamera = hasCamera,
+        connectedAtMs = connectedAtMs,
+      )
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun stopCallForegroundService() {
+    try {
+      CallPushBridge.stopCallForegroundService(reactContext)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun updateCallPipState(data: ReadableMap) {
     try {
       val active = data.hasKey("active") && !data.isNull("active") && data.getBoolean("active")

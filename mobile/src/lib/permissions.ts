@@ -7,6 +7,26 @@ export interface CallPermissionResult {
 }
 
 /**
+ * Fast non-prompting check so lockscreen/notification call answers skip Activity-settle waits
+ * whenever Microphone (and Camera for video) permissions are already granted.
+ */
+export async function hasCallPermissions(
+  callType: 'voice' | 'video' = 'video'
+): Promise<boolean> {
+  if (Platform.OS !== 'android') return true;
+  try {
+    const hasAudio = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+    if (!hasAudio) return false;
+    if (callType === 'video') {
+      return await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.CAMERA);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Checks and prompts the user for camera and microphone permissions on mobile devices.
  * Uses React Native core PermissionsAndroid which works in both Expo Go and standalone builds.
  */

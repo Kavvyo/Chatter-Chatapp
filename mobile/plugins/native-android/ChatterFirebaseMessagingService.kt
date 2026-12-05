@@ -43,7 +43,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
         val callerScreenshotPrivacy = callerPrivacyRaw != "false" && callerPrivacyRaw != "0"
 
         if (CallPushBridge.isMainActivityInForeground()) {
-          CallPushBridge.emitIncomingCallToJs(
+          val deliveredToJs = CallPushBridge.emitIncomingCallToJs(
             NativeCallActionPayload(
               action = "ring",
               callerId = callerId,
@@ -58,7 +58,9 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
               signalToken = signalToken,
             )
           )
-          return
+          if (deliveredToJs) {
+            return
+          }
         }
 
         CallPushBridge.showIncomingCall(
