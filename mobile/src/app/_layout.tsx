@@ -58,7 +58,6 @@ export default function RootLayout() {
   const appPreset = usePrivacyStore((s) => s.appPreset);
   const notesVaultUnlocked = usePrivacyStore((s) => s.notesVaultUnlocked);
   const isPrivacyLoaded = usePrivacyStore((s) => s.isLoaded);
-  const peerScreenshotPrivacy = usePrivacyStore((s) => s.peerScreenshotPrivacy);
   const loadPrivacy = usePrivacyStore((s) => s.loadPrivacy);
   const unlockNotesToChatter = usePrivacyStore((s) => s.unlockNotesToChatter);
   const lockToNotesDisguise = usePrivacyStore((s) => s.lockToNotesDisguise);
@@ -71,9 +70,6 @@ export default function RootLayout() {
   const showNotesDisguise = Boolean(
     isNotesModeActive && !notesVaultUnlocked && !isCallActiveOrRinging
   );
-  const callPeerUser = useCallStore((s) => s.targetUser);
-  const callPeerId = useCallStore((s) => s.targetUser?._id || s.caller);
-  const chatPeerUser = useChatStore((s) => s.selectedUser);
   const initializeSocketListeners = useCallStore((s) => s.initializeSocketListeners);
   const uninitializeSocketListeners = useCallStore((s) => s.uninitializeSocketListeners);
   const receivePushCall = useCallStore((s) => s.receivePushCall);
@@ -214,47 +210,18 @@ export default function RootLayout() {
     return () => sub.remove();
   }, [biometricsEnabled, authUser, isCallActiveOrRinging, isNotesModeActive, lockToNotesDisguise]);
 
-  // Enforce Android FLAG_SECURE (blocks screenshots, screen recording, screen sharing, & recents preview)
-  // always on the Chat List, plus on Chat and Voice/Video Call screens when the peer enables Screenshot Privacy
+  // Enforce Android FLAG_SECURE across the ENTIRE app at all times
+  // (blocks screenshots, screen recording, screen sharing, and Recents thumbnails on every screen)
   useEffect(() => {
-    const segs = segments as string[];
-    const inChatListScreen =
-      Boolean(authUser) &&
-      !showNotesDisguise &&
-      (segs.length === 0 || (segs[0] === '(tabs)' && (!segs[1] || segs[1] === 'index')));
-    const inChatScreen = segs[0] === 'chat';
-    const routeChatPeerId = inChatScreen && segs[1] ? String(segs[1]) : null;
-    const chatPeerId = chatPeerUser?._id ? String(chatPeerUser._id) : routeChatPeerId;
-    const chatPeerProtected = chatPeerId
-      ? peerScreenshotPrivacy[chatPeerId] ?? chatPeerUser?.screenshotPrivacy ?? false
-      : false;
-    const callPeerProtected = callPeerId
-      ? peerScreenshotPrivacy[String(callPeerId)] ?? callPeerUser?.screenshotPrivacy ?? false
-      : false;
-
-    const shouldProtect =
-      inChatListScreen ||
-      (inChatScreen && Boolean(chatPeerProtected)) ||
-      (isCallActiveOrRinging && Boolean(callPeerProtected));
-    setScreenshotProtection(shouldProtect);
-
     if (Platform.OS !== 'android') return undefined;
+    setScreenshotProtection(true);
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        setScreenshotProtection(shouldProtect);
+        setScreenshotProtection(true);
       }
     });
     return () => sub.remove();
-  }, [
-    authUser,
-    showNotesDisguise,
-    peerScreenshotPrivacy,
-    segments,
-    isCallActiveOrRinging,
-    chatPeerUser,
-    callPeerId,
-    callPeerUser,
-  ]);
+  }, []);
 
   // Import WhatsApp sticker packs opened, shared (EXTRA_STREAM), or pushed via ENABLE_STICKER_PACK
   useEffect(() => {

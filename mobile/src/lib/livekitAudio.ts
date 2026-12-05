@@ -13,6 +13,7 @@ import {
 
 let globalsRegistered = false;
 let audioSessionActive = false;
+let activeSpeakerPref: boolean | null = null;
 let startSessionPromise: Promise<void> | null = null;
 
 /**
@@ -122,7 +123,9 @@ export async function startLiveKitCallAudio(
         });
         await AudioSession.startAudioSession();
         audioSessionActive = true;
-      } else {
+        activeSpeakerPref = useSpeaker;
+      } else if (activeSpeakerPref !== useSpeaker) {
+        activeSpeakerPref = useSpeaker;
         await setLiveKitSpeakerphoneOn(useSpeaker);
       }
     } catch (err) {
@@ -136,7 +139,10 @@ export async function startLiveKitCallAudio(
 
   if (startSessionPromise) {
     await startSessionPromise.catch(() => {});
-    await setLiveKitSpeakerphoneOn(useSpeaker);
+    if (activeSpeakerPref !== useSpeaker) {
+      activeSpeakerPref = useSpeaker;
+      await setLiveKitSpeakerphoneOn(useSpeaker);
+    }
     setProximityEnabled(proximityEnabled);
     return;
   }
@@ -162,6 +168,7 @@ export async function stopLiveKitCallAudio(): Promise<void> {
 
   if (audioSessionActive) {
     audioSessionActive = false;
+    activeSpeakerPref = null;
     try {
       await AudioSession.stopAudioSession();
     } catch {

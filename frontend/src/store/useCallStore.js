@@ -93,6 +93,7 @@ export const useCallStore = create((set, get) => ({
     if (!socket) return;
 
     socket.off("incomingCall");
+    socket.off("callRinging");
     socket.off("callAccepted");
     socket.off("callEnded");
     socket.off("callRejected");
@@ -114,6 +115,10 @@ export const useCallStore = create((set, get) => ({
 
       if (!usePrivacyStore.getState().muteAllNotifications) {
         playIncomingRingtone();
+      }
+
+      if (data.from) {
+        socket.emit("callRinging", { to: data.from, roomName: data.roomName || "" });
       }
 
       // Immediately pre-warm LiveKit Cloud region, DNS & TLS while ringing!
@@ -178,6 +183,16 @@ export const useCallStore = create((set, get) => ({
       }
     });
 
+    socket.on("callRinging", (data) => {
+      const { callActive, isCaller, callAccepted, callStatus, roomName } = get();
+      if (!callActive || !isCaller || callAccepted) return;
+      if (data?.roomName && roomName && data.roomName !== roomName) return;
+      if (callStatus === "calling") {
+        set({ callStatus: "ringing" });
+        playOutgoingRingback();
+      }
+    });
+
     socket.on("callAccepted", () => {
       stopCallSounds();
       const { callTimeoutId, callStatus } = get();
@@ -239,6 +254,7 @@ export const useCallStore = create((set, get) => ({
     const socket = useAuthStore.getState().socket;
     if (socket) {
       socket.off("incomingCall");
+      socket.off("callRinging");
       socket.off("callAccepted");
       socket.off("callEnded");
       socket.off("callRejected");
@@ -661,7 +677,7 @@ export const useCallStore = create((set, get) => ({
       targetUser: userToCall,
       callType: type,
       isCaller: true,
-      callStatus: "ringing",
+      callStatus: "calling",
       callDuration: 0,
       callConnectedAtMs: null,
       isReconnecting: false,
@@ -672,8 +688,6 @@ export const useCallStore = create((set, get) => ({
       remoteVideoMuted: false,
       remoteAudioMuted: false,
     });
-
-    playOutgoingRingback();
 
     // Emit callUser immediately AND get caller's LiveKit token back in the same WebSocket frame (zero DB/HTTP!)
     const socketAuthPromise = new Promise((resolve) => {

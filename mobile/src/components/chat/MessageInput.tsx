@@ -508,11 +508,12 @@ export const MessageInput: React.FC = () => {
   };
 
   const canSend = Boolean(text.trim() || imagePreview);
+  const hasTypedText = text.trim().length > 0;
   const firstName = selectedUser?.fullName?.split(' ')[0];
   const cardBg = theme.isDark ? theme.neutral : theme.base200;
-  const cardBorder = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)';
+  const cardBorder = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)';
   const disabledSendBg = theme.isDark ? 'rgba(255,255,255,0.09)' : theme.base300;
-  const dynamicBottomPadding = isKeyboardVisible ? 8 : Math.max(insets.bottom + 8, 14);
+  const dynamicBottomPadding = isKeyboardVisible ? 6 : Math.max(insets.bottom + 6, 10);
 
   return (
     <View
@@ -524,7 +525,7 @@ export const MessageInput: React.FC = () => {
         },
       ]}
     >
-      {/* Two-row floating rounded composer (or active Voice Recorder bar) */}
+      {/* Compact WhatsApp-style single-row pill composer + standalone circular Send/Mic button */}
       {isRecording ? (
         <View
           style={[
@@ -574,12 +575,12 @@ export const MessageInput: React.FC = () => {
 
           <TouchableOpacity
             onPress={handleFinishAndSendRecording}
-            style={[styles.sendBtn, { backgroundColor: theme.primary }]}
+            style={[styles.primaryFabBtn, { backgroundColor: theme.primary }]}
             activeOpacity={0.85}
             accessibilityLabel="Send voice message"
           >
             <Send
-              size={18}
+              size={19}
               strokeWidth={2.2}
               color={theme.primaryContent}
               style={styles.paperRocketOffset}
@@ -587,236 +588,254 @@ export const MessageInput: React.FC = () => {
           </TouchableOpacity>
         </View>
       ) : (
-        <View
-          style={[
-            styles.composerCard,
-            {
-              backgroundColor: cardBg,
-              borderColor: cardBorder,
-            },
-          ]}
-        >
-          {editingMessage && (
-            <View
-              style={[
-                styles.editBanner,
-                { borderBottomColor: cardBorder },
-              ]}
-            >
-              <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
-              <View style={styles.editBannerContent}>
-                <View style={styles.editBannerTitleRow}>
-                  <Pencil size={12} color={theme.primary} strokeWidth={2.2} />
-                  <Text style={[styles.editBannerTitle, { color: theme.primary }]}>
-                    Edit message
-                  </Text>
-                </View>
-                <Text
-                  style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
-                  numberOfLines={1}
-                >
-                  {editingMessage.text}
-                </Text>
-              </View>
-              <TouchableOpacity
-                onPress={handleCancelEdit}
-                style={styles.editBannerClose}
-                activeOpacity={0.65}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+        <View style={styles.composerRow}>
+          <View
+            style={[
+              styles.composerPill,
+              {
+                backgroundColor: cardBg,
+                borderColor: cardBorder,
+              },
+            ]}
+          >
+            {editingMessage && (
+              <View
+                style={[
+                  styles.editBanner,
+                  { borderBottomColor: cardBorder },
+                ]}
               >
-                <X size={16} color={theme.baseContentMuted} />
-              </TouchableOpacity>
-            </View>
-          )}
-
-          {replyingToMessage && !editingMessage && (
-            <View
-              style={[
-                styles.editBanner,
-                { borderBottomColor: cardBorder },
-              ]}
-            >
-              <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
-              <View style={styles.editBannerContent}>
-                <View style={styles.editBannerTitleRow}>
-                  <CornerUpLeft size={12} color={theme.primary} strokeWidth={2.2} />
+                <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
+                <View style={styles.editBannerContent}>
+                  <View style={styles.editBannerTitleRow}>
+                    <Pencil size={12} color={theme.primary} strokeWidth={2.2} />
+                    <Text style={[styles.editBannerTitle, { color: theme.primary }]}>
+                      Edit message
+                    </Text>
+                  </View>
                   <Text
-                    style={[styles.editBannerTitle, { color: theme.primary }]}
+                    style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
                     numberOfLines={1}
                   >
-                    Replying to{' '}
-                    {replyingToMessage.senderId === authUser?._id
-                      ? 'yourself'
-                      : firstName || selectedUser?.fullName || 'User'}
+                    {editingMessage.text}
                   </Text>
                 </View>
-                <Text
-                  style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
-                  numberOfLines={1}
+                <TouchableOpacity
+                  onPress={handleCancelEdit}
+                  style={styles.editBannerClose}
+                  activeOpacity={0.65}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 >
-                  {
-                    getReplyPreviewMeta({
-                      messageId: replyingToMessage._id,
-                      senderId: replyingToMessage.senderId,
-                      text: replyingToMessage.text,
-                      hasImage: Boolean(replyingToMessage.image),
-                      isSticker: Boolean(replyingToMessage.isSticker),
-                      isVoice: Boolean(replyingToMessage.isVoice),
-                      voiceDurationMs: replyingToMessage.voiceDurationMs,
-                    }).label
-                  }
-                </Text>
+                  <X size={16} color={theme.baseContentMuted} />
+                </TouchableOpacity>
               </View>
-              {Boolean(replyingToMessage.image) && (
-                <Image
-                  source={{ uri: replyingToMessage.image }}
-                  style={styles.replyBannerThumb}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                />
-              )}
-              <TouchableOpacity
-                onPress={handleCancelReply}
-                style={styles.editBannerClose}
-                activeOpacity={0.65}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            )}
+
+            {replyingToMessage && !editingMessage && (
+              <View
+                style={[
+                  styles.editBanner,
+                  { borderBottomColor: cardBorder },
+                ]}
               >
-                <X size={16} color={theme.baseContentMuted} />
-              </TouchableOpacity>
-            </View>
-          )}
-
-          {imagePreview && !editingMessage && (
-            <View style={styles.previewContainer}>
-              <Image
-                source={{ uri: imagePreview }}
-                style={styles.previewImage}
-                contentFit="cover"
-              />
-              <TouchableOpacity
-                onPress={() => setImagePreview(null)}
-                style={styles.removeImageBtn}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <X size={13} color="#ffffff" />
-              </TouchableOpacity>
-            </View>
-          )}
-
-          <TextInput
-            ref={inputRef}
-            value={text}
-            onChangeText={handleTextChange}
-            onFocus={() => setShowStickers(false)}
-            onBlur={stopTypingNow}
-            placeholder={
-              editingMessage
-                ? 'Edit message...'
-                : firstName
-                ? `Message ${firstName}...`
-                : 'Message...'
-            }
-            placeholderTextColor={theme.baseContentMuted}
-            style={[styles.input, { color: theme.baseContent }]}
-            multiline
-            maxLength={1000}
-          />
-
-          <View style={styles.bottomActions}>
-            <View style={styles.leftActions}>
-              {!editingMessage && (
-                <>
-                  <TouchableOpacity
-                    onPress={toggleStickerDrawer}
-                    style={styles.iconBtn}
-                    activeOpacity={0.65}
-                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
+                <View style={styles.editBannerContent}>
+                  <View style={styles.editBannerTitleRow}>
+                    <CornerUpLeft size={12} color={theme.primary} strokeWidth={2.2} />
+                    <Text
+                      style={[styles.editBannerTitle, { color: theme.primary }]}
+                      numberOfLines={1}
+                    >
+                      Replying to{' '}
+                      {replyingToMessage.senderId === authUser?._id
+                        ? 'yourself'
+                        : firstName || selectedUser?.fullName || 'User'}
+                    </Text>
+                  </View>
+                  <Text
+                    style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
+                    numberOfLines={1}
                   >
-                    <Smile
-                      size={21}
-                      color={showStickers ? theme.primary : theme.baseContentMuted}
-                    />
-                  </TouchableOpacity>
+                    {
+                      getReplyPreviewMeta({
+                        messageId: replyingToMessage._id,
+                        senderId: replyingToMessage.senderId,
+                        text: replyingToMessage.text,
+                        hasImage: Boolean(replyingToMessage.image),
+                        isSticker: Boolean(replyingToMessage.isSticker),
+                        isVoice: Boolean(replyingToMessage.isVoice),
+                        voiceDurationMs: replyingToMessage.voiceDurationMs,
+                      }).label
+                    }
+                  </Text>
+                </View>
+                {Boolean(replyingToMessage.image) && (
+                  <Image
+                    source={{ uri: replyingToMessage.image }}
+                    style={styles.replyBannerThumb}
+                    contentFit="cover"
+                    cachePolicy="memory-disk"
+                  />
+                )}
+                <TouchableOpacity
+                  onPress={handleCancelReply}
+                  style={styles.editBannerClose}
+                  activeOpacity={0.65}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <X size={16} color={theme.baseContentMuted} />
+                </TouchableOpacity>
+              </View>
+            )}
 
+            {imagePreview && !editingMessage && (
+              <View style={styles.previewContainer}>
+                <Image
+                  source={{ uri: imagePreview }}
+                  style={styles.previewImage}
+                  contentFit="cover"
+                />
+                <TouchableOpacity
+                  onPress={() => setImagePreview(null)}
+                  style={styles.removeImageBtn}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <X size={13} color="#ffffff" />
+                </TouchableOpacity>
+              </View>
+            )}
+
+            <View style={styles.inputRow}>
+              {!editingMessage && (
+                <TouchableOpacity
+                  onPress={toggleStickerDrawer}
+                  style={styles.pillIconBtn}
+                  activeOpacity={0.6}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 4 }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Stickers"
+                >
+                  <Smile
+                    size={22}
+                    strokeWidth={1.9}
+                    color={showStickers ? theme.primary : theme.baseContentMuted}
+                  />
+                </TouchableOpacity>
+              )}
+
+              <TextInput
+                ref={inputRef}
+                value={text}
+                onChangeText={handleTextChange}
+                onFocus={() => setShowStickers(false)}
+                onBlur={stopTypingNow}
+                placeholder={
+                  editingMessage
+                    ? 'Edit message...'
+                    : 'Message'
+                }
+                placeholderTextColor={theme.baseContentMuted}
+                style={[
+                  styles.input,
+                  { color: theme.baseContent },
+                  editingMessage && styles.inputEditingPad,
+                ]}
+                multiline
+                maxLength={1000}
+              />
+
+              {!editingMessage && (
+                <View style={styles.rightInlineActions}>
                   <TouchableOpacity
                     onPress={() => pickImageAsset('library')}
-                    style={styles.iconBtn}
-                    activeOpacity={0.65}
-                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                    style={styles.pillIconBtn}
+                    activeOpacity={0.6}
+                    hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Attach photo"
                   >
                     <ImageIcon
                       size={21}
+                      strokeWidth={1.9}
                       color={imagePreview ? theme.primary : theme.baseContentMuted}
                     />
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    onPress={() => pickImageAsset('camera')}
-                    style={styles.iconBtn}
-                    activeOpacity={0.65}
-                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                  >
-                    <Camera size={21} color={theme.baseContentMuted} />
-                  </TouchableOpacity>
-                </>
+                  {!hasTypedText && (
+                    <TouchableOpacity
+                      onPress={() => pickImageAsset('camera')}
+                      style={styles.pillIconBtn}
+                      activeOpacity={0.6}
+                      hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Take photo"
+                    >
+                      <Camera size={21} strokeWidth={1.9} color={theme.baseContentMuted} />
+                    </TouchableOpacity>
+                  )}
+                </View>
               )}
             </View>
-
-            <Animated.View style={{ transform: [{ scale: sendScale }] }}>
-              {editingMessage ? (
-                <TouchableOpacity
-                  onPress={handleSend}
-                  disabled={!text.trim()}
-                  style={[
-                    styles.sendBtn,
-                    { backgroundColor: text.trim() ? theme.primary : disabledSendBg },
-                  ]}
-                  activeOpacity={0.8}
-                  accessibilityLabel="Save edited message"
-                >
-                  <Check
-                    size={19}
-                    strokeWidth={2.6}
-                    color={text.trim() ? theme.primaryContent : theme.baseContentMuted}
-                  />
-                </TouchableOpacity>
-              ) : canSend ? (
-                <TouchableOpacity
-                  onPress={handleSend}
-                  style={[styles.sendBtn, { backgroundColor: theme.primary }]}
-                  activeOpacity={0.8}
-                >
-                  <Send
-                    size={18}
-                    strokeWidth={2.2}
-                    color={theme.primaryContent}
-                    style={styles.paperRocketOffset}
-                  />
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity
-                  onPress={handleStartRecording}
-                  style={[
-                    styles.sendBtn,
-                    {
-                      backgroundColor:
-                        Platform.OS === 'android' ? theme.primary : disabledSendBg,
-                    },
-                  ]}
-                  activeOpacity={0.8}
-                  accessibilityLabel="Record voice message"
-                >
-                  <Mic
-                    size={19}
-                    strokeWidth={2.2}
-                    color={
-                      Platform.OS === 'android' ? theme.primaryContent : theme.baseContentMuted
-                    }
-                  />
-                </TouchableOpacity>
-              )}
-            </Animated.View>
           </View>
+
+          <Animated.View style={{ transform: [{ scale: sendScale }] }}>
+            {editingMessage ? (
+              <TouchableOpacity
+                onPress={handleSend}
+                disabled={!text.trim()}
+                style={[
+                  styles.primaryFabBtn,
+                  { backgroundColor: text.trim() ? theme.primary : disabledSendBg },
+                ]}
+                activeOpacity={0.82}
+                accessibilityRole="button"
+                accessibilityLabel="Save edited message"
+              >
+                <Check
+                  size={20}
+                  strokeWidth={2.6}
+                  color={text.trim() ? theme.primaryContent : theme.baseContentMuted}
+                />
+              </TouchableOpacity>
+            ) : canSend ? (
+              <TouchableOpacity
+                onPress={handleSend}
+                style={[styles.primaryFabBtn, { backgroundColor: theme.primary }]}
+                activeOpacity={0.82}
+                accessibilityRole="button"
+                accessibilityLabel="Send message"
+              >
+                <Send
+                  size={19}
+                  strokeWidth={2.2}
+                  color={theme.primaryContent}
+                  style={styles.paperRocketOffset}
+                />
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                onPress={handleStartRecording}
+                style={[
+                  styles.primaryFabBtn,
+                  {
+                    backgroundColor:
+                      Platform.OS === 'android' ? theme.primary : disabledSendBg,
+                  },
+                ]}
+                activeOpacity={0.82}
+                accessibilityRole="button"
+                accessibilityLabel="Record voice message"
+              >
+                <Mic
+                  size={20}
+                  strokeWidth={2.2}
+                  color={
+                    Platform.OS === 'android' ? theme.primaryContent : theme.baseContentMuted
+                  }
+                />
+              </TouchableOpacity>
+            )}
+          </Animated.View>
         </View>
       )}
 
@@ -850,31 +869,55 @@ export const MessageInput: React.FC = () => {
 
 const styles = StyleSheet.create({
   outerContainer: {
-    paddingHorizontal: 12,
-    paddingTop: 6,
+    paddingHorizontal: 8,
+    paddingTop: 5,
   },
-  composerCard: {
+  composerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 7,
+  },
+  composerPill: {
+    flex: 1,
     borderRadius: 24,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
+    shadowOffset: { width: 0, height: 1 },
     shadowOpacity: 0.06,
-    shadowRadius: 8,
+    shadowRadius: 4,
     elevation: 2,
+  },
+  inputRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    minHeight: 46,
+    paddingHorizontal: 4,
+    paddingVertical: 3,
+  },
+  rightInlineActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  pillIconBtn: {
+    width: 38,
+    height: 40,
+    borderRadius: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   previewContainer: {
     position: 'relative',
     width: 68,
     height: 68,
-    marginBottom: 8,
+    marginTop: 10,
+    marginLeft: 12,
+    marginBottom: 4,
   },
   previewImage: {
     width: 68,
     height: 68,
-    borderRadius: 14,
+    borderRadius: 12,
   },
   removeImageBtn: {
     position: 'absolute',
@@ -885,38 +928,30 @@ const styles = StyleSheet.create({
     padding: 3,
   },
   input: {
+    flex: 1,
     fontSize: 15.5,
-    lineHeight: 22,
-    minHeight: 26,
-    maxHeight: 112,
-    paddingHorizontal: 2,
-    paddingVertical: 2,
-    textAlignVertical: 'top',
+    lineHeight: 21,
+    minHeight: 40,
+    maxHeight: 118,
+    paddingHorizontal: 4,
+    paddingTop: Platform.OS === 'ios' ? 9 : 8,
+    paddingBottom: Platform.OS === 'ios' ? 9 : 8,
+    textAlignVertical: 'center',
   },
-  bottomActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: 8,
+  inputEditingPad: {
+    paddingLeft: 12,
   },
-  leftActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-  },
-  iconBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+  primaryFabBtn: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  sendBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    justifyContent: 'center',
-    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.14,
+    shadowRadius: 4,
+    elevation: 3,
   },
   paperRocketOffset: {
     marginRight: 1,
@@ -926,9 +961,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     borderRadius: 24,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    minHeight: 54,
     gap: 10,
   },
   recordCancelBtn: {
@@ -973,8 +1009,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingBottom: 9,
-    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingTop: 9,
+    paddingBottom: 8,
     gap: 10,
   },
   editBannerBar: {

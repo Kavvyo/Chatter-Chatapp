@@ -53,6 +53,16 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
           val callerPrivacyRaw = payload["callerScreenshotPrivacy"]?.lowercase()
           val callerScreenshotPrivacy = callerPrivacyRaw != "false" && callerPrivacyRaw != "0"
 
+          // Immediately confirm to caller that this device actually received the call
+          // so caller transitions from "Calling..." -> "Ringing..." even when app was killed/offline.
+          CallPushBridge.sendNativeCallSignal(
+            context = applicationContext,
+            action = "ringing",
+            callerId = callerId,
+            callId = callId,
+            signalToken = signalToken,
+          )
+
           if (CallPushBridge.isMainActivityInForeground()) {
             val deliveredToJs = CallPushBridge.emitIncomingCallToJs(
               NativeCallActionPayload(

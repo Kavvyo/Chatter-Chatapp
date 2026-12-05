@@ -116,13 +116,13 @@ class IncomingCallActivity : Activity() {
     )
     window.statusBarColor = Color.TRANSPARENT
     window.navigationBarColor = Color.TRANSPARENT
-    if (callerScreenshotPrivacy) {
-      window.setFlags(
-        WindowManager.LayoutParams.FLAG_SECURE,
-        WindowManager.LayoutParams.FLAG_SECURE
-      )
-    } else {
-      window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    // Always protect incoming call screens from screenshots, screen recording, and screen sharing
+    window.setFlags(
+      WindowManager.LayoutParams.FLAG_SECURE,
+      WindowManager.LayoutParams.FLAG_SECURE
+    )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      setRecentsScreenshotEnabled(false)
     }
   }
 

@@ -14,6 +14,7 @@ import { API_URL } from '../lib/config';
 import { setLocalNotificationsMuted } from '../lib/notifications';
 
 const PRIVACY_KEY = 'chatter_privacy_settings_v2';
+const HIDDEN_CHATS_KEY = 'chatter_hidden_chats_v1';
 
 export interface ServerPrivacyPayload {
   screenshotPrivacy?: boolean;
@@ -48,6 +49,7 @@ interface PrivacyState {
   appPreset: AppLauncherPresetId;
   notesVaultUnlocked: boolean;
   peerScreenshotPrivacy: Record<string, boolean>;
+  hiddenChats: Record<string, string>;
   isLoaded: boolean;
   isSyncingServer: boolean;
 
@@ -68,6 +70,16 @@ interface PrivacyState {
   lockToNotesDisguise: () => void;
   setPeerScreenshotPrivacy: (userId: string, enabled?: boolean) => void;
   setPeerPrivacyBatch: (users: Array<{ _id?: string; screenshotPrivacy?: boolean }>) => void;
+  hideChatWithPin: (peerId: string, pin: string) => Promise<void>;
+  unhideChat: (peerId: string) => Promise<void>;
+}
+
+async function persistHiddenChats(map: Record<string, string>) {
+  try {
+    await AsyncStorage.setItem(HIDDEN_CHATS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage write error
+  }
 }
 
 async function persistLocal(state: PersistedPrivacy) {
@@ -104,6 +116,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   appPreset: Platform.OS === 'android' ? getActiveAppPreset() : 'chatter',
   notesVaultUnlocked: false,
   peerScreenshotPrivacy: {},
+  hiddenChats: {},
   isLoaded: false,
   isSyncingServer: false,
 
@@ -111,9 +124,30 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     if (get().isLoaded) return;
     const nativeFullScreen = getFullScreenCallsEnabled();
     const nativePreset = getActiveAppPreset();
+    let loadedHiddenChats: Record<string, string> = {};
     try {
-      const raw = (await AsyncStorage.getItem(PRIVACY_KEY))
-        || (await AsyncStorage.getItem('chatter_privacy_settings_v1'));
+      const [rawV2, rawV1, rawHidden] = await Promise.all([
+        AsyncStorage.getItem(PRIVACY_KEY),
+        AsyncStorage.getItem('chatter_privacy_settings_v1'),
+        AsyncStorage.getItem(HIDDEN_CHATS_KEY),
+      ]);
+      if (rawHidden) {
+        try {
+          const parsedHidden = JSON.parse(rawHidden);
+          if (parsedHidden && typeof parsedHidden === 'object' && !Array.isArray(parsedHidden)) {
+            const clean: Record<string, string> = {};
+            for (const [peerId, pin] of Object.entries(parsedHidden)) {
+              if (peerId && typeof pin === 'string' && pin.trim().length > 0) {
+                clean[peerId] = pin.trim();
+              }
+            }
+            loadedHiddenChats = clean;
+          }
+        } catch {
+          loadedHiddenChats = {};
+        }
+      }
+      const raw = rawV2 || rawV1;
       if (raw) {
         const parsed = JSON.parse(raw) as PersistedPrivacy;
         const muteVal =
@@ -137,6 +171,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
           muteAllNotifications: muteVal,
           fullScreenCallsEnabled: nativeFullScreen,
           appPreset: nativePreset,
+          hiddenChats: loadedHiddenChats,
           isLoaded: true,
         });
         setLocalNotificationsMuted(muteVal);
@@ -153,6 +188,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     set({
       fullScreenCallsEnabled: nativeFullScreen,
       appPreset: nativePreset,
+      hiddenChats: loadedHiddenChats,
       isLoaded: true,
     });
     setLocalNotificationsMuted(false);
@@ -340,5 +376,23 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
       }
       return changed ? { peerScreenshotPrivacy: next } : state;
     });
+  },
+
+  hideChatWithPin: async (peerId: string, pin: string) => {
+    const cleanId = String(peerId || '').trim();
+    const cleanPin = String(pin || '').trim();
+    if (!cleanId || !cleanPin) return;
+    const next = { ...get().hiddenChats, [cleanId]: cleanPin };
+    set({ hiddenChats: next });
+    await persistHiddenChats(next);
+  },
+
+  unhideChat: async (peerId: string) => {
+    const cleanId = String(peerId || '').trim();
+    if (!cleanId || !get().hiddenChats[cleanId]) return;
+    const next = { ...get().hiddenChats };
+    delete next[cleanId];
+    set({ hiddenChats: next });
+    await persistHiddenChats(next);
   },
 }));

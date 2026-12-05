@@ -140,6 +140,11 @@ interface CallState {
   switchCamera: () => Promise<void>;
 }
 
+const grantedCallPermCache = {
+  voice: false,
+  video: false,
+};
+
 export const useCallStore = create<CallState>((set, get) => ({
   roomName: null,
   preparedToken: null,
@@ -332,6 +337,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     if (!socket) return;
 
     socket.off('incomingCall');
+    socket.off('callRinging');
     socket.off('callAccepted');
     socket.off('callEnded');
     socket.off('callRejected');
@@ -366,6 +372,11 @@ export const useCallStore = create<CallState>((set, get) => ({
       const mutedAll = areNotificationsMuted();
       if (isBackgrounded && mutedAll) {
         return;
+      }
+
+      // Confirm receipt to caller immediately so their UI updates from "Calling..." -> "Ringing..."
+      if (data.from) {
+        socket.emit('callRinging', { to: data.from, roomName: data.roomName || '' });
       }
 
       let showedNativeFullScreen = false;
@@ -414,6 +425,16 @@ export const useCallStore = create<CallState>((set, get) => ({
         },
         callStatus: 'ringing',
       });
+    });
+
+    socket.on('callRinging', (data: any) => {
+      const { callActive, isCaller, callAccepted, callStatus, roomName } = get();
+      if (!callActive || !isCaller || callAccepted) return;
+      if (data?.roomName && roomName && data.roomName !== roomName) return;
+      if (callStatus === 'calling') {
+        set({ callStatus: 'ringing' });
+        playOutgoingRingback();
+      }
     });
 
     socket.on('callAccepted', () => {
@@ -484,6 +505,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     const socket = useAuthStore.getState().socket;
     if (socket) {
       socket.off('incomingCall');
+      socket.off('callRinging');
       socket.off('callAccepted');
       socket.off('callEnded');
       socket.off('callRejected');
@@ -556,11 +578,15 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (!socket || !authUser) return;
 
-    // 1. Request required system permissions before mounting call bridge
-    const perm = await requestCallPermissions(type);
-    if (!perm.granted) {
-      showPermissionAlert(perm, `start a ${type} call`);
-      return;
+    // 1. Fast-path cached permissions (0ms on repeat calls), else request system permissions
+    if (!grantedCallPermCache[type]) {
+      const perm = await requestCallPermissions(type);
+      if (!perm.granted) {
+        showPermissionAlert(perm, `start a ${type} call`);
+        return;
+      }
+      grantedCallPermCache.voice = true;
+      if (type === 'video') grantedCallPermCache.video = true;
     }
 
     if (get().callActive) {
@@ -576,16 +602,16 @@ export const useCallStore = create<CallState>((set, get) => ({
       startNativeCallForegroundService({
         callerName: userToCall.fullName || 'Chatter Call',
         callType: type,
-        callStatus: 'ringing',
+        callStatus: 'calling',
         isMicMuted: false,
         hasCamera: type === 'video',
         connectedAtMs: 0,
       });
     }
 
-    // Start LiveKit communication audio session (Bluetooth/headset/speaker/earpiece) & ringback
+    // Start LiveKit communication audio session (Bluetooth/headset/speaker/earpiece).
+    // Stay in 'calling' (silent) until callee's device confirms receipt ('callRinging') -> 'ringing' + ringback.
     startLiveKitCallAudio(initialSpeaker, type === 'voice' && !initialSpeaker).catch(() => {});
-    playOutgoingRingback();
 
     set({
       callActive: true,
@@ -598,7 +624,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       targetUser: userToCall,
       callType: type,
       isCaller: true,
-      callStatus: 'ringing',
+      callStatus: 'calling',
       callDuration: 0,
       callConnectedAtMs: null,
       isMicMuted: false,
@@ -723,8 +749,14 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (autoAccept) {
       await get().answerCall();
-    } else if (!areNotificationsMuted()) {
-      playRingtone();
+    } else {
+      const liveSocket = useAuthStore.getState().socket;
+      if (liveSocket?.connected && data.from) {
+        liveSocket.emit('callRinging', { to: data.from, roomName: data.roomName || '' });
+      }
+      if (!areNotificationsMuted()) {
+        playRingtone();
+      }
     }
   },
 
@@ -737,9 +769,35 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     const socket = useAuthStore.getState().socket;
 
-    // Fast-path: if permissions are already granted (99% of calls), skip AppState wait completely (saves up to 750ms!)
-    const alreadyGranted = await hasCallPermissions(callType);
-    if (!alreadyGranted) {
+    // Immediately notify caller at 0ms (don't wait for Android permission bridge round-trip!)
+    if (socket?.connected) {
+      socket.emit('answerCall', { to: caller, roomName });
+    } else {
+      if (caller) {
+        axiosInstance
+          .post('/livekit/signal', {
+            action: 'accept',
+            callerId: caller,
+            roomName,
+            ...(pendingSignalToken ? { signalToken: pendingSignalToken } : {}),
+          })
+          .catch(() => {});
+      }
+      if (socket) {
+        socket.once('connect', () => {
+          if (get().callActive && get().roomName === roomName) {
+            socket.emit('answerCall', { to: caller, roomName });
+          }
+        });
+      }
+    }
+
+    // Fast-path: skip async permission bridge round-trip when already granted in this session (0ms!)
+    const alreadyGranted = grantedCallPermCache[callType] || (await hasCallPermissions(callType));
+    if (alreadyGranted) {
+      grantedCallPermCache.voice = true;
+      if (callType === 'video') grantedCallPermCache.video = true;
+    } else {
       if (Platform.OS === 'android' && AppState.currentState !== 'active') {
         await new Promise<void>((resolve) => {
           let done = false;
@@ -762,6 +820,8 @@ export const useCallStore = create<CallState>((set, get) => ({
         showPermissionAlert(perm, `join this ${callType} call`);
         return;
       }
+      grantedCallPermCache.voice = true;
+      if (callType === 'video') grantedCallPermCache.video = true;
     }
 
     const initialSpeaker = callType === 'video';
@@ -802,28 +862,6 @@ export const useCallStore = create<CallState>((set, get) => ({
       isReconnecting: false,
       localConnectionQuality: 'unknown',
     });
-
-    if (socket?.connected) {
-      socket.emit('answerCall', { to: caller, roomName });
-    } else {
-      if (caller) {
-        axiosInstance
-          .post('/livekit/signal', {
-            action: 'accept',
-            callerId: caller,
-            roomName,
-            ...(pendingSignalToken ? { signalToken: pendingSignalToken } : {}),
-          })
-          .catch(() => {});
-      }
-      if (socket) {
-        socket.once('connect', () => {
-          if (get().callActive && get().roomName === roomName) {
-            socket.emit('answerCall', { to: caller, roomName });
-          }
-        });
-      }
-    }
 
     // Ensure LiveKit token & URL are present (duration timer begins once media track connects)
     await get().resolveCallCredentials(roomName, preparedToken, preparedUrl);

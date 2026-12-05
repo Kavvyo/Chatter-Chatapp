@@ -12,14 +12,18 @@ import {
   Modal,
   Pressable,
   Vibration,
+  TextInput,
+  type NativeSyntheticEvent,
+  type NativeScrollEvent,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BlurTargetView } from 'expo-blur';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { Clock, Trash2, UserMinus, Check } from 'lucide-react-native';
+import { Clock, Trash2, UserMinus, Check, EyeOff, Eye, Lock, ChevronDown } from 'lucide-react-native';
 import { useChatStore, type Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { ChatHeader } from '../../components/chat/ChatHeader';
@@ -31,6 +35,41 @@ import { useVoicePlayerStore } from '../../lib/voiceMessages';
 import Avatar from '../../components/ui/Avatar';
 
 const CHAT_BG_TILE = require('../../../assets/images/chat-bg-tile.png');
+
+const BURST_WINDOW_MS = 5 * 60 * 1000;
+
+function getMessageDayKey(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function formatDateDivider(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDay) / 86400000);
+
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays > 1 && diffDays < 7) {
+    return d.toLocaleDateString([], { weekday: 'long' });
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function getMessageTimestampMs(msg?: Message): number {
+  if (!msg) return 0;
+  const ts = new Date(msg.createdAt).getTime();
+  return Number.isNaN(ts) ? msg.clientCreatedAt || 0 : ts;
+}
 
 export default function ChatConversationScreen() {
   const { id, unreadCount: paramUnreadCount } = useLocalSearchParams<{ id: string; unreadCount?: string }>();
@@ -60,9 +99,17 @@ export default function ChatConversationScreen() {
   const getUsers = useChatStore((s) => s.getUsers);
   const friends = useFriendsStore((s) => s.friends);
   const unfriendUser = useFriendsStore((s) => s.unfriendUser);
+  const hiddenChats = usePrivacyStore((s) => s.hiddenChats);
+  const hideChatWithPin = usePrivacyStore((s) => s.hideChatWithPin);
+  const unhideChat = usePrivacyStore((s) => s.unhideChat);
+  const isChatHidden = Boolean(id && hiddenChats[String(id)]);
   const showAlert = useToastStore((s) => s.showAlert);
   const showToast = useToastStore((s) => s.showToast);
   const [menuVisible, setMenuVisible] = useState(false);
+  const [pinModalVisible, setPinModalVisible] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [showPinValue, setShowPinValue] = useState(false);
   const [actionTarget, setActionTarget] = useState<{
     message: Message;
     isSender: boolean;
@@ -79,6 +126,9 @@ export default function ChatConversationScreen() {
   const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null);
   const unreadEvaluatedRef = useRef(false);
   const lastNewestKeyRef = useRef<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [scrolledUnreadCount, setScrolledUnreadCount] = useState(0);
+  const isScrolledUpRef = useRef(false);
 
   // Inverted list expects [newest, ..., oldest] so recent messages anchor at bottom in 0ms
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
@@ -119,7 +169,10 @@ export default function ChatConversationScreen() {
     if (id) {
       unreadEvaluatedRef.current = false;
       lastNewestKeyRef.current = null;
+      isScrolledUpRef.current = false;
       setFirstUnreadId(null);
+      setShowScrollToBottom(false);
+      setScrolledUnreadCount(0);
       useChatStore.getState().purgeExpiredLocalMessages();
       getMessages(id);
     }
@@ -181,7 +234,7 @@ export default function ChatConversationScreen() {
     }
   }, [messages, id, authUser]);
 
-  // Snap smoothly to newest message (offset 0 in inverted list) ONLY when sending a live message
+  // Snap smoothly to newest message when sending; track unseen incoming count while scrolled up
   const newestItem = reversedMessages[0];
   const newestKey = newestItem ? newestItem.localId || newestItem._id : null;
   useEffect(() => {
@@ -190,10 +243,32 @@ export default function ChatConversationScreen() {
     if (lastNewestKeyRef.current && newestKey !== lastNewestKeyRef.current) {
       if (newestItem.clientCreatedAt && newestItem.senderId === authUser?._id) {
         flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+        setScrolledUnreadCount(0);
+      } else if (newestItem.senderId !== authUser?._id && isScrolledUpRef.current) {
+        setScrolledUnreadCount((c) => c + 1);
       }
     }
     lastNewestKeyRef.current = newestKey;
   }, [newestKey, newestItem, authUser?._id]);
+
+  const handleListScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const offsetY = e.nativeEvent.contentOffset.y;
+    const scrolledUp = offsetY > 260;
+    if (scrolledUp !== isScrolledUpRef.current) {
+      isScrolledUpRef.current = scrolledUp;
+      setShowScrollToBottom(scrolledUp);
+      if (!scrolledUp) {
+        setScrolledUnreadCount(0);
+      }
+    }
+  }, []);
+
+  const handleScrollToBottomPress = useCallback(() => {
+    flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    isScrolledUpRef.current = false;
+    setShowScrollToBottom(false);
+    setScrolledUnreadCount(0);
+  }, []);
 
   const handleLoadOlder = useCallback(async () => {
     if (!id || isLoadingOlder || !hasMoreOlder) return;
@@ -237,6 +312,7 @@ export default function ChatConversationScreen() {
           style: 'destructive',
           onPress: async () => {
             if (id) {
+              await unhideChat(String(id));
               await unfriendUser(id);
               showToast('Unfriended successfully', 'info');
               router.back();
@@ -245,6 +321,36 @@ export default function ChatConversationScreen() {
         },
       ]
     );
+  };
+
+  const handleToggleHideChat = async () => {
+    if (!id) return;
+    if (isChatHidden) {
+      setMenuVisible(false);
+      await unhideChat(String(id));
+      showToast('Chat is visible in your chat list again', 'success');
+      return;
+    }
+    setMenuVisible(false);
+    setPinInput('');
+    setPinError('');
+    setShowPinValue(false);
+    setPinModalVisible(true);
+  };
+
+  const handleConfirmHideWithPin = async () => {
+    if (!id) return;
+    const cleaned = pinInput.replace(/\D/g, '');
+    if (cleaned.length < 4 || cleaned.length > 6) {
+      setPinError('Enter a 4 to 6 digit PIN');
+      return;
+    }
+    await hideChatWithPin(String(id), cleaned);
+    setPinModalVisible(false);
+    setPinInput('');
+    setPinError('');
+    showToast('Chat hidden. Search your PIN in Chats to open it.', 'success');
+    router.back();
   };
 
   const handleSelectDisappearing = async (durationMs: number, label: string) => {
@@ -358,11 +464,61 @@ export default function ChatConversationScreen() {
   );
 
   const renderItem = useCallback(
-    ({ item }: { item: Message }) => {
+    ({ item, index }: { item: Message; index: number }) => {
+      const list = reversedMessagesRef.current;
+      // Inverted list: index + 1 is visually ABOVE (older), index - 1 is visually BELOW (newer)
+      const olderMsg = list[index + 1];
+      const newerMsg = list[index - 1];
+
+      const itemDayKey = getMessageDayKey(item.createdAt);
+      const olderDayKey = olderMsg ? getMessageDayKey(olderMsg.createdAt) : '';
+      const newerDayKey = newerMsg ? getMessageDayKey(newerMsg.createdAt) : '';
+      const showDateDivider = Boolean(itemDayKey && (!olderMsg || itemDayKey !== olderDayKey));
+      const dateLabel = showDateDivider ? formatDateDivider(item.createdAt) : '';
+
       const isFirstUnread = item._id === firstUnreadId;
+      const itemTs = getMessageTimestampMs(item);
+      const olderTs = getMessageTimestampMs(olderMsg);
+      const newerTs = getMessageTimestampMs(newerMsg);
+
+      const isFirstInGroup =
+        !olderMsg ||
+        showDateDivider ||
+        isFirstUnread ||
+        olderMsg.senderId !== item.senderId ||
+        Math.abs(itemTs - olderTs) > BURST_WINDOW_MS;
+
+      const isLastInGroup =
+        !newerMsg ||
+        (Boolean(newerDayKey) && newerDayKey !== itemDayKey) ||
+        newerMsg._id === firstUnreadId ||
+        newerMsg.senderId !== item.senderId ||
+        Math.abs(newerTs - itemTs) > BURST_WINDOW_MS;
 
       return (
         <View>
+          {showDateDivider && Boolean(dateLabel) && (
+            <View style={styles.dateDividerWrap}>
+              <View
+                style={[
+                  styles.dateDividerPill,
+                  {
+                    backgroundColor: theme.isDark
+                      ? 'rgba(26, 29, 38, 0.88)'
+                      : 'rgba(255, 255, 255, 0.92)',
+                    borderColor: theme.isDark
+                      ? 'rgba(255,255,255,0.08)'
+                      : 'rgba(15,23,42,0.08)',
+                  },
+                ]}
+              >
+                <Text style={[styles.dateDividerText, { color: theme.baseContentMuted }]}>
+                  {dateLabel}
+                </Text>
+              </View>
+            </View>
+          )}
+
           {isFirstUnread && (
             <View style={styles.unreadDividerContainer}>
               <View style={[styles.unreadDividerLine, { backgroundColor: theme.primary + '50' }]} />
@@ -386,6 +542,8 @@ export default function ChatConversationScreen() {
             senderAvatar={selectedUser?.profilePic}
             peerName={selectedUser?.fullName}
             isHighlighted={highlightedMessageId === item._id}
+            isFirstInGroup={isFirstInGroup}
+            isLastInGroup={isLastInGroup}
             onLongPress={handleLongPressMessage}
             onReply={handleReplyMessage}
             onPressReplyQuote={handlePressReplyQuote}
@@ -469,52 +627,83 @@ export default function ChatConversationScreen() {
         />
 
         {/* Messages List (inverted renders recent messages at bottom in 0ms without scroll jump) */}
-        {isMessagesLoading ? (
-          <View style={styles.loadingContainer}>
-            <ActivityIndicator size="large" color={theme.primary} />
-          </View>
-        ) : reversedMessages.length === 0 ? (
-          <View style={styles.emptyWrapper}>
-            <View style={styles.emptyContainer}>
-              <Avatar
-                uri={selectedUser?.profilePic}
-                size={68}
-                showOnline={false}
-              />
-              <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
-                {selectedUser ? selectedUser.fullName : 'Start chatting'}
-              </Text>
-              <Text style={[styles.emptyText, { color: theme.baseContentMuted }]}>
-                {selectedUser
-                  ? `Say hello to ${selectedUser.fullName.split(' ')[0]}`
-                  : 'Send a message to start the conversation.'}
-              </Text>
+        <View style={styles.listArea}>
+          {isMessagesLoading ? (
+            <View style={styles.loadingContainer}>
+              <ActivityIndicator size="large" color={theme.primary} />
             </View>
-            <TypingIndicator
-              visible={isTyping}
-              activity={typingActivity}
-              avatarUri={selectedUser?.profilePic}
+          ) : reversedMessages.length === 0 ? (
+            <View style={styles.emptyWrapper}>
+              <View style={styles.emptyContainer}>
+                <Avatar
+                  uri={selectedUser?.profilePic}
+                  size={68}
+                  showOnline={false}
+                />
+                <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
+                  {selectedUser ? selectedUser.fullName : 'Start chatting'}
+                </Text>
+                <Text style={[styles.emptyText, { color: theme.baseContentMuted }]}>
+                  {selectedUser
+                    ? `Say hello to ${selectedUser.fullName.split(' ')[0]}`
+                    : 'Send a message to start the conversation.'}
+                </Text>
+              </View>
+              <TypingIndicator
+                visible={isTyping}
+                activity={typingActivity}
+                avatarUri={selectedUser?.profilePic}
+              />
+            </View>
+          ) : (
+            <FlatList
+              ref={flatListRef}
+              inverted={true}
+              data={reversedMessages}
+              keyExtractor={keyExtractor}
+              renderItem={renderItem}
+              initialNumToRender={20}
+              maxToRenderPerBatch={12}
+              windowSize={11}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.listContent}
+              onScroll={handleListScroll}
+              scrollEventThrottle={100}
+              onScrollToIndexFailed={handleScrollToIndexFailed}
+              onEndReachedThreshold={0.25}
+              onEndReached={handleLoadOlder}
+              ListHeaderComponent={listHeader}
+              ListFooterComponent={listFooter}
             />
-          </View>
-        ) : (
-          <FlatList
-            ref={flatListRef}
-            inverted={true}
-            data={reversedMessages}
-            keyExtractor={keyExtractor}
-            renderItem={renderItem}
-            initialNumToRender={20}
-            maxToRenderPerBatch={12}
-            windowSize={11}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.listContent}
-            onScrollToIndexFailed={handleScrollToIndexFailed}
-            onEndReachedThreshold={0.25}
-            onEndReached={handleLoadOlder}
-            ListHeaderComponent={listHeader}
-            ListFooterComponent={listFooter}
-          />
-        )}
+          )}
+
+          {showScrollToBottom && reversedMessages.length > 0 && (
+            <TouchableOpacity
+              onPress={handleScrollToBottomPress}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel="Scroll to newest messages"
+              style={[
+                styles.scrollBottomFab,
+                {
+                  backgroundColor: theme.isDark ? theme.neutral : theme.base100,
+                  borderColor: theme.isDark
+                    ? 'rgba(255,255,255,0.12)'
+                    : 'rgba(15,23,42,0.10)',
+                },
+              ]}
+            >
+              {scrolledUnreadCount > 0 && (
+                <View style={[styles.scrollBottomBadge, { backgroundColor: theme.primary }]}>
+                  <Text style={[styles.scrollBottomBadgeText, { color: theme.primaryContent }]}>
+                    {scrolledUnreadCount > 99 ? '99+' : scrolledUnreadCount}
+                  </Text>
+                </View>
+              )}
+              <ChevronDown size={21} color={theme.baseContent} strokeWidth={2.2} />
+            </TouchableOpacity>
+          )}
+        </View>
 
         {/* Bottom Input Field */}
         <MessageInput />
@@ -594,6 +783,40 @@ export default function ChatConversationScreen() {
 
             <TouchableOpacity
               activeOpacity={0.75}
+              onPress={handleToggleHideChat}
+              style={styles.menuActionRow}
+            >
+              {isChatHidden ? (
+                <Eye size={18} color={theme.primary} />
+              ) : (
+                <EyeOff size={18} color={theme.baseContent} />
+              )}
+              <View style={styles.menuActionBody}>
+                <Text
+                  style={[
+                    styles.menuActionText,
+                    { color: isChatHidden ? theme.primary : theme.baseContent },
+                  ]}
+                >
+                  {isChatHidden ? 'Turn Off Hide Chat' : 'Hide Chat'}
+                </Text>
+                <Text style={[styles.menuActionSub, { color: theme.baseContentMuted }]}>
+                  {isChatHidden
+                    ? 'Show this chat in your chat list again'
+                    : 'Hide from chat list behind a PIN'}
+                </Text>
+              </View>
+              {isChatHidden && (
+                <View style={[styles.hiddenStatePill, { backgroundColor: theme.primary + '1C' }]}>
+                  <Text style={[styles.hiddenStatePillText, { color: theme.primary }]}>Hidden</Text>
+                </View>
+              )}
+            </TouchableOpacity>
+
+            <View style={[styles.menuDivider, { backgroundColor: theme.base300 }]} />
+
+            <TouchableOpacity
+              activeOpacity={0.75}
               onPress={handleConfirmClearChat}
               style={styles.menuActionRow}
             >
@@ -615,6 +838,106 @@ export default function ChatConversationScreen() {
             </TouchableOpacity>
           </Pressable>
         </Pressable>
+      </Modal>
+
+      {/* Set PIN Modal for Hide Chat */}
+      <Modal
+        visible={pinModalVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setPinModalVisible(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.pinModalRoot}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <Pressable style={styles.pinModalBackdrop} onPress={() => setPinModalVisible(false)}>
+            <Pressable
+              style={[
+                styles.pinModalCard,
+                { backgroundColor: theme.base200, borderColor: theme.base300 },
+              ]}
+              onPress={() => {}}
+            >
+              <View style={styles.pinModalHeader}>
+                <View style={[styles.pinIconWrap, { backgroundColor: theme.primary + '18' }]}>
+                  <Lock size={18} color={theme.primary} />
+                </View>
+                <Text style={[styles.pinModalTitle, { color: theme.baseContent }]}>
+                  Hide Chat with PIN
+                </Text>
+              </View>
+
+              <Text style={[styles.pinModalDesc, { color: theme.baseContentMuted }]}>
+                Enter a 4–6 digit PIN to hide {selectedUser?.fullName || 'this chat'} from your chat list. Type this PIN in the Chats search bar whenever you want to open it.
+              </Text>
+
+              <View
+                style={[
+                  styles.pinInputWrap,
+                  {
+                    backgroundColor: theme.base100,
+                    borderColor: pinError ? theme.error : theme.base300,
+                  },
+                ]}
+              >
+                <TextInput
+                  value={pinInput}
+                  onChangeText={(val) => {
+                    const digitsOnly = val.replace(/\D/g, '').slice(0, 6);
+                    setPinInput(digitsOnly);
+                    if (pinError) setPinError('');
+                  }}
+                  placeholder="Enter 4–6 digit PIN"
+                  placeholderTextColor={theme.baseContentMuted}
+                  keyboardType="number-pad"
+                  maxLength={6}
+                  secureTextEntry={!showPinValue}
+                  autoFocus
+                  returnKeyType="done"
+                  onSubmitEditing={handleConfirmHideWithPin}
+                  style={[styles.pinInputField, { color: theme.baseContent }]}
+                />
+                <TouchableOpacity
+                  onPress={() => setShowPinValue((v) => !v)}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  style={styles.pinEyeBtn}
+                  accessibilityLabel={showPinValue ? 'Hide PIN' : 'Show PIN'}
+                >
+                  {showPinValue ? (
+                    <EyeOff size={18} color={theme.baseContentMuted} />
+                  ) : (
+                    <Eye size={18} color={theme.baseContentMuted} />
+                  )}
+                </TouchableOpacity>
+              </View>
+
+              {Boolean(pinError) && (
+                <Text style={[styles.pinErrorText, { color: theme.error }]}>{pinError}</Text>
+              )}
+
+              <View style={styles.pinBtnRow}>
+                <TouchableOpacity
+                  activeOpacity={0.75}
+                  onPress={() => setPinModalVisible(false)}
+                  style={[styles.pinBtn, { backgroundColor: theme.base300 }]}
+                >
+                  <Text style={[styles.pinBtnText, { color: theme.baseContent }]}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  activeOpacity={0.85}
+                  onPress={handleConfirmHideWithPin}
+                  style={[styles.pinBtn, { backgroundColor: theme.primary }]}
+                >
+                  <Text style={[styles.pinBtnText, { color: theme.primaryContent }]}>
+                    Hide Chat
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </Pressable>
+          </Pressable>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
@@ -646,8 +969,59 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'space-between',
   },
+  listArea: {
+    flex: 1,
+    position: 'relative',
+  },
   listContent: {
-    paddingVertical: 8,
+    paddingTop: 6,
+    paddingBottom: 10,
+  },
+  dateDividerWrap: {
+    alignItems: 'center',
+    marginTop: 12,
+    marginBottom: 8,
+  },
+  dateDividerPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  dateDividerText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    letterSpacing: 0.1,
+  },
+  scrollBottomFab: {
+    position: 'absolute',
+    right: 14,
+    bottom: 12,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: StyleSheet.hairlineWidth,
+    justifyContent: 'center',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.18,
+    shadowRadius: 5,
+    elevation: 4,
+  },
+  scrollBottomBadge: {
+    position: 'absolute',
+    top: -8,
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    paddingHorizontal: 5,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scrollBottomBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '800',
   },
   loadOlderBtn: {
     alignSelf: 'center',
@@ -750,12 +1124,110 @@ const styles = StyleSheet.create({
   menuActionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingVertical: 10,
+    gap: 12,
+    paddingVertical: 11,
+    minHeight: 46,
+  },
+  menuActionBody: {
+    flex: 1,
+    gap: 2,
   },
   menuActionText: {
     fontSize: 15,
     fontWeight: '600',
+  },
+  menuActionSub: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  hiddenStatePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 10,
+  },
+  hiddenStatePillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  pinModalRoot: {
+    flex: 1,
+  },
+  pinModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.58)',
+    justifyContent: 'center',
+    paddingHorizontal: 22,
+  },
+  pinModalCard: {
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 20,
+    gap: 12,
+  },
+  pinModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  pinIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  pinModalTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  pinModalDesc: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  pinInputWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingLeft: 14,
+    paddingRight: 6,
+    height: 50,
+    marginTop: 2,
+  },
+  pinInputField: {
+    flex: 1,
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: 4,
+    height: '100%',
+  },
+  pinEyeBtn: {
+    width: 40,
+    height: 40,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  pinErrorText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    marginTop: -4,
+  },
+  pinBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  pinBtn: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: 13,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  pinBtnText: {
+    fontSize: 14.5,
+    fontWeight: '700',
   },
   emptyText: {
     fontSize: 14,

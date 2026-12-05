@@ -6,12 +6,14 @@ import { useThemeStore } from '../../store/useThemeStore';
 import { useChatStore } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { usePrivacyStore } from '../../store/usePrivacyStore';
 
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const { theme } = useThemeStore();
   const { unreadCounts, fetchUnreadCounts } = useChatStore();
   const { pendingRequests, getPendingRequests } = useFriendsStore();
+  const hiddenChats = usePrivacyStore((s) => s.hiddenChats);
   const { socket } = useAuthStore();
 
   useEffect(() => {
@@ -19,8 +21,11 @@ export default function TabsLayout() {
     getPendingRequests();
   }, []);
 
-  // Compute total unread messages count
-  const totalUnread = Object.values(unreadCounts).reduce((acc, count) => acc + count, 0);
+  // Compute total unread messages count (excluding PIN-hidden chats so nothing leaks)
+  const totalUnread = Object.entries(unreadCounts).reduce(
+    (acc, [peerId, count]) => (hiddenChats[peerId] ? acc : acc + count),
+    0
+  );
   const pendingRequestsCount = pendingRequests.length;
 
   const bottomInset = Math.max(insets.bottom, 8);

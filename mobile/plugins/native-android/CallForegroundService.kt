@@ -12,7 +12,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
@@ -27,6 +29,8 @@ class CallForegroundService : Service() {
     const val ONGOING_CALL_CHANNEL_ID = "ongoing_calls_native"
 
     const val ACTION_START_OR_UPDATE = "com.kavindu.chatter.ACTION_CALL_FGS_START_OR_UPDATE"
+    const val ACTION_INCOMING_CALL = "com.kavindu.chatter.ACTION_CALL_FGS_INCOMING"
+    const val ACTION_STOP_INCOMING = "com.kavindu.chatter.ACTION_CALL_FGS_STOP_INCOMING"
     const val ACTION_STOP = "com.kavindu.chatter.ACTION_CALL_FGS_STOP"
 
     const val EXTRA_CALLER_NAME = "fgs_caller_name"
@@ -35,12 +39,77 @@ class CallForegroundService : Service() {
     const val EXTRA_IS_MIC_MUTED = "fgs_is_mic_muted"
     const val EXTRA_HAS_CAMERA = "fgs_has_camera"
     const val EXTRA_CONNECTED_AT_MS = "fgs_connected_at_ms"
+    const val EXTRA_SILENT_INCOMING = "fgs_silent_incoming"
 
     private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L // 4-hour safety cap
+    private const val INCOMING_RING_TIMEOUT_MS = 55_000L
 
     @Volatile
     var isRunning: Boolean = false
       private set
+
+    @Volatile
+    var isIncomingMode: Boolean = false
+      private set
+
+    fun startIncomingCall(
+      context: Context,
+      callerId: String,
+      callerName: String,
+      callerAvatar: String,
+      callType: String,
+      callId: String,
+      token: String,
+      livekitUrl: String,
+      sentAtMs: Long,
+      callerScreenshotPrivacy: Boolean,
+      signalToken: String,
+      silentIncoming: Boolean = false,
+    ): Boolean {
+      val appCtx = context.applicationContext
+      val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+        action = ACTION_INCOMING_CALL
+        putExtra(CallPushBridge.EXTRA_CALLER_ID, callerId)
+        putExtra(CallPushBridge.EXTRA_CALLER_NAME, callerName)
+        putExtra(CallPushBridge.EXTRA_CALLER_AVATAR, callerAvatar)
+        putExtra(CallPushBridge.EXTRA_CALL_TYPE, callType)
+        putExtra(CallPushBridge.EXTRA_CALL_ID, callId)
+        putExtra(CallPushBridge.EXTRA_CALL_TOKEN, token)
+        putExtra(CallPushBridge.EXTRA_CALL_URL, livekitUrl)
+        putExtra(CallPushBridge.EXTRA_CALL_SENT_AT, sentAtMs)
+        putExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
+        putExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN, signalToken)
+        putExtra(EXTRA_SILENT_INCOMING, silentIncoming)
+      }
+      return try {
+        ContextCompat.startForegroundService(appCtx, intent)
+        true
+      } catch (_: Throwable) {
+        try {
+          appCtx.startService(intent)
+          true
+        } catch (_: Throwable) {
+          false
+        }
+      }
+    }
+
+    fun stopIncomingIfRinging(context: Context) {
+      if (!isIncomingMode) return
+      val appCtx = context.applicationContext
+      isIncomingMode = false
+      try {
+        val intent = Intent(appCtx, CallForegroundService::class.java).apply {
+          action = ACTION_STOP_INCOMING
+        }
+        appCtx.startService(intent)
+      } catch (_: Throwable) {
+        try {
+          appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+        } catch (_: Throwable) {
+        }
+      }
+    }
 
     fun startOrUpdate(
       context: Context,
@@ -78,6 +147,7 @@ class CallForegroundService : Service() {
     fun stop(context: Context) {
       val appCtx = context.applicationContext
       isRunning = false
+      isIncomingMode = false
       try {
         appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
       } catch (_: Throwable) {
@@ -85,6 +155,7 @@ class CallForegroundService : Service() {
       try {
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(ONGOING_CALL_NOTIFICATION_ID)
+        nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
       } catch (_: Throwable) {
       }
     }
@@ -92,6 +163,12 @@ class CallForegroundService : Service() {
 
   private var cpuWakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
+  private val serviceHandler = Handler(Looper.getMainLooper())
+  private val incomingTimeoutRunnable = Runnable {
+    if (isIncomingMode) {
+      stopSelfSafely()
+    }
+  }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -99,6 +176,84 @@ class CallForegroundService : Service() {
     if (intent == null || intent.action == ACTION_STOP) {
       stopSelfSafely()
       return START_NOT_STICKY
+    }
+
+    if (intent.action == ACTION_STOP_INCOMING) {
+      if (isIncomingMode) {
+        stopSelfSafely()
+      } else {
+        try {
+          val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+          nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
+        } catch (_: Throwable) {
+        }
+      }
+      return START_NOT_STICKY
+    }
+
+    if (intent.action == ACTION_INCOMING_CALL) {
+      val callerId = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_ID)?.trim().orEmpty()
+      val callerName = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_NAME)?.trim().orEmpty()
+        .ifEmpty { "Incoming Caller" }
+      val callerAvatar = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_AVATAR)?.trim().orEmpty()
+      val rawType = intent.getStringExtra(CallPushBridge.EXTRA_CALL_TYPE)?.trim().orEmpty()
+      val callType = if (rawType == "voice" || rawType == "audio") "voice" else "video"
+      val callId = intent.getStringExtra(CallPushBridge.EXTRA_CALL_ID)?.trim().orEmpty()
+      val token = intent.getStringExtra(CallPushBridge.EXTRA_CALL_TOKEN)?.trim().orEmpty()
+      val livekitUrl = intent.getStringExtra(CallPushBridge.EXTRA_CALL_URL)?.trim().orEmpty()
+      val sentAtMs = intent.getLongExtra(CallPushBridge.EXTRA_CALL_SENT_AT, 0L)
+      val callerScreenshotPrivacy = intent.getBooleanExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, true)
+      val signalToken = intent.getStringExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
+      val silentIncoming = intent.getBooleanExtra(EXTRA_SILENT_INCOMING, false)
+
+      acquireLocks()
+      val notification = CallPushBridge.buildIncomingCallNotification(
+        context = this,
+        callerId = callerId,
+        callerName = callerName,
+        callerAvatar = callerAvatar,
+        callType = callType,
+        callId = callId,
+        token = token,
+        livekitUrl = livekitUrl,
+        sentAtMs = sentAtMs,
+        callerScreenshotPrivacy = callerScreenshotPrivacy,
+        signalToken = signalToken,
+        useCallStyle = true,
+        silent = silentIncoming,
+      )
+      val fallbackNotification = CallPushBridge.buildIncomingCallNotification(
+        context = this,
+        callerId = callerId,
+        callerName = callerName,
+        callerAvatar = callerAvatar,
+        callType = callType,
+        callId = callId,
+        token = token,
+        livekitUrl = livekitUrl,
+        sentAtMs = sentAtMs,
+        callerScreenshotPrivacy = callerScreenshotPrivacy,
+        signalToken = signalToken,
+        useCallStyle = false,
+        silent = silentIncoming,
+      )
+
+      promoteIncomingToForeground(notification, fallbackNotification)
+      isRunning = true
+      isIncomingMode = true
+      serviceHandler.removeCallbacks(incomingTimeoutRunnable)
+      serviceHandler.postDelayed(incomingTimeoutRunnable, INCOMING_RING_TIMEOUT_MS)
+      return START_NOT_STICKY
+    }
+
+    serviceHandler.removeCallbacks(incomingTimeoutRunnable)
+    if (isIncomingMode) {
+      isIncomingMode = false
+      try {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
+      } catch (_: Throwable) {
+      }
     }
 
     val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)?.trim().orEmpty().ifEmpty { "Chatter Call" }
@@ -124,6 +279,39 @@ class CallForegroundService : Service() {
     isRunning = true
 
     return START_NOT_STICKY
+  }
+
+  private fun promoteIncomingToForeground(primary: Notification, fallback: Notification) {
+    val notifCandidates = listOf(primary, fallback)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val masks = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL, 0)
+      } else {
+        listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL, 0)
+      }
+      for (notif in notifCandidates) {
+        for (mask in masks) {
+          try {
+            ServiceCompat.startForeground(this, CallPushBridge.CALL_NOTIFICATION_ID, notif, mask)
+            return
+          } catch (_: Throwable) {
+          }
+        }
+      }
+    }
+    for (notif in notifCandidates) {
+      try {
+        startForeground(CallPushBridge.CALL_NOTIFICATION_ID, notif)
+        return
+      } catch (_: Throwable) {
+      }
+    }
+    // Last-resort direct notify if OEM blocked foreground promotion
+    try {
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      nm?.notify(CallPushBridge.CALL_NOTIFICATION_ID, fallback)
+    } catch (_: Throwable) {
+    }
   }
 
   private fun promoteToForeground(notification: Notification, wantCamera: Boolean) {
@@ -250,7 +438,8 @@ class CallForegroundService : Service() {
     val statusText = when {
       isConnected && isMicMuted -> "$callKindLabel • Muted"
       isConnected -> "Ongoing $callKindLabel"
-      callStatus == "ringing" || callStatus == "calling" -> "Calling..."
+      callStatus == "ringing" -> "Ringing..."
+      callStatus == "calling" -> "Calling..."
       else -> "Connecting $callKindLabel..."
     }
     val muteActionLabel = if (isMicMuted) "Unmute" else "Mute"
@@ -361,7 +550,9 @@ class CallForegroundService : Service() {
   }
 
   private fun stopSelfSafely() {
+    serviceHandler.removeCallbacks(incomingTimeoutRunnable)
     isRunning = false
+    isIncomingMode = false
     releaseLocks()
     try {
       ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -370,24 +561,29 @@ class CallForegroundService : Service() {
     try {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       nm?.cancel(ONGOING_CALL_NOTIFICATION_ID)
+      nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
     } catch (_: Throwable) {
     }
     stopSelf()
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    // Keep active calls running if user swiped away recents only if call is still alive?
-    // When task is killed by user swipe, JS/WebRTC process is torn down, so clean up cleanly.
-    stopSelfSafely()
+    // Only tear down an active WebRTC session if swiped away; keep an incoming ringing alert alive
+    if (!isIncomingMode) {
+      stopSelfSafely()
+    }
     super.onTaskRemoved(rootIntent)
   }
 
   override fun onDestroy() {
+    serviceHandler.removeCallbacks(incomingTimeoutRunnable)
     isRunning = false
+    isIncomingMode = false
     releaseLocks()
     try {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       nm?.cancel(ONGOING_CALL_NOTIFICATION_ID)
+      nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
     } catch (_: Throwable) {
     }
     super.onDestroy()

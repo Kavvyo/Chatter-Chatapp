@@ -136,6 +136,8 @@ function VideoCall() {
     ? formatDuration(callDuration)
     : callStatus === "ringing"
     ? "Ringing..."
+    : callStatus === "calling"
+    ? "Calling..."
     : "Connecting...";
 
   return (

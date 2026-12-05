@@ -301,11 +301,27 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
     const cId = callerId.toString();
     const tId = calleeId.toString();
 
-    dismissPendingCallPush(cId, tId);
-
     const matched = roomName
         ? { roomName, session: activeCallSessions.get(roomName) }
         : findSessionBetween(cId, tId);
+
+    if (action === "ringing") {
+        // Callee's device confirmed receipt (via Socket.IO or native FCM wakeup):
+        // Do NOT dismiss the pending push — let the device keep ringing and notify caller once.
+        if (matched?.session) {
+            if (matched.session.answered || matched.session.ringing) {
+                return true;
+            }
+            matched.session.ringing = true;
+        }
+        io.to(cId).emit("callRinging", {
+            roomName: roomName || matched?.roomName || "",
+            from: tId,
+        });
+        return true;
+    }
+
+    dismissPendingCallPush(cId, tId);
 
     if (action === "accept") {
         if (matched?.session) {
@@ -1155,6 +1171,7 @@ io.on("connection", (socket) => {
             calleeId: targetId,
             callType: resolvedType,
             answered: false,
+            ringing: false,
             callerName: name || "Incoming Caller",
             targetPushToken,
             createdAt: Date.now(),
@@ -1222,6 +1239,18 @@ io.on("connection", (socket) => {
                 ack({ ok: false, reason: "error", message: err?.message || "Call setup failed" });
             }
         }
+    });
+
+    socket.on("callRinging", ({ to, roomName } = {}) => {
+        const calleeId = socket.userId?.toString() || "";
+        const callerId = to ? to.toString() : "";
+        if (!callerId || !calleeId) return;
+        handleCallSignalAction({
+            callerId,
+            calleeId,
+            roomName: roomName || "",
+            action: "ringing",
+        });
     });
 
     socket.on("answerCall", ({ to, roomName } = {}) => {

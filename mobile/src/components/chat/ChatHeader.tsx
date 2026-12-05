@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
-import { ChevronLeft, Phone, Video, EllipsisVertical } from 'lucide-react-native';
+import { ArrowLeft, Phone, Video, EllipsisVertical, Lock } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useChatStore } from '../../store/useChatStore';
 import { useCallStore } from '../../store/useCallStore';
+import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import Avatar from '../ui/Avatar';
 
@@ -45,6 +46,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
       : null
   );
   const callUser = useCallStore((s) => s.callUser);
+  const isChatHidden = usePrivacyStore((s) =>
+    Boolean(selectedUser && s.hiddenChats[selectedUser._id])
+  );
   const theme = useThemeStore((s) => s.theme);
   const [showConnectingStatus, setShowConnectingStatus] = useState(false);
 
@@ -63,36 +67,43 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
   const offlineLabel = showConnectingStatus && !isSocketConnected
     ? 'Connecting...'
     : formatLastSeen(lastSeenIso);
-  const disappearSuffix = activeDisappearMs > 0 ? ` • ${Math.round(activeDisappearMs / 3600000)}h timer` : '';
-  const surfaceBtnBg = theme.isDark ? 'rgba(255,255,255,0.07)' : theme.base200;
-  const dividerColor = theme.isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.06)';
+  const disappearSuffix = activeDisappearMs > 0 ? ` • ${Math.round(activeDisappearMs / 3600000)}h` : '';
+  const dividerColor = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.07)';
 
   return (
     <View style={[styles.header, { backgroundColor: theme.base100, borderBottomColor: dividerColor }]}>
       <View style={styles.left}>
         <TouchableOpacity
           onPress={() => router.back()}
-          style={[styles.backBtn, { backgroundColor: surfaceBtnBg }]}
-          activeOpacity={0.7}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          style={styles.backBtn}
+          activeOpacity={0.6}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 6 }}
+          accessibilityRole="button"
+          accessibilityLabel="Back to chats"
         >
-          <ChevronLeft size={22} color={theme.baseContent} />
+          <ArrowLeft size={22} color={theme.baseContent} strokeWidth={2.1} />
         </TouchableOpacity>
 
         {/* Avatar + Online indicator */}
         <Avatar
           uri={selectedUser?.profilePic}
-          size={40}
+          size={38}
           showOnline={true}
           isOnline={isOnline}
         />
 
         {/* User Info */}
         <View style={styles.userInfo}>
-          <Text style={[styles.name, { color: theme.baseContent }]} numberOfLines={1}>
-            {selectedUser ? selectedUser.fullName : 'Chat'}
-          </Text>
+          <View style={styles.nameRow}>
+            <Text style={[styles.name, { color: theme.baseContent }]} numberOfLines={1}>
+              {selectedUser ? selectedUser.fullName : 'Chat'}
+            </Text>
+            {isChatHidden && (
+              <Lock size={12.5} color={theme.primary} strokeWidth={2.2} />
+            )}
+          </View>
           <Text
+            numberOfLines={1}
             style={[
               styles.status,
               {
@@ -121,32 +132,41 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
         </View>
       </View>
 
-      {/* Action Buttons: Voice Call, Video Call, Menu */}
+      {/* Action Buttons: Video Call, Voice Call, Menu (borderless WhatsApp-style 48dp hit targets) */}
       {selectedUser && (
         <View style={styles.actions}>
           <TouchableOpacity
-            onPress={() => callUser(selectedUser, 'voice')}
-            style={[styles.actionBtn, { backgroundColor: surfaceBtnBg }]}
-            activeOpacity={0.7}
+            onPress={() => callUser(selectedUser, 'video')}
+            style={styles.actionBtn}
+            activeOpacity={0.6}
+            hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+            accessibilityRole="button"
+            accessibilityLabel="Video call"
           >
-            <Phone size={18} color={theme.baseContent} />
+            <Video size={21} color={theme.baseContent} strokeWidth={1.9} />
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={() => callUser(selectedUser, 'video')}
-            style={[styles.actionBtn, { backgroundColor: surfaceBtnBg }]}
-            activeOpacity={0.7}
+            onPress={() => callUser(selectedUser, 'voice')}
+            style={styles.actionBtn}
+            activeOpacity={0.6}
+            hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+            accessibilityRole="button"
+            accessibilityLabel="Voice call"
           >
-            <Video size={18} color={theme.baseContent} />
+            <Phone size={19.5} color={theme.baseContent} strokeWidth={1.9} />
           </TouchableOpacity>
 
           {onMenuPress && (
             <TouchableOpacity
               onPress={onMenuPress}
-              style={[styles.actionBtn, { backgroundColor: surfaceBtnBg }]}
-              activeOpacity={0.7}
+              style={styles.actionBtn}
+              activeOpacity={0.6}
+              hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
+              accessibilityRole="button"
+              accessibilityLabel="Chat options"
             >
-              <EllipsisVertical size={18} color={theme.baseContent} />
+              <EllipsisVertical size={20} color={theme.baseContent} strokeWidth={2} />
             </TouchableOpacity>
           )}
         </View>
@@ -160,30 +180,41 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 0.5,
+    paddingLeft: 6,
+    paddingRight: 6,
+    paddingVertical: 8,
+    minHeight: 58,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   left: {
     flexDirection: 'row',
     alignItems: 'center',
     flex: 1,
-    gap: 10,
+    gap: 8,
+    minWidth: 0,
   },
   backBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     justifyContent: 'center',
     alignItems: 'center',
   },
   userInfo: {
     flex: 1,
+    minWidth: 0,
+    paddingRight: 4,
+  },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   name: {
-    fontSize: 16,
+    fontSize: 16.5,
     fontWeight: '700',
-    letterSpacing: -0.2,
+    letterSpacing: -0.25,
+    flexShrink: 1,
   },
   status: {
     fontSize: 12,
@@ -193,12 +224,12 @@ const styles = StyleSheet.create({
   actions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 2,
   },
   actionBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     justifyContent: 'center',
     alignItems: 'center',
   },

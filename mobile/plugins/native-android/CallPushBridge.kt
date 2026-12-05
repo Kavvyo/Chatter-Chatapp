@@ -2,6 +2,7 @@ package com.kavindu.chatter
 
 import android.app.Activity
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -93,7 +94,7 @@ data class NativeCallActionPayload(
 @DoNotStrip
 object CallPushBridge {
   const val CALL_NOTIFICATION_ID = 9901
-  const val CALL_CHANNEL_ID = "incoming_calls_native"
+  const val CALL_CHANNEL_ID = "incoming_calls_v2"
   const val PREFS_NAME = "chatter_call_prefs"
   const val DEFAULT_API_URL = "https://chatter-chatapp-production.up.railway.app/api"
 
@@ -843,7 +844,7 @@ object CallPushBridge {
     return true
   }
 
-  fun showIncomingCall(
+  fun buildIncomingCallNotification(
     context: Context,
     callerId: String,
     callerName: String,
@@ -855,20 +856,11 @@ object CallPushBridge {
     sentAtMs: Long = 0L,
     callerScreenshotPrivacy: Boolean = true,
     signalToken: String = "",
-  ) {
-    if (callerId.isEmpty() || isNotificationsMuted(context)) return
-
+    useCallStyle: Boolean = true,
+    silent: Boolean = false,
+  ): Notification {
     val resolvedType = if (callType == "audio" || callType == "voice") "voice" else "video"
     val resolvedName = callerName.ifBlank { "Incoming Caller" }
-    val resolvedCallId = callId.ifBlank { callerId }
-    val now = System.currentTimeMillis()
-
-    if (resolvedCallId == lastShownCallId && now - lastShownAtMs < 15_000L) {
-      return
-    }
-    lastShownCallId = resolvedCallId
-    lastShownAtMs = now
-    activeIncomingCallId = resolvedCallId
 
     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     ensureIncomingCallChannel(nm)
@@ -892,27 +884,8 @@ object CallPushBridge {
       putExtra(EXTRA_CALL_SIGNAL_TOKEN, signalToken)
     }
 
-    val fullScreenEnabled = isFullScreenCallsEnabled(context)
-    val canDirectLaunchOverApps =
-      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
-
-    if (fullScreenEnabled) {
-      wakeScreenBrieflyIfNeeded(context)
-    }
-
-    var launchedDirectly = false
-    if (fullScreenEnabled && canDirectLaunchOverApps) {
-      try {
-        context.startActivity(fullScreenIntent)
-        launchedDirectly = true
-      } catch (_: Throwable) {
-      }
-      if (launchedDirectly) {
-        startIncomingAlerts(context)
-      }
-    }
-
-    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
     val fullScreenPi = PendingIntent.getActivity(context, 9901, fullScreenIntent, piFlags)
 
     val acceptIntent = Intent(context, MainActivity::class.java).apply {
@@ -945,7 +918,7 @@ object CallPushBridge {
     }
     val declinePi = PendingIntent.getBroadcast(context, 9903, declineIntent, piFlags)
 
-    val subtitle = if (resolvedType == "voice") "Chatter Audio..." else "Chatter Video..."
+    val subtitle = if (resolvedType == "voice") "Incoming Chatter voice call" else "Incoming Chatter video call"
     val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }
       ?: android.R.drawable.sym_call_incoming
 
@@ -959,41 +932,193 @@ object CallPushBridge {
       .setOngoing(true)
       .setAutoCancel(false)
       .setTimeoutAfter(55_000L)
+      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .setContentIntent(fullScreenPi)
 
-    // Keep notification silent when IncomingCallActivity already owns ringtone/vibration so it never double-rings,
-    // while preserving the WhatsApp-style CallStyle Answer/Decline fallback in the shade & heads-up.
-    if (launchedDirectly) {
-      builder.setSilent(true).setOnlyAlertOnce(true)
+    if (isFullScreenCallsEnabled(context)) {
+      builder.setFullScreenIntent(fullScreenPi, true)
     }
 
-    try {
-      val callerPerson = Person.Builder()
-        .setName(resolvedName)
-        .setImportant(true)
-        .build()
-      val callStyle = NotificationCompat.CallStyle.forIncomingCall(
-        callerPerson,
-        declinePi,
-        acceptPi,
-      ).setIsVideo(resolvedType == "video")
-      builder.setStyle(callStyle)
-    } catch (_: Throwable) {
+    if (silent) {
+      builder.setSilent(true).setOnlyAlertOnce(true)
+    } else {
+      val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+      if (ringtoneUri != null) {
+        builder.setSound(ringtoneUri)
+      }
+      builder.setVibrate(longArrayOf(0, 600, 400, 600))
+    }
+
+    if (useCallStyle) {
+      try {
+        val callerPerson = Person.Builder()
+          .setName(resolvedName)
+          .setImportant(true)
+          .build()
+        val callStyle = NotificationCompat.CallStyle.forIncomingCall(
+          callerPerson,
+          declinePi,
+          acceptPi,
+        ).setIsVideo(resolvedType == "video")
+        builder.setStyle(callStyle)
+      } catch (_: Throwable) {
+        builder
+          .addAction(0, "Decline", declinePi)
+          .addAction(0, "Accept", acceptPi)
+      }
+    } else {
       builder
         .addAction(0, "Decline", declinePi)
         .addAction(0, "Accept", acceptPi)
     }
 
-    if (fullScreenEnabled && !launchedDirectly) {
-      builder.setFullScreenIntent(fullScreenPi, true)
-    }
-
-    val notification = builder.build().apply {
-      if (!launchedDirectly) {
+    return builder.build().apply {
+      if (!silent) {
         flags = flags or Notification.FLAG_INSISTENT
       }
     }
-    nm.notify(CALL_NOTIFICATION_ID, notification)
+  }
+
+  fun showIncomingCall(
+    context: Context,
+    callerId: String,
+    callerName: String,
+    callerAvatar: String,
+    callType: String,
+    callId: String,
+    token: String = "",
+    livekitUrl: String = "",
+    sentAtMs: Long = 0L,
+    callerScreenshotPrivacy: Boolean = true,
+    signalToken: String = "",
+  ) {
+    if (callerId.isEmpty() || isNotificationsMuted(context)) return
+
+    val resolvedType = if (callType == "audio" || callType == "voice") "voice" else "video"
+    val resolvedName = callerName.ifBlank { "Incoming Caller" }
+    val resolvedCallId = callId.ifBlank { callerId }
+    val now = System.currentTimeMillis()
+
+    if (resolvedCallId == lastShownCallId && now - lastShownAtMs < 15_000L) {
+      return
+    }
+    lastShownCallId = resolvedCallId
+    lastShownAtMs = now
+    activeIncomingCallId = resolvedCallId
+
+    val appCtx = context.applicationContext
+    val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    ensureIncomingCallChannel(nm)
+
+    val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val isLockedOrScreenOff = (pm != null && !pm.isInteractive) || (km != null && km.isKeyguardLocked)
+    val fullScreenEnabled = isFullScreenCallsEnabled(appCtx)
+
+    // Only wake screen & pop lockscreen IncomingCallActivity when the phone is actually locked/off.
+    // When unlocked (in recents or another app), Android's built-in CallStyle heads-up incoming call
+    // banner appears cleanly at the top of the screen just like WhatsApp!
+    var launchedLockScreenDirectly = false
+    if (fullScreenEnabled && isLockedOrScreenOff) {
+      wakeScreenBrieflyIfNeeded(appCtx)
+      val canDirectLaunch = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(appCtx)
+      if (canDirectLaunch) {
+        try {
+          val fullScreenIntent = Intent(appCtx, IncomingCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+              Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+              Intent.FLAG_ACTIVITY_NO_ANIMATION or
+              Intent.FLAG_ACTIVITY_SINGLE_TOP or
+              Intent.FLAG_ACTIVITY_CLEAR_TOP or
+              Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            putExtra(EXTRA_CALLER_ID, callerId)
+            putExtra(EXTRA_CALLER_NAME, resolvedName)
+            putExtra(EXTRA_CALLER_AVATAR, callerAvatar)
+            putExtra(EXTRA_CALL_TYPE, resolvedType)
+            putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_CALL_TOKEN, token)
+            putExtra(EXTRA_CALL_URL, livekitUrl)
+            putExtra(EXTRA_CALL_SENT_AT, sentAtMs)
+            putExtra(EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
+            putExtra(EXTRA_CALL_SIGNAL_TOKEN, signalToken)
+          }
+          appCtx.startActivity(fullScreenIntent)
+          launchedLockScreenDirectly = true
+        } catch (_: Throwable) {
+        }
+        if (launchedLockScreenDirectly) {
+          startIncomingAlerts(appCtx)
+        }
+      }
+    }
+
+    // Host the native Android built-in CallStyle.forIncomingCall inside CallForegroundService
+    // (foregroundServiceType=phoneCall) so Android 12/13/14/15 NEVER throws IllegalArgumentException
+    // even when killed and even without USE_FULL_SCREEN_INTENT permission!
+    val startedFgs = CallForegroundService.startIncomingCall(
+      context = appCtx,
+      callerId = callerId,
+      callerName = resolvedName,
+      callerAvatar = callerAvatar,
+      callType = resolvedType,
+      callId = callId,
+      token = token,
+      livekitUrl = livekitUrl,
+      sentAtMs = sentAtMs,
+      callerScreenshotPrivacy = callerScreenshotPrivacy,
+      signalToken = signalToken,
+      silentIncoming = launchedLockScreenDirectly,
+    )
+
+    if (!startedFgs) {
+      // Safe direct NotificationManager fallback if OEM battery saver blocked startForegroundService
+      var posted = false
+      val canUseFullScreenOnApi34 =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
+      if (canUseFullScreenOnApi34) {
+        try {
+          val callStyleNotif = buildIncomingCallNotification(
+            context = appCtx,
+            callerId = callerId,
+            callerName = resolvedName,
+            callerAvatar = callerAvatar,
+            callType = resolvedType,
+            callId = callId,
+            token = token,
+            livekitUrl = livekitUrl,
+            sentAtMs = sentAtMs,
+            callerScreenshotPrivacy = callerScreenshotPrivacy,
+            signalToken = signalToken,
+            useCallStyle = true,
+            silent = launchedLockScreenDirectly,
+          )
+          nm.notify(CALL_NOTIFICATION_ID, callStyleNotif)
+          posted = true
+        } catch (_: Throwable) {
+        }
+      }
+      if (!posted) {
+        try {
+          val standardNotif = buildIncomingCallNotification(
+            context = appCtx,
+            callerId = callerId,
+            callerName = resolvedName,
+            callerAvatar = callerAvatar,
+            callType = resolvedType,
+            callId = callId,
+            token = token,
+            livekitUrl = livekitUrl,
+            sentAtMs = sentAtMs,
+            callerScreenshotPrivacy = callerScreenshotPrivacy,
+            signalToken = signalToken,
+            useCallStyle = false,
+            silent = launchedLockScreenDirectly,
+          )
+          nm.notify(CALL_NOTIFICATION_ID, standardNotif)
+        } catch (_: Throwable) {
+        }
+      }
+    }
   }
 
   private fun wakeScreenBrieflyIfNeeded(context: Context) {
@@ -1113,6 +1238,7 @@ object CallPushBridge {
       lastShownCallId = null
     }
     stopIncomingAlerts()
+    CallForegroundService.stopIncomingIfRinging(context)
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(CALL_NOTIFICATION_ID)

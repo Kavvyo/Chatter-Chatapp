@@ -374,11 +374,17 @@ module.exports = function withCallSupport(config) {
         'import android.content.res.Configuration\nimport android.os.Build'
       );
     }
+    if (!contents.includes('import android.view.WindowManager')) {
+      contents = contents.replace(
+        'import android.os.Build',
+        'import android.os.Build\nimport android.view.WindowManager'
+      );
+    }
     if (!contents.includes('CallPushBridge.registerLifecycle(application)')) {
       if (contents.includes('StickerIntentHandler.handleIntent(this, intent)')) {
         contents = contents.replace(
-          /(super\.onCreate\(null\)\s*\n\s*StickerIntentHandler\.handleIntent\(this, intent\))/,
-          '$1\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
+          'StickerIntentHandler.handleIntent(this, intent)',
+          'StickerIntentHandler.handleIntent(this, intent)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       } else {
         contents = contents.replace(
@@ -395,6 +401,12 @@ module.exports = function withCallSupport(config) {
       contents = contents.replace(
         'CallPushBridge.registerLifecycle(application)',
         'CallPushBridge.registerLifecycle(application)\n    CallPushBridge.markUiProcessCreated(this)'
+      );
+    }
+    if (!contents.includes('WindowManager.LayoutParams.FLAG_SECURE')) {
+      contents = contents.replace(
+        'super.onCreate(null)',
+        'super.onCreate(null)\n    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)\n    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n      setRecentsScreenshotEnabled(false)\n    }'
       );
     }
     if (!contents.includes('onPictureInPictureModeChanged')) {

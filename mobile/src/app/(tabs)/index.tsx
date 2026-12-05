@@ -11,6 +11,7 @@ import {
   Pressable,
   Platform,
   Vibration,
+  AppState,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
@@ -21,6 +22,7 @@ import {
   CheckCheck,
   Clock,
   Image as ImageIcon,
+  Lock,
   MessageSquarePlus,
   Mic,
   Search,
@@ -109,6 +111,7 @@ export default function ChatsTab() {
   const isSocketConnected = useAuthStore((s) => s.isSocketConnected);
   const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
   const blockedSet = useMemo(() => new Set(blockedPeerIds), [blockedPeerIds]);
+  const hiddenChats = usePrivacyStore((s) => s.hiddenChats);
   const showAlert = useToastStore((s) => s.showAlert);
   const showToast = useToastStore((s) => s.showToast);
 
@@ -140,15 +143,37 @@ export default function ChatsTab() {
   useFocusEffect(
     useCallback(() => {
       purgeExpiredLocalMessages();
-      if (Platform.OS === 'android' && authUser?._id) {
-        const { appPreset, notesVaultUnlocked } = usePrivacyStore.getState();
-        const disguised = appPreset === 'notes' && !notesVaultUnlocked;
-        if (!disguised) {
-          setScreenshotProtection(true);
-        }
+      if (Platform.OS === 'android') {
+        setScreenshotProtection(true);
       }
-    }, [authUser?._id, purgeExpiredLocalMessages])
+    }, [purgeExpiredLocalMessages])
   );
+
+  // Check if searchQuery exactly matches the PIN of one or more hidden chats
+  const matchedPinPeerIds = useMemo(() => {
+    const raw = searchQuery.trim();
+    const matched = new Set<string>();
+    if (!raw) return matched;
+    for (const [peerId, pin] of Object.entries(hiddenChats)) {
+      if (pin && pin === raw) {
+        matched.add(peerId);
+      }
+    }
+    return matched;
+  }, [searchQuery, hiddenChats]);
+
+  const isPinSearchMatch = matchedPinPeerIds.size > 0;
+
+  // Automatically clear PIN search if app goes to background so hidden chats stay concealed
+  useEffect(() => {
+    if (!isPinSearchMatch) return undefined;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        setSearchQuery('');
+      }
+    });
+    return () => sub.remove();
+  }, [isPinSearchMatch]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -156,8 +181,9 @@ export default function ChatsTab() {
     setRefreshing(false);
   };
 
-  // Only list users with active conversation history or unread messages (like WhatsApp)
-  const conversations = useMemo<ConversationItem[]>(() => {
+  // Build conversation items: visible conversations exclude PIN-hidden chats;
+  // hidden conversations appear ONLY when their exact PIN is entered in the search bar.
+  const { conversations, matchedHiddenConversations } = useMemo(() => {
     const friendById = new Map<string, ChatUser>();
     for (const f of friends) {
       friendById.set(f._id, f);
@@ -171,13 +197,24 @@ export default function ChatsTab() {
     for (const [peerId, count] of Object.entries(unreadCounts)) {
       if (count > 0) peerIds.add(peerId);
     }
+    // Always include PIN-matched hidden peers even if messages cleared/expired so user can reopen & unhide
+    for (const peerId of matchedPinPeerIds) {
+      peerIds.add(peerId);
+    }
 
-    const list: ConversationItem[] = [];
+    const visibleList: ConversationItem[] = [];
+    const hiddenMatchedList: ConversationItem[] = [];
+
     for (const peerId of peerIds) {
       if (!peerId || peerId === authUser?._id || blockedSet.has(peerId)) continue;
+      const isHidden = Boolean(hiddenChats[peerId]);
+      const isMatchedHidden = matchedPinPeerIds.has(peerId);
+
+      if (isHidden && !isMatchedHidden) continue;
+
       const lastMessage = lastMessageByUser[peerId];
       const unreadCount = unreadCounts[peerId] || 0;
-      if (!lastMessage && unreadCount <= 0) continue;
+      if (!isMatchedHidden && !lastMessage && unreadCount <= 0) continue;
 
       const user =
         friendById.get(peerId) ||
@@ -189,14 +226,33 @@ export default function ChatsTab() {
         ? new Date(lastMessage.createdAt).getTime() || lastMessage.clientCreatedAt || 0
         : 0;
 
-      list.push({ user, lastMessage, unreadCount, sortTimeMs });
+      const entry: ConversationItem = { user, lastMessage, unreadCount, sortTimeMs };
+      if (isMatchedHidden) {
+        hiddenMatchedList.push(entry);
+      } else {
+        visibleList.push(entry);
+      }
     }
 
-    list.sort((a, b) => b.sortTimeMs - a.sortTimeMs);
-    return list;
-  }, [friends, users, conversationPeers, lastMessageByUser, unreadCounts, authUser?._id, blockedSet]);
+    visibleList.sort((a, b) => b.sortTimeMs - a.sortTimeMs);
+    hiddenMatchedList.sort((a, b) => b.sortTimeMs - a.sortTimeMs);
+    return { conversations: visibleList, matchedHiddenConversations: hiddenMatchedList };
+  }, [
+    friends,
+    users,
+    conversationPeers,
+    lastMessageByUser,
+    unreadCounts,
+    authUser?._id,
+    blockedSet,
+    hiddenChats,
+    matchedPinPeerIds,
+  ]);
 
   const filteredConversations = useMemo(() => {
+    if (isPinSearchMatch) {
+      return matchedHiddenConversations;
+    }
     const query = searchQuery.toLowerCase().trim();
     return conversations.filter(({ user, lastMessage, unreadCount }) => {
       const isOnline = onlineUsers.includes(user._id);
@@ -210,7 +266,14 @@ export default function ChatsTab() {
       }
       return true;
     });
-  }, [conversations, onlineUsers, activeFilter, searchQuery]);
+  }, [
+    isPinSearchMatch,
+    matchedHiddenConversations,
+    conversations,
+    onlineUsers,
+    activeFilter,
+    searchQuery,
+  ]);
 
   const onlineChatsCount = useMemo(
     () => conversations.filter((c) => onlineUsers.includes(c.user._id)).length,
@@ -225,13 +288,20 @@ export default function ChatsTab() {
   const pickerFriends = useMemo(() => {
     const q = friendSearchQuery.toLowerCase().trim();
     const list = friends.filter(
-      (f) => !blockedSet.has(f._id) && (q ? f.fullName.toLowerCase().includes(q) : true)
+      (f) =>
+        !blockedSet.has(f._id) &&
+        !hiddenChats[f._id] &&
+        (q ? f.fullName.toLowerCase().includes(q) : true)
     );
     return [...list].sort((a, b) => a.fullName.localeCompare(b.fullName));
-  }, [friends, friendSearchQuery, blockedSet]);
+  }, [friends, friendSearchQuery, blockedSet, hiddenChats]);
 
   const handleSelectChat = (user: ChatUser) => {
     const unreadCount = unreadCounts[user._id] || 0;
+    if (isPinSearchMatch) {
+      // Clear PIN immediately so pressing Back returns to the normal chat list with chat concealed
+      setSearchQuery('');
+    }
     setSelectedUser(user);
     router.push({
       pathname: '/chat/[id]' as any,
@@ -341,9 +411,14 @@ export default function ChatsTab() {
 
         <View style={styles.chatDetails}>
           <View style={styles.topRow}>
-            <Text style={[styles.userName, { color: theme.baseContent }]} numberOfLines={1}>
-              {user.fullName}
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8, gap: 6 }}>
+              <Text style={[styles.userName, { color: theme.baseContent, flex: undefined, flexShrink: 1, marginRight: 0 }]} numberOfLines={1}>
+                {user.fullName}
+              </Text>
+              {Boolean(hiddenChats[user._id]) && (
+                <Lock size={13} color={theme.primary} />
+              )}
+            </View>
             {Boolean(timeLabel) && (
               <Text
                 style={[
@@ -394,12 +469,19 @@ export default function ChatsTab() {
                     {preview.label}
                   </Text>
                 </>
-              ) : (
+              ) : lastMessage ? (
                 <Text
                   style={[styles.previewText, { color: theme.baseContent, fontWeight: '600' }]}
                   numberOfLines={1}
                 >
                   New message
+                </Text>
+              ) : (
+                <Text
+                  style={[styles.previewText, { color: theme.baseContentMuted }]}
+                  numberOfLines={1}
+                >
+                  {unreadCount > 0 ? 'New message' : 'Hidden chat'}
                 </Text>
               )}
             </View>

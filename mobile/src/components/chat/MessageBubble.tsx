@@ -227,6 +227,8 @@ interface MessageBubbleProps {
   senderAvatar?: string | null;
   peerName?: string;
   isHighlighted?: boolean;
+  isFirstInGroup?: boolean;
+  isLastInGroup?: boolean;
   onLongPress?: (message: Message, isSender: boolean, anchor?: MessageAnchorRect) => void;
   onReply?: (message: Message) => void;
   onPressReplyQuote?: (messageId: string) => void;
@@ -273,6 +275,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     senderAvatar,
     peerName,
     isHighlighted,
+    isFirstInGroup = true,
+    isLastInGroup = true,
     onLongPress,
     onReply,
     onPressReplyQuote,
@@ -510,6 +514,48 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       ? 'rgba(255,255,255,0.12)'
       : 'rgba(15,23,42,0.09)';
 
+    // WhatsApp-style inline timestamp+ticks for crisp short single-line text bubbles
+    const isInlineMeta = Boolean(
+      message.text &&
+        !message.image &&
+        !replyTo &&
+        !isFailed &&
+        !message.isEdited &&
+        message.text.length <= 24 &&
+        !message.text.includes('\n')
+    );
+
+    const groupedCornerStyle = isSender
+      ? {
+          borderTopRightRadius: isFirstInGroup ? 18 : 6,
+          borderBottomRightRadius: isLastInGroup ? 4 : 6,
+        }
+      : {
+          borderTopLeftRadius: isFirstInGroup ? 18 : 6,
+          borderBottomLeftRadius: isLastInGroup ? 4 : 6,
+        };
+
+    const rowSpacingStyle = {
+      marginTop: isFirstInGroup ? 8 : 1.5,
+      marginBottom: isLastInGroup ? 2 : 1.5,
+    };
+
+    const renderReceiptIcon = () => (
+      <View style={styles.receipt}>
+        {isFailed ? (
+          <AlertCircle size={13} color="#fde047" />
+        ) : isPending ? (
+          <Clock size={11.5} color={theme.primaryContent + '85'} />
+        ) : message.read ? (
+          <CheckCheck size={14} color="#38bdf8" />
+        ) : message.delivered ? (
+          <CheckCheck size={14} color={theme.primaryContent + 'b3'} />
+        ) : (
+          <Check size={14} color={theme.primaryContent + '78'} />
+        )}
+      </View>
+    );
+
     return (
       <View style={styles.swipeOuter} {...panResponder.panHandlers}>
         {/* Jump-to-message brief highlight tint */}
@@ -561,6 +607,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           collapsable={false}
           style={[
             styles.row,
+            rowSpacingStyle,
             isSender ? styles.senderRow : styles.receiverRow,
             {
               opacity,
@@ -568,10 +615,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             },
           ]}
         >
-        {/* Sender Avatar for incoming message */}
-        {!isSender && (
-          <Avatar uri={senderAvatar} size={30} style={styles.bubbleAvatar} />
-        )}
+        {/* Sender Avatar only on bottom bubble of incoming burst (WhatsApp/Telegram Gestalt grouping) */}
+        {!isSender &&
+          (isLastInGroup ? (
+            <Avatar uri={senderAvatar} size={28} style={styles.bubbleAvatar} />
+          ) : (
+            <View style={styles.bubbleAvatarSpacer} />
+          ))}
 
         {message.isSticker ? (
           <View
@@ -722,12 +772,14 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             delayLongPress={320}
             style={[
               styles.bubble,
+              !theme.isDark && styles.bubbleLightElevation,
               isSender
                 ? [styles.senderBubble, { backgroundColor: theme.primary }]
                 : [
                     styles.receiverBubble,
                     { backgroundColor: theme.isDark ? theme.neutral : theme.base200 },
                   ],
+              groupedCornerStyle,
             ]}
           >
           {/* Quoted Reply Preview */}
@@ -854,55 +906,67 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             </>
           )}
 
-          {/* Message Text */}
-          {Boolean(message.text) && (
-            <Text
-              style={[
-                styles.text,
-                { color: isSender ? theme.primaryContent : theme.baseContent },
-              ]}
-            >
-              {message.text}
-            </Text>
-          )}
-
-          {/* Timestamp & Read Receipt */}
-          <View style={styles.footer}>
-            {message.isEdited && (
+          {/* Message Text + Timestamp & Read Receipt */}
+          {isInlineMeta ? (
+            <View style={styles.inlineTextRow}>
               <Text
                 style={[
-                  styles.editedLabel,
-                  { color: isSender ? theme.primaryContent + '88' : theme.baseContentMuted },
+                  styles.text,
+                  { color: isSender ? theme.primaryContent : theme.baseContent },
                 ]}
               >
-                edited
+                {message.text}
               </Text>
-            )}
-            <Text
-              style={[
-                styles.time,
-                { color: isSender ? theme.primaryContent + '90' : theme.baseContentMuted },
-              ]}
-            >
-              {formattedTime}
-            </Text>
-
-            {isSender && (
-              <View style={styles.receipt}>
-                {isFailed ? (
-                  <AlertCircle size={13} color="#fde047" />
-                ) : isPending ? (
-                  <Clock size={12} color={theme.primaryContent + '85'} />
-                ) : message.read ? (
-                  <CheckCheck size={14} color="#38bdf8" />
-                ) : message.delivered ? (
-                  <CheckCheck size={14} color={theme.primaryContent + 'b3'} />
-                ) : (
-                  <Check size={14} color={theme.primaryContent + '78'} />
-                )}
+              <View style={styles.inlineMeta}>
+                <Text
+                  style={[
+                    styles.time,
+                    { color: isSender ? theme.primaryContent + '99' : theme.baseContentMuted },
+                  ]}
+                >
+                  {formattedTime}
+                </Text>
+                {isSender && renderReceiptIcon()}
               </View>
-            )}
-          </View>
+            </View>
+          ) : (
+            <>
+              {Boolean(message.text) && (
+                <Text
+                  style={[
+                    styles.text,
+                    { color: isSender ? theme.primaryContent : theme.baseContent },
+                  ]}
+                >
+                  {message.text}
+                </Text>
+              )}
+
+              {/* Timestamp & Read Receipt */}
+              <View style={styles.footer}>
+                {message.isEdited && (
+                  <Text
+                    style={[
+                      styles.editedLabel,
+                      { color: isSender ? theme.primaryContent + '88' : theme.baseContentMuted },
+                    ]}
+                  >
+                    edited
+                  </Text>
+                )}
+                <Text
+                  style={[
+                    styles.time,
+                    { color: isSender ? theme.primaryContent + '99' : theme.baseContentMuted },
+                  ]}
+                >
+                  {formattedTime}
+                </Text>
+
+                {isSender && renderReceiptIcon()}
+              </View>
+            </>
+          )}
 
           {isSender && isFailed && (
             <TouchableOpacity
@@ -943,6 +1007,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.senderAvatar === next.senderAvatar &&
     prev.peerName === next.peerName &&
     prev.isHighlighted === next.isHighlighted &&
+    prev.isFirstInGroup === next.isFirstInGroup &&
+    prev.isLastInGroup === next.isLastInGroup &&
     prev.onLongPress === next.onLongPress &&
     prev.onReply === next.onReply &&
     prev.onPressReplyQuote === next.onPressReplyQuote &&
@@ -976,8 +1042,7 @@ const styles = StyleSheet.create({
     right: 14,
   },
   row: {
-    marginVertical: 4,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     flexDirection: 'row',
     alignItems: 'flex-end',
   },
@@ -986,22 +1051,43 @@ const styles = StyleSheet.create({
   },
   receiverRow: {
     justifyContent: 'flex-start',
-    gap: 8,
+    gap: 7,
   },
   bubbleAvatar: {
-    marginBottom: 4,
+    marginBottom: 2,
+  },
+  bubbleAvatarSpacer: {
+    width: 28,
   },
   bubble: {
-    maxWidth: '78%',
-    borderRadius: 20,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    maxWidth: '82%',
+    borderRadius: 18,
+    paddingHorizontal: 12,
+    paddingVertical: 7.5,
+  },
+  bubbleLightElevation: {
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 2,
+    elevation: 1,
   },
   senderBubble: {
-    borderBottomRightRadius: 6,
+    borderBottomRightRadius: 4,
   },
   receiverBubble: {
-    borderBottomLeftRadius: 6,
+    borderBottomLeftRadius: 4,
+  },
+  inlineTextRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 8,
+  },
+  inlineMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingBottom: 1,
   },
   replyQuoteBox: {
     flexDirection: 'row',
@@ -1084,11 +1170,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 4,
-    marginTop: 4,
+    gap: 3,
+    marginTop: 2.5,
   },
   time: {
-    fontSize: 10,
+    fontSize: 10.5,
     fontWeight: '500',
   },
   receipt: {
