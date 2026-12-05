@@ -91,15 +91,11 @@ export const getStoredAuthCookie = async (): Promise<string | null> => {
 
 export const getCachedJwtTokenSync = (): string | null => {
   if (!storedCookie) return null;
-  const parts = storedCookie.split(';');
-  for (const part of parts) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const k = part.slice(0, idx).trim();
-    if (k === 'jwt') {
-      const raw = part.slice(idx + 1).trim();
-      if (raw) return raw;
-    }
+  const match = storedCookie.match(/(?:^|[;,]\s*)jwt=([^;,\s]+)/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1].trim());
+  } catch {
+    return match[1].trim();
   }
-  return null;
 };

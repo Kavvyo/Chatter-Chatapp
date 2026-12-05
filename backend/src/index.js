@@ -13,7 +13,7 @@ import messageRoutes from './routes/message.route.js';
 import friendsRoute from './routes/friends.route.js';
 import livekitRoutes from './routes/livekit.route.js';
 import appRoutes from './routes/app.route.js';
-import { app, io, server } from './lib/socket.js';
+import { app, io, isAllowedOrigin, server } from './lib/socket.js';
 
 
 dotenv.config();
@@ -23,29 +23,10 @@ const __dirname = path.resolve();
 
 app.use(express.json({ limit: '10mb' }));
 app.use(cookieparser());
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "http://localhost:8081",
-  "http://127.0.0.1:8081",
-  "http://localhost:5001",
-  "https://chatter-chatapp-production.up.railway.app",
-  process.env.CLIENT_URL,
-].filter(Boolean);
-
-const RAILWAY_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.railway\.app$/i;
 
 app.use(cors({
   origin: (origin, callback) => {
-    // allow non-browser requests (mobile native, curl, postman)
-    if (!origin) return callback(null, true);
-    if (
-      allowedOrigins.includes(origin) ||
-      origin.startsWith('http://localhost:') ||
-      origin.startsWith('http://127.0.0.1:') ||
-      origin.startsWith('http://192.168.') ||
-      RAILWAY_ORIGIN_RE.test(origin)
-    ) {
+    if (isAllowedOrigin(origin)) {
       return callback(null, true);
     }
     return callback(new Error('CORS origin not allowed: ' + origin), false);

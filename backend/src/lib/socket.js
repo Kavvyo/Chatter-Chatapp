@@ -80,19 +80,43 @@ server.on("connection", (tcpSocket) => {
     tcpSocket.setKeepAlive(true, 15000);
 });
 
-const RAILWAY_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.railway\.app$/i;
+// Matches single- or multi-label Railway subdomains (e.g. https://chatter-chatapp-production.up.railway.app)
+const RAILWAY_ORIGIN_RE = /^https:\/\/(?:[a-z0-9-]+\.)+railway\.app$/i;
+
+const STATIC_ALLOWED_ORIGINS = new Set([
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8081",
+    "http://127.0.0.1:8081",
+    "http://localhost:5001",
+    "https://chatter-chatapp-production.up.railway.app",
+]);
+
+export function isAllowedOrigin(origin) {
+    // Allow non-browser requests (native mobile apps, curl, server-to-server)
+    if (!origin) return true;
+    const normalized = String(origin).trim().replace(/\/+$/, "");
+    if (STATIC_ALLOWED_ORIGINS.has(normalized)) return true;
+    if (
+        normalized.startsWith("http://localhost:") ||
+        normalized.startsWith("http://127.0.0.1:") ||
+        normalized.startsWith("http://192.168.") ||
+        RAILWAY_ORIGIN_RE.test(normalized)
+    ) {
+        return true;
+    }
+    const envClientUrls = (process.env.CLIENT_URL || "")
+        .split(",")
+        .map((u) => u.trim().replace(/\/+$/, ""))
+        .filter(Boolean);
+    if (envClientUrls.includes(normalized)) return true;
+    return false;
+}
 
 const io = new Server(server, {
     cors: {
         origin: (origin, callback) => {
-            if (!origin) return callback(null, true);
-            if (
-                origin.startsWith('http://localhost:') ||
-                origin.startsWith('http://127.0.0.1:') ||
-                origin.startsWith('http://192.168.') ||
-                RAILWAY_ORIGIN_RE.test(origin) ||
-                origin === process.env.CLIENT_URL
-            ) {
+            if (isAllowedOrigin(origin)) {
                 return callback(null, true);
             }
             return callback(new Error('CORS origin not allowed: ' + origin), false);

@@ -389,11 +389,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return;
     }
 
-    const jwtToken = getCachedJwtTokenSync();
     const socket = io(BASE_URL, {
-      auth: {
-        ...(jwtToken ? { token: jwtToken } : {}),
-        platform: Platform.OS,
+      auth: (cb) => {
+        const jwtToken = getCachedJwtTokenSync();
+        cb({
+          ...(jwtToken ? { token: jwtToken } : {}),
+          platform: Platform.OS,
+        });
       },
       query: {
         userId: authUser._id,
@@ -423,7 +425,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
     });
 
-    socket.on('connect_error', () => {
+    socket.on('connect_error', (err) => {
+      console.warn('[socket] connect_error:', err?.message || err);
       if (get().isSocketConnected) {
         set({ isSocketConnected: false });
       }

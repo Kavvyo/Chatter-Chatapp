@@ -231,7 +231,8 @@ export const useAuthStore = create((set, get) => ({
             syncWebChatStateOnConnectOrWake();
         });
 
-        socket.on("connect_error", () => {
+        socket.on("connect_error", (err) => {
+            console.warn("[socket] connect_error:", err?.message || err);
             if (get().isSocketConnected) {
                 set({ isSocketConnected: false });
             }
