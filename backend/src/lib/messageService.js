@@ -49,6 +49,16 @@ export function serializeMessageDoc(doc) {
     ...(doc.text !== undefined && doc.text !== null ? { text: doc.text } : {}),
     ...(doc.image !== undefined && doc.image !== null ? { image: doc.image } : {}),
     ...(doc.replyTo?.messageId ? { replyTo: doc.replyTo } : {}),
+    ...(doc.callLog?.callType && doc.callLog?.status
+      ? {
+          callLog: {
+            callType: doc.callLog.callType === "voice" ? "voice" : "video",
+            status: doc.callLog.status,
+            durationSec: Math.max(0, Math.round(Number(doc.callLog.durationSec) || 0)),
+            ...(doc.callLog.roomName ? { roomName: String(doc.callLog.roomName) } : {}),
+          },
+        }
+      : {}),
     delivered: Boolean(doc.delivered),
     ...(doc.deliveredAt ? { deliveredAt: new Date(doc.deliveredAt).toISOString() } : {}),
     read: Boolean(doc.read),
@@ -324,16 +334,28 @@ export function buildMessagePayload({
   text,
   imageUrl,
   replyTo = null,
+  callLog = null,
   delivered = false,
+  read = false,
   expiresAt = null,
 }) {
   const id = new mongoose.Types.ObjectId();
   const now = new Date();
   const isDelivered = Boolean(delivered);
+  const isRead = Boolean(read);
   const expDate = expiresAt ? new Date(expiresAt) : null;
   const cleanReply = sanitizeReplyTo(replyTo);
   const pairKey = participantsKey || getConversationPairKey(senderId, receiverId);
   const sanitizedLocalId = cleanLocalId(localId);
+  const cleanCallLog =
+    callLog && callLog.callType && callLog.status
+      ? {
+          callType: callLog.callType === "voice" ? "voice" : "video",
+          status: callLog.status,
+          durationSec: Math.max(0, Math.round(Number(callLog.durationSec) || 0)),
+          ...(callLog.roomName ? { roomName: String(callLog.roomName).slice(0, 128) } : {}),
+        }
+      : null;
 
   const doc = {
     _id: id,
@@ -345,9 +367,10 @@ export function buildMessagePayload({
     ...(text !== undefined ? { text } : {}),
     ...(imageUrl !== undefined ? { image: imageUrl } : {}),
     ...(cleanReply ? { replyTo: cleanReply } : {}),
+    ...(cleanCallLog ? { callLog: cleanCallLog } : {}),
     delivered: isDelivered,
     deliveredAt: isDelivered ? now : null,
-    read: false,
+    read: isRead,
     expiresAt: expDate,
     createdAt: now,
     updatedAt: now,
@@ -369,7 +392,10 @@ export async function createDurableMessage({
   text,
   imageUrl,
   replyTo = null,
+  callLog = null,
   localId = null,
+  delivered = false,
+  read = false,
   expiresAt = null,
   onReadyToBroadcast = null,
 }) {
@@ -393,7 +419,9 @@ export async function createDurableMessage({
     text,
     imageUrl,
     replyTo,
-    delivered: false, // Upgraded to true only on explicit recipient ACK or catch-up sync
+    callLog,
+    delivered,
+    read,
     expiresAt,
   });
 
@@ -436,6 +464,50 @@ export async function createDurableMessage({
     }
     throw err;
   }
+}
+
+/**
+ * Creates a durable WhatsApp-style call log message in the chat timeline, deduplicated
+ * strictly by `localId = call_${roomName}` so concurrent hangup events never create duplicates.
+ */
+export async function createCallLogMessage({
+  callerId,
+  calleeId,
+  callType = "voice",
+  status = "missed",
+  durationSec = 0,
+  roomName = null,
+  onReadyToBroadcast = null,
+}) {
+  if (!callerId || !calleeId) return null;
+  const resolvedType = callType === "voice" || callType === "audio" ? "voice" : "video";
+  const resolvedDuration = status === "completed" ? Math.max(1, Math.round(Number(durationSec) || 0)) : 0;
+  const cleanRoom = roomName ? String(roomName).trim().slice(0, 110) : null;
+  const localId = cleanRoom ? `call_${cleanRoom}` : `call_${callerId}_${calleeId}_${Date.now()}`;
+  const disappearAfterMs = await getDisappearDurationMs(callerId, calleeId);
+  const expiresAt = disappearAfterMs > 0 ? new Date(Date.now() + disappearAfterMs) : null;
+
+  const { wire, deduplicated } = await runWithMessageIdempotency(callerId, localId, async () => {
+    const res = await createDurableMessage({
+      senderId: callerId,
+      receiverId: calleeId,
+      localId,
+      callLog: {
+        callType: resolvedType,
+        status,
+        durationSec: resolvedDuration,
+        roomName: cleanRoom,
+      },
+      delivered: true,
+      // Only missed calls should count as unread for the callee; completed/declined/no_answer calls are already known
+      read: status !== "missed",
+      expiresAt,
+      onReadyToBroadcast,
+    });
+    return res.wire;
+  });
+
+  return { wire, deduplicated };
 }
 
 export function cancelPendingForConversation(userA, userB) {

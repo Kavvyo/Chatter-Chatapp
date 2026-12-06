@@ -61,6 +61,7 @@ export default function RootLayout() {
   const loadPrivacy = usePrivacyStore((s) => s.loadPrivacy);
   const unlockNotesToChatter = usePrivacyStore((s) => s.unlockNotesToChatter);
   const lockToNotesDisguise = usePrivacyStore((s) => s.lockToNotesDisguise);
+  const setBiometricLocked = usePrivacyStore((s) => s.setBiometricLocked);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const didInitBiometricRef = useRef(false);
   const backgroundedAtRef = useRef<number | null>(null);
@@ -73,6 +74,8 @@ export default function RootLayout() {
   const initializeSocketListeners = useCallStore((s) => s.initializeSocketListeners);
   const uninitializeSocketListeners = useCallStore((s) => s.uninitializeSocketListeners);
   const receivePushCall = useCallStore((s) => s.receivePushCall);
+  const prewarmIncomingCall = useCallStore((s) => s.prewarmIncomingCall);
+  const clearPreConnectCall = useCallStore((s) => s.clearPreConnectCall);
   const rejectCall = useCallStore((s) => s.rejectCall);
   const subscribeToMessages = useChatStore((s) => s.subscribeToMessages);
   const unSubscribeFromMessages = useChatStore((s) => s.unSubscribeFromMessages);
@@ -210,6 +213,29 @@ export default function RootLayout() {
     return () => sub.remove();
   }, [biometricsEnabled, authUser, isCallActiveOrRinging, isNotesModeActive, lockToNotesDisguise]);
 
+  // Keep privacy store & server presence synced with Biometric Lock / Notes Disguise state,
+  // and mark any open chat as read ONLY once the user actually unlocks into Chatter!
+  const isScreenObscured = Boolean(
+    showNotesDisguise ||
+      (Platform.OS === 'android' && authUser && biometricsEnabled && isAppLocked && !isCallActiveOrRinging)
+  );
+  useEffect(() => {
+    setBiometricLocked(
+      Boolean(Platform.OS === 'android' && authUser && biometricsEnabled && isAppLocked && !isCallActiveOrRinging)
+    );
+    const liveSocket = useAuthStore.getState().socket;
+    const actuallyVisible = !isScreenObscured && AppState.currentState === 'active';
+    if (liveSocket?.connected) {
+      liveSocket.emit('appState', { foreground: actuallyVisible });
+    }
+    if (actuallyVisible) {
+      const openPeerId = useChatStore.getState().selectedUser?._id;
+      if (openPeerId) {
+        useChatStore.getState().markMessageAsRead(openPeerId);
+      }
+    }
+  }, [isScreenObscured, isAppLocked, authUser, biometricsEnabled, isCallActiveOrRinging, setBiometricLocked]);
+
   // Enforce Android FLAG_SECURE across the ENTIRE app at all times
   // (blocks screenshots, screen recording, screen sharing, and Recents thumbnails on every screen)
   useEffect(() => {
@@ -277,25 +303,9 @@ export default function RootLayout() {
     return () => sub.remove();
   }, []);
 
-  // Listen to incoming call push notifications (foreground, background, & cold-start launches)
+  // Mount native call & notification listeners IMMEDIATELY at frame 0 (never wait on authUser!)
+  // so killed-app cold-start call accepts & background silent pre-connects start with 0ms delay.
   useEffect(() => {
-    if (!authUser) return;
-    const unsubNotif = setupCallNotificationListeners({
-      onIncomingCallAction: (data, autoAccept) => {
-        receivePushCall(data, autoAccept);
-      },
-      onDeclineCallAction: (callerId) => {
-        rejectCall(callerId);
-      },
-      onNewMessageNotificationTap: (senderId) => {
-        if (senderId) {
-          router.push(`/chat/${senderId}` as any);
-        }
-      },
-    });
-
-    useFriendsStore.getState().getFriends(true).catch(() => {});
-
     const toPushCallData = (payload: any) => ({
       from: payload.callerId,
       name: payload.callerName,
@@ -318,17 +328,69 @@ export default function RootLayout() {
         setIsAppLocked(false);
         receivePushCall(toPushCallData(payload), true);
       } else if (payload.action === 'decline') {
+        clearPreConnectCall(payload.callId);
         rejectCall(payload.callerId);
       }
     };
 
     const handleNativeIncomingCall = (payload: any) => {
-      if (!payload?.callerId) return;
+      if (!payload) return;
+      if (payload.action === 'cancel_prewarm' || payload.action === 'call_cancelled') {
+        useCallStore.getState().handleRemoteCallCancelled(payload.callId || null);
+        return;
+      }
+      if (!payload.callerId) return;
+      if (payload.action === 'prewarm') {
+        prewarmIncomingCall(toPushCallData(payload));
+        return;
+      }
       receivePushCall(toPushCallData(payload), false);
     };
 
+    const unsubNotif = setupCallNotificationListeners({
+      onIncomingCallAction: (data, autoAccept) => {
+        if (autoAccept) setIsAppLocked(false);
+        receivePushCall(data, autoAccept);
+      },
+      onDeclineCallAction: (callerId) => {
+        clearPreConnectCall();
+        rejectCall(callerId);
+      },
+      onNewMessageNotificationTap: (senderId) => {
+        if (senderId) {
+          router.push(`/chat/${senderId}` as any);
+        }
+      },
+    });
+
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
     const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
+    const unsubControls = subscribeNativeCallControls((control) => {
+      const callStore = useCallStore.getState();
+      if (control === 'toggle_mic') {
+        callStore.toggleMic();
+      } else if (control === 'end_call') {
+        callStore.leaveCall(true);
+      }
+    });
+
+    consumePendingCallActions().then((pending) => {
+      pending.forEach(handleNativeCallAction);
+    });
+
+    return () => {
+      unsubNotif?.();
+      unsubNative();
+      unsubIncoming();
+      unsubControls();
+    };
+  }, []);
+
+  // Auth-scoped native background message/voice hydration & notification chat deep-links
+  useEffect(() => {
+    if (!authUser) return;
+    useFriendsStore.getState().getFriends(true).catch(() => {});
+
     const unsubBgMsg = subscribeBackgroundMessageReceived((payload) => {
       useChatStore.getState().ingestNativeBackgroundMessage(payload);
     });
@@ -344,17 +406,7 @@ export default function RootLayout() {
       useChatStore.getState().clearAllChatsLocal(beforeIso || new Date().toISOString());
       consumePendingAutoClearBefore().catch(() => {});
     });
-    const unsubControls = subscribeNativeCallControls((control) => {
-      const callStore = useCallStore.getState();
-      if (control === 'toggle_mic') {
-        callStore.toggleMic();
-      } else if (control === 'end_call') {
-        callStore.leaveCall(true);
-      }
-    });
-    consumePendingCallActions().then((pending) => {
-      pending.forEach(handleNativeCallAction);
-    });
+
     consumePendingOpenChatPeerId().then((peerId) => {
       if (peerId) {
         router.push(`/chat/${peerId}` as any);
@@ -364,14 +416,10 @@ export default function RootLayout() {
     useChatStore.getState().hydrateBackgroundVoices();
 
     return () => {
-      unsubNotif?.();
-      unsubNative();
-      unsubIncoming();
       unsubBgMsg();
       unsubBgVoice();
       unsubOpenChat();
       unsubAutoClear();
-      unsubControls();
     };
   }, [authUser?._id]);
 

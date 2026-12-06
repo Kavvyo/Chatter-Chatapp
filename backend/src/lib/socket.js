@@ -37,6 +37,7 @@ import {
 import { getBlockedPeerIdsForUser, isBlockedBetween } from './block.helper.js';
 import {
     createDurableMessage,
+    createCallLogMessage,
     markConversationReadFast,
     markMessagesDelivered,
     acknowledgeMessagesDelivered,
@@ -141,9 +142,10 @@ const pendingPushedCalls = new Map();
 // Track active/ringing call sessions for instant orphan cleanup, busy detection, and missed-call pushes
 const activeCallSessions = new Map(); // roomName -> { callerId, calleeId, callType, answered, callerName, targetPushToken, createdAt, ringTimeoutId }
 const userActiveCallRoom = new Map(); // userId -> roomName
-// Fast 60s in-memory cache of call push target metadata (0ms hot-path callUser without MongoDB stall)
-const callTargetCache = new Map(); // userId -> { expoPushToken, muteAllNotifications, screenshotPrivacy, cachedAt }
-const CALL_TARGET_CACHE_TTL_MS = 60_000;
+// Fast 10-min in-memory cache of call push target metadata (0ms hot-path callUser without MongoDB stall;
+// explicitly invalidated whenever user saves push token or updates privacy)
+const callTargetCache = new Map(); // userId -> { expoPushToken, fcmToken, muteAllNotifications, screenshotPrivacy, cachedAt }
+const CALL_TARGET_CACHE_TTL_MS = 10 * 60_000;
 
 export function invalidateCallTargetCache(userId) {
     if (!userId) return;
@@ -157,12 +159,13 @@ async function getCallTargetMeta(userId) {
         return cached;
     }
     const doc = await User.findById(uid)
-        .select("expoPushToken screenshotPrivacy muteAllNotifications")
+        .select("expoPushToken fcmToken screenshotPrivacy muteAllNotifications")
         .lean()
         .catch(() => null);
     if (!doc) return null;
     const entry = {
         expoPushToken: doc.expoPushToken || "",
+        fcmToken: doc.fcmToken || "",
         muteAllNotifications: Boolean(doc.muteAllNotifications),
         screenshotPrivacy: doc.screenshotPrivacy !== false,
         cachedAt: Date.now(),
@@ -296,8 +299,32 @@ export function dismissPendingCallPush(callerUid, calleeUid) {
     return pushedCall;
 }
 
+function recordCallLogOnce({ callerId, calleeId, callType = "voice", status = "missed", durationSec = 0, roomName = null, session = null }) {
+    if (!callerId || !calleeId) return;
+    if (session) {
+        if (session.logged) return;
+        session.logged = true;
+    }
+    const cId = callerId.toString();
+    const tId = calleeId.toString();
+    createCallLogMessage({
+        callerId: cId,
+        calleeId: tId,
+        callType,
+        status,
+        durationSec,
+        roomName,
+        onReadyToBroadcast: (wire) => {
+            io.to(cId).emit("newMessage", wire);
+            io.to(tId).emit("newMessage", wire);
+        },
+    }).catch((err) => {
+        console.warn("Failed to record call log:", err?.message || err);
+    });
+}
+
 export function handleCallSignalAction({ callerId, calleeId, roomName, action }) {
-    if (!callerId || !calleeId || !action) return false;
+    if (!callerId || !calleeId || !action) return { ok: false, ended: false };
     const cId = callerId.toString();
     const tId = calleeId.toString();
 
@@ -306,47 +333,83 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
         : findSessionBetween(cId, tId);
 
     if (action === "ringing") {
+        // If the call session no longer exists, caller already hung up or timed out before callee woke up!
+        // Tell callee immediately so they stop ringing instead of showing a ghost incoming call.
+        if (!matched?.session) {
+            io.to(tId).emit("callEnded", { roomName: roomName || "", reason: "ended" });
+            return { ok: false, ended: true };
+        }
         // Callee's device confirmed receipt (via Socket.IO or native FCM wakeup):
         // Do NOT dismiss the pending push — let the device keep ringing and notify caller once.
-        if (matched?.session) {
-            if (matched.session.answered || matched.session.ringing) {
-                return true;
-            }
-            matched.session.ringing = true;
+        if (matched.session.answered || matched.session.ringing) {
+            return { ok: true, ended: false };
         }
+        matched.session.ringing = true;
         io.to(cId).emit("callRinging", {
             roomName: roomName || matched?.roomName || "",
             from: tId,
         });
-        return true;
+        return { ok: true, ended: false };
     }
 
     dismissPendingCallPush(cId, tId);
 
     if (action === "accept") {
-        if (matched?.session) {
-            matched.session.answered = true;
-            if (matched.session.ringTimeoutId) {
-                clearTimeout(matched.session.ringTimeoutId);
-                matched.session.ringTimeoutId = null;
-            }
+        // Reject stale accept on an already-ended call so callee NEVER gets stuck on "Connecting..."!
+        if (!matched?.session) {
+            io.to(tId).emit("callEnded", { roomName: roomName || "", reason: "ended" });
+            return { ok: false, ended: true };
+        }
+        matched.session.answered = true;
+        if (!matched.session.answeredAt) {
+            matched.session.answeredAt = Date.now();
+        }
+        if (matched.session.ringTimeoutId) {
+            clearTimeout(matched.session.ringTimeoutId);
+            matched.session.ringTimeoutId = null;
         }
         io.to(cId).emit("callAccepted", { roomName: roomName || matched?.roomName || "" });
         io.to(tId).emit("callHandledElsewhere");
-        return true;
+        return { ok: true, ended: false };
     }
     if (action === "decline") {
-        if (matched?.roomName) clearCallSession(matched.roomName);
+        const session = matched?.session || null;
+        const resolvedRoom = matched?.roomName || roomName || null;
+        if (resolvedRoom) clearCallSession(resolvedRoom);
+        if (session) {
+            recordCallLogOnce({
+                callerId: session.callerId,
+                calleeId: session.calleeId,
+                callType: session.callType,
+                status: "declined",
+                durationSec: 0,
+                roomName: resolvedRoom,
+                session,
+            });
+        }
         io.to(cId).emit("callRejected");
         io.to(tId).emit("callHandledElsewhere");
-        return true;
+        return { ok: true, ended: false };
     }
     if (action === "busy") {
-        if (matched?.roomName) clearCallSession(matched.roomName);
+        const session = matched?.session || null;
+        const resolvedRoom = matched?.roomName || roomName || null;
+        if (resolvedRoom) clearCallSession(resolvedRoom);
+        if (session && !session.answered) {
+            recordCallLogOnce({
+                callerId: session.callerId,
+                calleeId: session.calleeId,
+                callType: session.callType,
+                status: "no_answer",
+                durationSec: 0,
+                roomName: resolvedRoom,
+                session,
+            });
+        }
         io.to(cId).emit("userBusy");
-        return true;
+        return { ok: true, ended: false };
     }
-    return false;
+    return { ok: false, ended: false };
 }
 
 export function getReciverSocketId(userId) {
@@ -411,6 +474,42 @@ function isUserSocketOnline(userId) {
     return Boolean(sockets && sockets.size > 0);
 }
 
+function hasAnyForegroundSocket(userId) {
+    if (!userId) return false;
+    const sockets = userSocketsMap.get(userId.toString());
+    if (!sockets || sockets.size === 0) return false;
+    for (const meta of sockets.values()) {
+        if (meta?.foreground !== false) return true;
+    }
+    return false;
+}
+
+async function recordAndBroadcastLastSeen(uid) {
+    try {
+        const lastSeen = new Date();
+        User.findByIdAndUpdate(uid, { lastSeen }).catch(() => {});
+        const [priv, blockedSet] = await Promise.all([
+            getUserPrivacy(uid).catch(() => null),
+            getBlockedPeerIdsForUser(uid).catch(() => new Set()),
+        ]);
+        const lastSeenPayload = {
+            userId: uid,
+            lastSeen: priv?.hideLastSeen ? null : lastSeen.toISOString(),
+        };
+        if (blockedSet.size === 0) {
+            io.emit("userLastSeen", lastSeenPayload);
+        } else {
+            for (const otherUid of userSocketsMap.keys()) {
+                if (!blockedSet.has(otherUid)) {
+                    io.to(otherUid).emit("userLastSeen", lastSeenPayload);
+                }
+            }
+        }
+    } catch {
+        // ignore lastSeen broadcast errors
+    }
+}
+
 // Periodically purge offline voice messages older than 3 days from cloud and notify online senders
 setInterval(() => {
     sweepExpiredPendingVoices(io, isUserSocketOnline).catch(() => {});
@@ -434,6 +533,11 @@ io.on("connection", (socket) => {
         foreground: socket.clientForeground !== false,
     });
 
+    // Send LiveKit endpoint URL right on connect so mobile clients can pre-warm DNS/TLS at startup
+    if (process.env.LIVEKIT_URL) {
+        socket.emit("serverConfig", { livekitUrl: process.env.LIVEKIT_URL });
+    }
+
     // Immediately push current online users to this socket for instant launch presence
     getBlockedPeerIdsForUser(uid)
         .then((blockedSet) => {
@@ -456,15 +560,24 @@ io.on("connection", (socket) => {
     markMessagesDelivered(uid, io);
     flushPendingVoicesForUser(uid, io, isUserSocketOnline);
 
-    // Track mobile foreground/background state in real time so locked/backgrounded phones
-    // ALWAYS receive instant high-priority FCM pushes even while the socket stays warm!
+    // Track mobile/web foreground/background state in real time so:
+    // 1) Locked/backgrounded phones ALWAYS receive instant high-priority FCM pushes
+    // 2) Users immediately switch between "Active now" <-> "Last seen just now" (never stuck Active!)
     socket.on("appState", ({ foreground } = {}) => {
         const isFg = Boolean(foreground);
+        const wasActive = hasAnyForegroundSocket(uid);
         socket.clientForeground = isFg;
         const sockets = userSocketsMap.get(uid);
         const meta = sockets?.get(socket.id);
         if (meta) {
             meta.foreground = isFg;
+        }
+        const isActiveNow = hasAnyForegroundSocket(uid);
+        if (wasActive !== isActiveNow) {
+            broadcastOnlineUsers();
+            if (!isActiveNow) {
+                recordAndBroadcastLastSeen(uid);
+            }
         }
     });
 
@@ -572,9 +685,10 @@ io.on("connection", (socket) => {
                             getCallTargetMeta(targetId),
                         ])
                             .then(([sender, target]) => {
-                                if (target?.expoPushToken && !target?.muteAllNotifications) {
+                                if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
                                     sendNewMessagePush({
-                                        expoPushToken: target.expoPushToken,
+                                        expoPushToken: target.expoPushToken || "",
+                                        fcmToken: target.fcmToken || "",
                                         senderId,
                                         senderName: sender?.fullName || "New message",
                                         senderAvatar: sender?.profilePic || "",
@@ -841,9 +955,10 @@ io.on("connection", (socket) => {
                     getCallTargetMeta(targetId),
                 ])
                     .then(([sender, target]) => {
-                        if (target?.expoPushToken && !target?.muteAllNotifications) {
+                        if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
                             sendVoiceMessagePush({
-                                expoPushToken: target.expoPushToken,
+                                expoPushToken: target.expoPushToken || "",
+                                fcmToken: target.fcmToken || "",
                                 senderId,
                                 senderName: sender?.fullName || "New voice message",
                                 senderAvatar: sender?.profilePic || "",
@@ -951,9 +1066,10 @@ io.on("connection", (socket) => {
                     getCallTargetMeta(targetId),
                 ])
                     .then(([sender, target]) => {
-                        if (target?.expoPushToken && !target?.muteAllNotifications) {
+                        if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
                             sendNewMessagePush({
-                                expoPushToken: target.expoPushToken,
+                                expoPushToken: target.expoPushToken || "",
+                                fcmToken: target.fcmToken || "",
                                 senderId,
                                 senderName: sender?.fullName || "New sticker",
                                 senderAvatar: sender?.profilePic || "",
@@ -1015,11 +1131,11 @@ io.on("connection", (socket) => {
                 const uid = socket.userId;
                 const sockets = userSocketsMap.get(uid);
                 if (sockets) {
+                    const wasActiveBeforeDisconnect = hasAnyForegroundSocket(uid);
                     sockets.delete(socket.id);
+                    const isActiveAfterDisconnect = hasAnyForegroundSocket(uid);
                     if (sockets.size === 0) {
                         userSocketsMap.delete(uid);
-                        const lastSeen = new Date();
-                        User.findByIdAndUpdate(uid, { lastSeen }).catch(() => {});
 
                         // If caller drops offline while still ringing an unanswered call,
                         // cancel the callee's ring after a brief 2.5s flicker grace so it never rings for 55s.
@@ -1035,41 +1151,63 @@ io.on("connection", (socket) => {
                                     const pushed = dismissPendingCallPush(liveSession.callerId, liveSession.calleeId);
                                     if (pushed) {
                                         sendMissedCallPush(pushed);
-                                    } else if (liveSession.targetPushToken) {
+                                    } else if (liveSession.targetPushToken || liveSession.targetFcmToken) {
                                         sendCallCancelledPush({
-                                            expoPushToken: liveSession.targetPushToken,
+                                            expoPushToken: liveSession.targetPushToken || "",
+                                            fcmToken: liveSession.targetFcmToken || "",
                                             callerId: liveSession.callerId,
                                             roomName: orphanRoom,
                                         });
                                         sendMissedCallPush({
-                                            expoPushToken: liveSession.targetPushToken,
+                                            expoPushToken: liveSession.targetPushToken || "",
+                                            fcmToken: liveSession.targetFcmToken || "",
                                             callerId: liveSession.callerId,
                                             callerName: liveSession.callerName,
                                             callType: liveSession.callType,
                                             roomName: orphanRoom,
                                         });
                                     }
-                                    io.to(liveSession.calleeId).emit("callEnded");
+                                    io.to(liveSession.calleeId).emit("callEnded", { roomName: orphanRoom });
+                                    recordCallLogOnce({
+                                        callerId: liveSession.callerId,
+                                        calleeId: liveSession.calleeId,
+                                        callType: liveSession.callType,
+                                        status: "missed",
+                                        durationSec: 0,
+                                        roomName: orphanRoom,
+                                        session: liveSession,
+                                    });
                                 }, 2500);
+                            } else if (sessionSnapshot && sessionSnapshot.answered) {
+                                // Answered call where a party dropped offline abruptly without sending endCall:
+                                // after 4s grace (allows brief network handoff), record the completed call log.
+                                setTimeout(() => {
+                                    if (isUserSocketOnline(uid)) return;
+                                    const liveSession = activeCallSessions.get(orphanRoom);
+                                    if (!liveSession || !liveSession.answered) return;
+                                    clearCallSession(orphanRoom);
+                                    const dur = liveSession.answeredAt
+                                        ? Math.max(1, Math.round((Date.now() - liveSession.answeredAt) / 1000))
+                                        : 1;
+                                    const peerId = liveSession.callerId === uid ? liveSession.calleeId : liveSession.callerId;
+                                    io.to(peerId).emit("callEnded", { roomName: orphanRoom });
+                                    recordCallLogOnce({
+                                        callerId: liveSession.callerId,
+                                        calleeId: liveSession.calleeId,
+                                        callType: liveSession.callType,
+                                        status: "completed",
+                                        durationSec: dur,
+                                        roomName: orphanRoom,
+                                        session: liveSession,
+                                    });
+                                }, 4000);
                             }
                         }
-                        const [priv, blockedSet] = await Promise.all([
-                            getUserPrivacy(uid).catch(() => null),
-                            getBlockedPeerIdsForUser(uid).catch(() => new Set()),
-                        ]);
-                        const lastSeenPayload = {
-                            userId: uid,
-                            lastSeen: priv?.hideLastSeen ? null : lastSeen.toISOString(),
-                        };
-                        if (blockedSet.size === 0) {
-                            io.emit("userLastSeen", lastSeenPayload);
-                        } else {
-                            for (const otherUid of userSocketsMap.keys()) {
-                                if (!blockedSet.has(otherUid)) {
-                                    io.to(otherUid).emit("userLastSeen", lastSeenPayload);
-                                }
-                            }
-                        }
+                    }
+                    // Only stamp/broadcast lastSeen if this disconnect actually ended an active foreground session
+                    // (avoids overwriting an accurate lastSeen when a backgrounded socket later times out in Doze)
+                    if (wasActiveBeforeDisconnect && !isActiveAfterDisconnect) {
+                        await recordAndBroadcastLastSeen(uid);
                     }
                 }
             }
@@ -1128,11 +1266,12 @@ io.on("connection", (socket) => {
         const isOnline = userSocketsMap.has(targetId) && userSocketsMap.get(targetId).size > 0;
         const targetMuted = Boolean(targetMeta?.muteAllNotifications);
         const targetPushToken = targetMuted ? "" : (targetMeta?.expoPushToken || "");
+        const targetFcmToken = targetMuted ? "" : (targetMeta?.fcmToken || "");
         const targetScreenshotPrivacy = targetMeta
             ? targetMeta.screenshotPrivacy !== false
             : (await getUserPrivacy(targetId)).screenshotPrivacy !== false;
 
-        if (!isOnline && !targetPushToken) {
+        if (!isOnline && !targetPushToken && !targetFcmToken) {
             socket.emit("callFailed", { reason: "offline", message: "User is currently offline" });
             if (typeof ack === "function") ack({ ok: false, reason: "offline" });
             return;
@@ -1153,16 +1292,32 @@ io.on("connection", (socket) => {
             const pushed = dismissPendingCallPush(callerId, targetId);
             if (pushed) {
                 sendMissedCallPush(pushed);
-            } else if (targetPushToken) {
+            } else if (targetPushToken || targetFcmToken) {
+                sendCallCancelledPush({
+                    expoPushToken: targetPushToken,
+                    fcmToken: targetFcmToken,
+                    callerId,
+                    roomName,
+                });
                 sendMissedCallPush({
                     expoPushToken: targetPushToken,
+                    fcmToken: targetFcmToken,
                     callerId,
                     callerName: name || "Incoming Caller",
                     callType: resolvedType,
                     roomName,
                 });
             }
-            io.to(targetId).emit("callEnded");
+            io.to(targetId).emit("callEnded", { roomName });
+            recordCallLogOnce({
+                callerId,
+                calleeId: targetId,
+                callType: resolvedType,
+                status: "missed",
+                durationSec: 0,
+                roomName,
+                session: live,
+            });
         }, 48_000);
         if (typeof ringTimeoutId.unref === "function") ringTimeoutId.unref();
 
@@ -1171,9 +1326,12 @@ io.on("connection", (socket) => {
             calleeId: targetId,
             callType: resolvedType,
             answered: false,
+            answeredAt: null,
             ringing: false,
+            logged: false,
             callerName: name || "Incoming Caller",
             targetPushToken,
+            targetFcmToken,
             createdAt: Date.now(),
             ringTimeoutId,
         });
@@ -1208,10 +1366,11 @@ io.on("connection", (socket) => {
         }
 
         // Dispatch high-priority data-only FCM push in parallel when token exists and notifications are enabled
-        if (targetPushToken) {
+        if (targetPushToken || targetFcmToken) {
             const pushKey = `${callerId}:${targetId}`;
             pendingPushedCalls.set(pushKey, {
                 expoPushToken: targetPushToken,
+                fcmToken: targetFcmToken,
                 callerId,
                 callerName: name || "Incoming Caller",
                 callType: resolvedType,
@@ -1223,6 +1382,7 @@ io.on("connection", (socket) => {
 
             sendIncomingCallPush({
                 expoPushToken: targetPushToken,
+                fcmToken: targetFcmToken,
                 roomName,
                 callerId,
                 callerName: name,
@@ -1261,12 +1421,20 @@ io.on("connection", (socket) => {
         const matched = roomName
             ? { roomName, session: activeCallSessions.get(roomName) }
             : findSessionBetween(callerId, calleeId);
-        if (matched?.session) {
-            matched.session.answered = true;
-            if (matched.session.ringTimeoutId) {
-                clearTimeout(matched.session.ringTimeoutId);
-                matched.session.ringTimeoutId = null;
-            }
+
+        // If caller already hung up or timed out, immediately tell callee so they NEVER sit on "Connecting..."!
+        if (!matched?.session) {
+            socket.emit("callEnded", { roomName: roomName || "", reason: "ended" });
+            return;
+        }
+
+        matched.session.answered = true;
+        if (!matched.session.answeredAt) {
+            matched.session.answeredAt = Date.now();
+        }
+        if (matched.session.ringTimeoutId) {
+            clearTimeout(matched.session.ringTimeoutId);
+            matched.session.ringTimeoutId = null;
         }
 
         if (callerId) {
@@ -1278,13 +1446,26 @@ io.on("connection", (socket) => {
         }
     });
 
-    socket.on("rejectCall", ({ to } = {}) => {
+    socket.on("rejectCall", ({ to, roomName } = {}) => {
         const calleeId = socket.userId?.toString() || "";
         const callerId = to ? to.toString() : "";
         dismissPendingCallPush(callerId, calleeId);
-        const matched = findSessionBetween(callerId, calleeId);
+        const matched = roomName
+            ? { roomName, session: activeCallSessions.get(roomName) }
+            : findSessionBetween(callerId, calleeId);
         if (matched?.roomName) {
             clearCallSession(matched.roomName);
+        }
+        if (matched?.session) {
+            recordCallLogOnce({
+                callerId: matched.session.callerId,
+                calleeId: matched.session.calleeId,
+                callType: matched.session.callType,
+                status: "declined",
+                durationSec: 0,
+                roomName: matched.roomName,
+                session: matched.session,
+            });
         }
         if (callerId) {
             socket.to(callerId).emit("callRejected");
@@ -1295,31 +1476,49 @@ io.on("connection", (socket) => {
         }
     });
 
-    socket.on("userBusy", ({ to } = {}) => {
+    socket.on("userBusy", ({ to, roomName } = {}) => {
         const calleeId = socket.userId?.toString() || "";
         const callerId = to ? to.toString() : "";
         dismissPendingCallPush(callerId, calleeId);
-        const matched = findSessionBetween(callerId, calleeId);
-        if (matched?.roomName && !matched.session.answered) {
+        const matched = roomName
+            ? { roomName, session: activeCallSessions.get(roomName) }
+            : findSessionBetween(callerId, calleeId);
+        if (matched?.roomName && !matched.session?.answered) {
             clearCallSession(matched.roomName);
+            if (matched.session) {
+                recordCallLogOnce({
+                    callerId: matched.session.callerId,
+                    calleeId: matched.session.calleeId,
+                    callType: matched.session.callType,
+                    status: "no_answer",
+                    durationSec: 0,
+                    roomName: matched.roomName,
+                    session: matched.session,
+                });
+            }
         }
         if (callerId) {
             socket.to(callerId).emit("userBusy");
         }
     });
 
-    socket.on("endCall", ({ to } = {}) => {
+    socket.on("endCall", ({ to, roomName, durationSec } = {}) => {
         if (to) {
             const targetId = to.toString();
             const actorId = socket.userId?.toString() || "";
-            const matched = findSessionBetween(actorId, targetId);
+            const matched = roomName
+                ? { roomName, session: activeCallSessions.get(roomName) }
+                : findSessionBetween(actorId, targetId);
+            const session = matched?.session || null;
+            const wasAnswered = Boolean(session?.answered);
             const wasUnansweredCallerCancel = Boolean(
-                matched?.session && !matched.session.answered && matched.session.callerId === actorId
+                session && !session.answered && session.callerId === actorId
             );
-            const sessionPushToken = matched?.session?.targetPushToken || "";
-            const sessionCallerName = matched?.session?.callerName || "Incoming Caller";
-            const sessionCallType = matched?.session?.callType || "video";
-            const sessionRoomName = matched?.roomName || "";
+            const sessionPushToken = session?.targetPushToken || "";
+            const sessionFcmToken = session?.targetFcmToken || "";
+            const sessionCallerName = session?.callerName || "Incoming Caller";
+            const sessionCallType = session?.callType || "video";
+            const sessionRoomName = matched?.roomName || roomName || "";
 
             if (matched?.roomName) {
                 clearCallSession(matched.roomName);
@@ -1329,19 +1528,73 @@ io.on("connection", (socket) => {
             if (wasUnansweredCallerCancel) {
                 if (pushedCall) {
                     sendMissedCallPush(pushedCall);
-                } else if (sessionPushToken) {
+                } else if (sessionPushToken || sessionFcmToken) {
+                    // Always send explicit call_cancelled push even if pendingPushedCalls was already cleared!
+                    sendCallCancelledPush({
+                        expoPushToken: sessionPushToken,
+                        fcmToken: sessionFcmToken,
+                        callerId: actorId,
+                        roomName: sessionRoomName,
+                    });
                     sendMissedCallPush({
                         expoPushToken: sessionPushToken,
+                        fcmToken: sessionFcmToken,
                         callerId: actorId,
                         callerName: sessionCallerName,
                         callType: sessionCallType,
                         roomName: sessionRoomName,
                     });
                 }
+            } else if (!wasAnswered && !pushedCall) {
+                // Defensive cancel push when session wasn't found (e.g. fast hangup/reconnect race)
+                getCallTargetMeta(targetId)
+                    .then((meta) => {
+                        if (meta && !meta.muteAllNotifications && (meta.fcmToken || meta.expoPushToken)) {
+                            sendCallCancelledPush({
+                                expoPushToken: meta.expoPushToken || "",
+                                fcmToken: meta.fcmToken || "",
+                                callerId: actorId,
+                                roomName: sessionRoomName,
+                            });
+                        }
+                    })
+                    .catch(() => {});
             } else if (pushedCall && !pushedCall.wasOnline) {
                 sendMissedCallPush(pushedCall);
             }
-            socket.to(targetId).emit("callEnded");
+
+            socket.to(targetId).emit("callEnded", { roomName: sessionRoomName });
+
+            if (session) {
+                if (wasAnswered) {
+                    const clientDur = Number(durationSec);
+                    const serverDur = session.answeredAt
+                        ? Math.max(1, Math.round((Date.now() - session.answeredAt) / 1000))
+                        : 1;
+                    const resolvedDuration = Number.isFinite(clientDur) && clientDur > 0
+                        ? Math.round(clientDur)
+                        : serverDur;
+                    recordCallLogOnce({
+                        callerId: session.callerId,
+                        calleeId: session.calleeId,
+                        callType: session.callType,
+                        status: "completed",
+                        durationSec: resolvedDuration,
+                        roomName: sessionRoomName,
+                        session,
+                    });
+                } else if (wasUnansweredCallerCancel) {
+                    recordCallLogOnce({
+                        callerId: session.callerId,
+                        calleeId: session.calleeId,
+                        callType: session.callType,
+                        status: "missed",
+                        durationSec: 0,
+                        roomName: sessionRoomName,
+                        session,
+                    });
+                }
+            }
         }
     });
 });

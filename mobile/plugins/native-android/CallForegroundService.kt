@@ -66,7 +66,13 @@ class CallForegroundService : Service() {
       signalToken: String,
       silentIncoming: Boolean = false,
     ): Boolean {
+      if (CallPushBridge.isCallCancelled(callId)) {
+        return true
+      }
       val appCtx = context.applicationContext
+      // Mark incoming mode synchronously BEFORE startForegroundService so a fast
+      // caller hangup (<200ms while intent is still queued) cancels cleanly.
+      isIncomingMode = true
       val intent = Intent(appCtx, CallForegroundService::class.java).apply {
         action = ACTION_INCOMING_CALL
         putExtra(CallPushBridge.EXTRA_CALLER_ID, callerId)
@@ -89,24 +95,33 @@ class CallForegroundService : Service() {
           appCtx.startService(intent)
           true
         } catch (_: Throwable) {
+          isIncomingMode = false
           false
         }
       }
     }
 
     fun stopIncomingIfRinging(context: Context) {
-      if (!isIncomingMode) return
       val appCtx = context.applicationContext
+      val wasIncoming = isIncomingMode
       isIncomingMode = false
+      try {
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
+      } catch (_: Throwable) {
+      }
+      if (!wasIncoming && !isRunning) return
       try {
         val intent = Intent(appCtx, CallForegroundService::class.java).apply {
           action = ACTION_STOP_INCOMING
         }
         appCtx.startService(intent)
       } catch (_: Throwable) {
-        try {
-          appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
-        } catch (_: Throwable) {
+        if (wasIncoming) {
+          try {
+            appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+          } catch (_: Throwable) {
+          }
         }
       }
     }
@@ -179,14 +194,15 @@ class CallForegroundService : Service() {
     }
 
     if (intent.action == ACTION_STOP_INCOMING) {
-      if (isIncomingMode) {
+      // If an active ongoing call is already running (isRunning && !isIncomingMode and ONGOING_CALL_NOTIFICATION_ID is active),
+      // only clear the incoming notification; otherwise stop the foreground service completely.
+      try {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
+      } catch (_: Throwable) {
+      }
+      if (!isRunning || isIncomingMode) {
         stopSelfSafely()
-      } else {
-        try {
-          val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-          nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
-        } catch (_: Throwable) {
-        }
       }
       return START_NOT_STICKY
     }
@@ -205,6 +221,29 @@ class CallForegroundService : Service() {
       val callerScreenshotPrivacy = intent.getBooleanExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, true)
       val signalToken = intent.getStringExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
       val silentIncoming = intent.getBooleanExtra(EXTRA_SILENT_INCOMING, false)
+
+      // If caller already hung up while startForegroundService() was queued, satisfy Android's
+      // mandatory startForeground() contract with a silent notification and immediately stop!
+      if (!isIncomingMode || CallPushBridge.isCallCancelled(callId)) {
+        val silentNotif = CallPushBridge.buildIncomingCallNotification(
+          context = this,
+          callerId = callerId,
+          callerName = callerName,
+          callerAvatar = callerAvatar,
+          callType = callType,
+          callId = callId,
+          token = token,
+          livekitUrl = livekitUrl,
+          sentAtMs = sentAtMs,
+          callerScreenshotPrivacy = callerScreenshotPrivacy,
+          signalToken = signalToken,
+          useCallStyle = false,
+          silent = true,
+        )
+        promoteIncomingToForeground(silentNotif, silentNotif)
+        stopSelfSafely()
+        return START_NOT_STICKY
+      }
 
       acquireLocks()
       val notification = CallPushBridge.buildIncomingCallNotification(

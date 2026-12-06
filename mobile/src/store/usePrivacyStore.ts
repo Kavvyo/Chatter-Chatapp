@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { create } from 'zustand';
 import { axiosInstance } from '../lib/axios';
 import {
@@ -48,6 +48,7 @@ interface PrivacyState {
   muteAllNotifications: boolean;
   appPreset: AppLauncherPresetId;
   notesVaultUnlocked: boolean;
+  isBiometricLocked: boolean;
   peerScreenshotPrivacy: Record<string, boolean>;
   hiddenChats: Record<string, string>;
   isLoaded: boolean;
@@ -68,6 +69,7 @@ interface PrivacyState {
   setAppPreset: (preset: AppLauncherPresetId) => boolean;
   unlockNotesToChatter: () => void;
   lockToNotesDisguise: () => void;
+  setBiometricLocked: (locked: boolean) => void;
   setPeerScreenshotPrivacy: (userId: string, enabled?: boolean) => void;
   setPeerPrivacyBatch: (users: Array<{ _id?: string; screenshotPrivacy?: boolean }>) => void;
   hideChatWithPin: (peerId: string, pin: string) => Promise<void>;
@@ -115,6 +117,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   muteAllNotifications: false,
   appPreset: Platform.OS === 'android' ? getActiveAppPreset() : 'chatter',
   notesVaultUnlocked: false,
+  isBiometricLocked: false,
   peerScreenshotPrivacy: {},
   hiddenChats: {},
   isLoaded: false,
@@ -348,6 +351,12 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     set({ notesVaultUnlocked: false });
   },
 
+  setBiometricLocked: (locked: boolean) => {
+    const val = Boolean(locked);
+    if (get().isBiometricLocked === val) return;
+    set({ isBiometricLocked: val });
+  },
+
   setPeerScreenshotPrivacy: (userId: string, enabled?: boolean) => {
     if (!userId || typeof enabled !== 'boolean') return;
     set((state) => {
@@ -396,3 +405,20 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     await persistHiddenChats(next);
   },
 }));
+
+/**
+ * True ONLY when Chatter is genuinely visible and unlocked on the user's screen
+ * (AppState === 'active', not covered by BiometricLockOverlay, and not disguised as Notes).
+ * Used to guarantee accurate "Active now" presence and prevent premature blue "Seen" receipts.
+ */
+export function isChatterForegroundVisible(appStateOverride?: string): boolean {
+  if (Platform.OS !== 'web' && (appStateOverride ?? AppState.currentState) !== 'active') {
+    return false;
+  }
+  const st = usePrivacyStore.getState();
+  if (st.isBiometricLocked) return false;
+  if (Platform.OS === 'android' && st.appPreset === 'notes' && !st.notesVaultUnlocked) {
+    return false;
+  }
+  return true;
+}

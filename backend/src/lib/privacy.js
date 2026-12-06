@@ -61,6 +61,7 @@ export function sanitizeUserForPeer(userDoc, { isSelf = false } = {}) {
   delete plain.otp;
   delete plain.otpExpires;
   delete plain.expoPushToken;
+  delete plain.fcmToken;
   delete plain.blockedUsers;
 
   if (!isSelf && plain.hideLastSeen) {
@@ -87,6 +88,16 @@ export function filterVisibleOnlineUserIds(userSocketsMap) {
   const visible = [];
   for (const [uid, sockets] of userSocketsMap.entries()) {
     if (!sockets || sockets.size === 0) continue;
+    // Only show a user as "Active now" if at least one connected socket is actively in the foreground
+    // (excludes locked phones, Recents-backgrounded mobile apps, and hidden browser tabs).
+    let hasForegroundSocket = false;
+    for (const meta of sockets.values()) {
+      if (meta?.foreground !== false) {
+        hasForegroundSocket = true;
+        break;
+      }
+    }
+    if (!hasForegroundSocket) continue;
     const priv = privacyCache.get(uid);
     if (priv?.hideActiveStatus) continue;
     visible.push(uid);

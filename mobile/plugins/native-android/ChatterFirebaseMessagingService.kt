@@ -27,13 +27,23 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
         return
       }
 
-      if (CallPushBridge.isNotificationsMuted(applicationContext)) {
+      if (type == "call_ended" || type == "call_cancelled") {
+        val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
+        CallPushBridge.dismissIncomingCall(applicationContext, callId, markCancelled = true)
+        CallPushBridge.emitIncomingCallToJs(
+          NativeCallActionPayload(
+            action = "call_cancelled",
+            callerId = payload["from"].orEmpty(),
+            callerName = "",
+            callerAvatar = "",
+            callType = "video",
+            callId = callId.orEmpty(),
+          )
+        )
         return
       }
 
-      if (type == "call_ended" || type == "call_cancelled") {
-        val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
-        CallPushBridge.dismissIncomingCall(applicationContext, callId)
+      if (CallPushBridge.isNotificationsMuted(applicationContext)) {
         return
       }
 
@@ -47,6 +57,9 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
           val callerAvatar = payload["avatar"]?.ifEmpty { null } ?: payload["callerAvatar"].orEmpty()
           val callType = (payload["callType"] ?: "video").ifEmpty { "video" }
           val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"].orEmpty()
+          if (CallPushBridge.isCallCancelled(callId)) {
+            return
+          }
           val token = payload["token"].orEmpty()
           val livekitUrl = payload["url"].orEmpty()
           val signalToken = payload["signalToken"].orEmpty()
@@ -63,27 +76,35 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             signalToken = signalToken,
           )
 
+          // Immediately warm LiveKit DNS + TLS + Cloud regional edge while ringing (even if app is killed)
+          if (livekitUrl.isNotEmpty()) {
+            CallPushBridge.prewarmLiveKitEndpoint(livekitUrl, token)
+          }
+
+          val normalizedType = if (callType == "audio" || callType == "voice") "voice" else "video"
+          val ringPayload = NativeCallActionPayload(
+            action = "ring",
+            callerId = callerId,
+            callerName = callerName,
+            callerAvatar = callerAvatar,
+            callType = normalizedType,
+            callId = callId,
+            token = token,
+            livekitUrl = livekitUrl,
+            sentAtMs = sentAtMs,
+            callerScreenshotPrivacy = callerScreenshotPrivacy,
+            signalToken = signalToken,
+          )
+
           if (CallPushBridge.isMainActivityInForeground()) {
-            val deliveredToJs = CallPushBridge.emitIncomingCallToJs(
-              NativeCallActionPayload(
-                action = "ring",
-                callerId = callerId,
-                callerName = callerName,
-                callerAvatar = callerAvatar,
-                callType = if (callType == "audio" || callType == "voice") "voice" else "video",
-                callId = callId,
-                token = token,
-                livekitUrl = livekitUrl,
-                sentAtMs = sentAtMs,
-                callerScreenshotPrivacy = callerScreenshotPrivacy,
-                signalToken = signalToken,
-              )
-            )
+            val deliveredToJs = CallPushBridge.emitIncomingCallToJs(ringPayload)
             if (deliveredToJs) {
               return
             }
           }
 
+          // Background / locked / killed: show native Android CallStyle notification immediately,
+          // AND if React JS is alive in background (Recents), silently pre-connect LiveKit ICE+DTLS while ringing!
           CallPushBridge.showIncomingCall(
             context = applicationContext,
             callerId = callerId,
@@ -97,6 +118,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             callerScreenshotPrivacy = callerScreenshotPrivacy,
             signalToken = signalToken,
           )
+          CallPushBridge.emitIncomingCallToJs(ringPayload.copy(action = "prewarm"))
           return
         }
         return

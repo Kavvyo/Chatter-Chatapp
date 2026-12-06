@@ -23,6 +23,7 @@ import { Clock, Trash2, UserMinus, Check, EyeOff, Eye, Lock, ChevronDown } from 
 import { useChatStore, type Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { useCallStore } from '../../store/useCallStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -463,6 +464,18 @@ export default function ChatConversationScreen() {
     []
   );
 
+  const handlePressCallLog = useCallback(
+    (callType: 'voice' | 'video') => {
+      if (!selectedUser) return;
+      if (blockedPeerIds.includes(String(selectedUser._id))) {
+        showToast('Unblock this user to start a call', 'error');
+        return;
+      }
+      useCallStore.getState().callUser(selectedUser, callType);
+    },
+    [selectedUser, blockedPeerIds, showToast]
+  );
+
   const renderItem = useCallback(
     ({ item, index }: { item: Message; index: number }) => {
       const list = reversedMessagesRef.current;
@@ -548,6 +561,7 @@ export default function ChatConversationScreen() {
             onReply={handleReplyMessage}
             onPressReplyQuote={handlePressReplyQuote}
             onRetry={handleRetryMessage}
+            onPressCallLog={handlePressCallLog}
           />
         </View>
       );
@@ -563,6 +577,7 @@ export default function ChatConversationScreen() {
       handleReplyMessage,
       handlePressReplyQuote,
       handleRetryMessage,
+      handlePressCallLog,
     ]
   );
 

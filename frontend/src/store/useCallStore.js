@@ -121,16 +121,24 @@ export const useCallStore = create((set, get) => ({
         socket.emit("callRinging", { to: data.from, roomName: data.roomName || "" });
       }
 
-      // Immediately pre-warm LiveKit Cloud region, DNS & TLS while ringing!
+      // Immediately pre-connect silently to LiveKit (DNS + TLS + WS + ICE + DTLS) while ringing!
+      // Privacy safe: autoSubscribe: false (no audio plays) and no mic/camera opened until Accept.
       let preparedCall = null;
       if (data.token && data.url && data.roomName) {
         const preparedRoom = createOptimizedRoom();
-        preparedRoom.prepareConnection(data.url, data.token).catch(() => {});
+        const preConnectPromise = preparedRoom
+          .connect(data.url, data.token, {
+            autoSubscribe: false,
+            rtcConfig: { iceCandidatePoolSize: 6 },
+          })
+          .then(() => preparedRoom)
+          .catch(() => null);
         preparedCall = {
           roomName: data.roomName,
           token: data.token,
           url: data.url,
           room: preparedRoom,
+          preConnectPromise,
         };
       }
 
@@ -195,19 +203,28 @@ export const useCallStore = create((set, get) => ({
 
     socket.on("callAccepted", () => {
       stopCallSounds();
-      const { callTimeoutId, callStatus } = get();
+      const { callTimeoutId, callStatus, room, callConnectedAtMs } = get();
       if (callTimeoutId) {
         clearTimeout(callTimeoutId);
       }
+      const alreadyHasPeer = Boolean(room && room.remoteParticipants?.size > 0);
+      const nextStatus =
+        callStatus === "connected" || alreadyHasPeer ? "connected" : "connecting";
       set({
         callAccepted: true,
-        callStatus: callStatus === "connected" ? "connected" : "connecting",
+        callStatus: nextStatus,
+        callConnectedAtMs: nextStatus === "connected" ? callConnectedAtMs || Date.now() : callConnectedAtMs,
         callTimeoutId: null,
       });
+      if (nextStatus === "connected") {
+        get().startDurationTimer();
+      }
     });
 
-    socket.on("callEnded", () => {
-      const { callActive, receivingCall } = get();
+    socket.on("callEnded", (data) => {
+      const { callActive, receivingCall, roomName } = get();
+      const endedRoom = data?.roomName ? String(data.roomName) : null;
+      if (endedRoom && roomName && endedRoom !== roomName) return;
       if (!callActive && !receivingCall) return;
       stopCallSounds();
       get().leaveCall(false);
@@ -233,9 +250,10 @@ export const useCallStore = create((set, get) => ({
     });
 
     socket.on("callHandledElsewhere", () => {
-      const { receivingCall, callActive } = get();
+      const { receivingCall, callActive, preparedCall } = get();
       if (receivingCall && !callActive) {
         stopCallSounds();
+        preparedCall?.room?.disconnect?.(true)?.catch?.(() => {});
         set({
           receivingCall: false,
           roomName: null,
@@ -362,19 +380,16 @@ export const useCallStore = create((set, get) => ({
       }
     })();
 
-    let localAudioSettled = false;
     let remoteMediaReady = false;
-    let mutedFallbackTimer = null;
 
     const markConnectedIfReady = (roomRef) => {
-      if (!get().callActive || get().roomName !== roomName) return;
-      if (get().callStatus === "connected") return;
+      const state = get();
+      if (!state.callActive || state.roomName !== roomName) return;
+      if (state.callStatus === "connected") return;
+      // Caller must NOT mark connected while callee is only silently pre-connected (still ringing!)
+      if (state.isCaller && !state.callAccepted) return;
 
       const finishConnect = () => {
-        if (mutedFallbackTimer) {
-          clearTimeout(mutedFallbackTimer);
-          mutedFallbackTimer = null;
-        }
         stopCallSounds();
         const { callTimeoutId } = get();
         if (callTimeoutId) clearTimeout(callTimeoutId);
@@ -388,42 +403,24 @@ export const useCallStore = create((set, get) => ({
         get().startDurationTimer();
       };
 
-      if (remoteMediaReady) {
+      if (remoteMediaReady || roomRef?.remoteParticipants?.size > 0) {
         finishConnect();
-        return;
-      }
-
-      if (roomRef?.remoteParticipants?.size > 0) {
-        if (localAudioSettled) {
-          finishConnect();
-          return;
-        }
-        if (!mutedFallbackTimer) {
-          mutedFallbackTimer = setTimeout(() => {
-            if (
-              get().callActive &&
-              get().roomName === roomName &&
-              get().callStatus !== "connected" &&
-              roomRef.remoteParticipants.size > 0
-            ) {
-              finishConnect();
-            }
-          }, 650);
-        }
       }
     };
 
-    // Task B: Resolve token (from Socket ack / pre-warmed cache / HTTP fallback) & connect SFU
+    // Task B: Resolve token (from Socket ack / pre-connected cache / HTTP fallback) & connect SFU
     const connectRoomPromise = (async () => {
       let token;
       let url;
       let room;
+      let preConnectPromise = null;
 
       const prepared = get().preparedCall;
       if (prepared && prepared.roomName === roomName) {
         token = prepared.token;
         url = prepared.url;
         room = prepared.room;
+        preConnectPromise = prepared.preConnectPromise || null;
         set({ preparedCall: null });
       } else if (authPromise) {
         const ackAuth = await authPromise;
@@ -516,13 +513,46 @@ export const useCallStore = create((set, get) => ({
         }
       });
 
+      const subscribeAllRemoteTracks = () => {
+        room.remoteParticipants.forEach((participant) => {
+          participant.trackPublications.forEach((pub) => {
+            if (!pub.isSubscribed && !pub.isDesired && typeof pub.setSubscribed === "function") {
+              try {
+                pub.setSubscribed(true);
+              } catch {
+                // ignore
+              }
+            }
+          });
+        });
+      };
+
+      room.on(RoomEvent.TrackPublished, (publication) => {
+        if (
+          get().callActive &&
+          !publication.isSubscribed &&
+          !publication.isDesired &&
+          typeof publication.setSubscribed === "function"
+        ) {
+          try {
+            publication.setSubscribed(true);
+          } catch {
+            // ignore
+          }
+        }
+      });
+
       room.on(RoomEvent.ParticipantConnected, () => {
+        subscribeAllRemoteTracks();
         markConnectedIfReady(room);
       });
 
       room.on(RoomEvent.ParticipantDisconnected, () => {
-        if (room.remoteParticipants.size === 0 && get().callActive) {
-          get().leaveCall(false);
+        const st = get();
+        // If a pre-connected callee declines before accepting, let 'callRejected' handle clean toast
+        if (st.isCaller && !st.callAccepted) return;
+        if (room.remoteParticipants.size === 0 && st.callActive) {
+          st.leaveCall(false);
           toast("Call ended", { icon: "📞" });
         }
       });
@@ -546,28 +576,30 @@ export const useCallStore = create((set, get) => ({
       room.on(RoomEvent.Reconnected, () => {
         if (get().room === room && get().callActive) {
           set({ isReconnecting: false });
+          subscribeAllRemoteTracks();
           room.startAudio().catch(() => {});
         }
       });
 
       room.on(RoomEvent.Disconnected, () => {
-        if (mutedFallbackTimer) {
-          clearTimeout(mutedFallbackTimer);
-          mutedFallbackTimer = null;
-        }
         if (get().room === room && get().callActive) {
           get().leaveCall(false);
         }
       });
 
       room.startAudio().catch(() => {});
-      await room.connect(url, token, {
-        autoSubscribe: true,
-        subscriberAllowPause: true,
-        rtcConfig: {
-          iceCandidatePoolSize: 4,
-        },
-      });
+      if (preConnectPromise) {
+        await preConnectPromise.catch(() => null);
+      }
+      if (room.state !== "connected") {
+        await room.connect(url, token, {
+          autoSubscribe: true,
+          subscriberAllowPause: true,
+          rtcConfig: {
+            iceCandidatePoolSize: 6,
+          },
+        });
+      }
 
       if (!get().callActive || get().roomName !== roomName) {
         room.removeAllListeners();
@@ -577,6 +609,7 @@ export const useCallStore = create((set, get) => ({
 
       room.startAudio().catch(() => {});
       set({ room, audioBlocked: !room.canPlaybackAudio });
+      subscribeAllRemoteTracks();
 
       if (room.remoteParticipants.size > 0) {
         room.remoteParticipants.forEach((participant) => {
@@ -617,7 +650,6 @@ export const useCallStore = create((set, get) => ({
         .catch(() => {});
     }
 
-    localAudioSettled = true;
     markConnectedIfReady(room);
 
     // Publish camera independently without delaying voice audio
@@ -753,6 +785,17 @@ export const useCallStore = create((set, get) => ({
 
     if (!socket || !roomName) return;
 
+    const prevTimeout = get().callTimeoutId;
+    if (prevTimeout) clearTimeout(prevTimeout);
+
+    const calleeConnectWatchdog = setTimeout(() => {
+      const live = get();
+      if (live.callActive && !live.isCaller && live.roomName === roomName && live.callStatus !== "connected") {
+        toast("Call ended", { icon: "📞" });
+        live.leaveCall(false);
+      }
+    }, 10000);
+
     set({
       callAccepted: true,
       callActive: true,
@@ -760,6 +803,7 @@ export const useCallStore = create((set, get) => ({
       callStatus: "connecting",
       callDuration: 0,
       callConnectedAtMs: null,
+      callTimeoutId: calleeConnectWatchdog,
       isReconnecting: false,
       isCaller: false,
     });
@@ -779,8 +823,10 @@ export const useCallStore = create((set, get) => ({
 
   rejectCall: () => {
     stopCallSounds();
-    const { caller } = get();
+    const { caller, preparedCall } = get();
     const socket = useAuthStore.getState().socket;
+
+    preparedCall?.room?.disconnect?.(true)?.catch?.(() => {});
 
     if (socket && caller) {
       socket.emit("rejectCall", { to: caller });
@@ -802,6 +848,10 @@ export const useCallStore = create((set, get) => ({
     stopCallSounds();
     const {
       room,
+      roomName,
+      callDuration,
+      callConnectedAtMs,
+      preparedCall,
       pendingTracks,
       localVideoTrack,
       caller,
@@ -811,6 +861,8 @@ export const useCallStore = create((set, get) => ({
     } = get();
     const socket = useAuthStore.getState().socket;
 
+    preparedCall?.room?.disconnect?.(true)?.catch?.(() => {});
+
     if (callTimeoutId) {
       clearTimeout(callTimeoutId);
     }
@@ -819,7 +871,14 @@ export const useCallStore = create((set, get) => ({
     }
 
     if (emitEvent && callActive && socket && caller) {
-      socket.emit("endCall", { to: caller });
+      const exactDurationSec = callConnectedAtMs
+        ? Math.max(1, Math.round((Date.now() - callConnectedAtMs) / 1000))
+        : callDuration;
+      socket.emit("endCall", {
+        to: caller,
+        ...(roomName ? { roomName } : {}),
+        ...(exactDurationSec > 0 ? { durationSec: exactDurationSec } : {}),
+      });
     }
 
     set({

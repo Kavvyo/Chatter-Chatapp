@@ -1,8 +1,12 @@
 import axios from "axios";
+import crypto from "crypto";
 import https from "https";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
-const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 20 });
+const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
+
+const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 24 });
 const expoPushClient = axios.create({
   httpsAgent: keepAliveAgent,
   timeout: 4500,
@@ -12,12 +16,204 @@ const expoPushClient = axios.create({
     "Content-Type": "application/json",
   },
 });
+const fcmHttpClient = axios.create({
+  httpsAgent: keepAliveAgent,
+  timeout: 4500,
+  headers: {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  },
+});
+
+let cachedServiceAccount = null;
+let cachedFcmAccessToken = "";
+let cachedFcmAccessTokenExpMs = 0;
+let fcmTokenRefreshInFlight = null;
+
+function loadFirebaseServiceAccount() {
+  if (cachedServiceAccount) return cachedServiceAccount;
+  try {
+    const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+    if (rawJson) {
+      const jsonText = rawJson.startsWith("{")
+        ? rawJson
+        : Buffer.from(rawJson, "base64").toString("utf8");
+      const parsed = JSON.parse(jsonText);
+      if (parsed?.project_id && parsed?.client_email && parsed?.private_key) {
+        cachedServiceAccount = {
+          projectId: String(parsed.project_id),
+          clientEmail: String(parsed.client_email),
+          privateKey: String(parsed.private_key).replace(/\\n/g, "\n"),
+        };
+        return cachedServiceAccount;
+      }
+    }
+    const projectId = (process.env.FIREBASE_PROJECT_ID || "").trim();
+    const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || "").trim();
+    const privateKey = (process.env.FIREBASE_PRIVATE_KEY || "").trim().replace(/\\n/g, "\n");
+    if (projectId && clientEmail && privateKey) {
+      cachedServiceAccount = { projectId, clientEmail, privateKey };
+      return cachedServiceAccount;
+    }
+  } catch (err) {
+    console.warn("[Push] Invalid Firebase service account config, falling back to Expo Push:", err?.message || err);
+  }
+  return null;
+}
+
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+async function getFcmAccessToken() {
+  const sa = loadFirebaseServiceAccount();
+  if (!sa) return null;
+
+  const nowMs = Date.now();
+  if (cachedFcmAccessToken && nowMs < cachedFcmAccessTokenExpMs - 120_000) {
+    return { token: cachedFcmAccessToken, projectId: sa.projectId };
+  }
+  if (fcmTokenRefreshInFlight) {
+    return fcmTokenRefreshInFlight;
+  }
+
+  fcmTokenRefreshInFlight = (async () => {
+    try {
+      const iat = Math.floor(Date.now() / 1000);
+      const exp = iat + 3600;
+      const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+      const claim = base64UrlEncode(
+        JSON.stringify({
+          iss: sa.clientEmail,
+          scope: FCM_SCOPE,
+          aud: GOOGLE_OAUTH_TOKEN_URL,
+          iat,
+          exp,
+        })
+      );
+      const unsigned = `${header}.${claim}`;
+      const signer = crypto.createSign("RSA-SHA256");
+      signer.update(unsigned);
+      signer.end();
+      const signature = base64UrlEncode(signer.sign(sa.privateKey));
+      const assertion = `${unsigned}.${signature}`;
+
+      const form = new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion,
+      }).toString();
+
+      const res = await fcmHttpClient.post(GOOGLE_OAUTH_TOKEN_URL, form, {
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      });
+
+      const accessToken = res?.data?.access_token;
+      const expiresIn = Number(res?.data?.expires_in) || 3500;
+      if (accessToken) {
+        cachedFcmAccessToken = accessToken;
+        cachedFcmAccessTokenExpMs = Date.now() + expiresIn * 1000;
+        return { token: accessToken, projectId: sa.projectId };
+      }
+      return null;
+    } catch (err) {
+      console.warn("[Push] Direct FCM OAuth2 token fetch failed:", err?.message || err);
+      return null;
+    } finally {
+      fcmTokenRefreshInFlight = null;
+    }
+  })();
+
+  return fcmTokenRefreshInFlight;
+}
+
+// Proactively warm Google OAuth2 access token shortly after boot (after dotenv.config() runs)
+const warmFcmTimer = setTimeout(() => {
+  if (loadFirebaseServiceAccount()) {
+    getFcmAccessToken().catch(() => {});
+  }
+}, 2000);
+if (typeof warmFcmTimer.unref === "function") warmFcmTimer.unref();
 
 function isValidExpoToken(token) {
   return (
     typeof token === "string" &&
     (token.startsWith("ExponentPushToken[") || token.startsWith("ExpoPushToken["))
   );
+}
+
+function isValidFcmToken(token) {
+  return (
+    typeof token === "string" &&
+    token.trim().length >= 32 &&
+    !token.startsWith("ExponentPushToken[") &&
+    !token.startsWith("ExpoPushToken[")
+  );
+}
+
+function stringifyDataMap(data = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined || v === null) continue;
+    out[String(k)] = typeof v === "string" ? v : String(v);
+  }
+  return out;
+}
+
+/**
+ * Sends a direct FCM HTTP v1 message straight from Railway (Singapore) to Google FCM,
+ * eliminating the ~500-1200ms US Expo Push proxy detour.
+ */
+async function postDirectFcm({
+  fcmToken,
+  data,
+  priority = "HIGH",
+  ttlSeconds = 45,
+  notification = null,
+  channelId = "",
+}) {
+  if (!isValidFcmToken(fcmToken)) return false;
+  const auth = await getFcmAccessToken();
+  if (!auth) return false;
+
+  const message = {
+    token: fcmToken.trim(),
+    data: stringifyDataMap(data),
+    android: {
+      priority,
+      ttl: `${Math.max(1, Math.round(ttlSeconds))}s`,
+      direct_boot_ok: true,
+      ...(notification
+        ? {
+            notification: {
+              ...(channelId ? { channel_id: channelId } : {}),
+              sound: "default",
+            },
+          }
+        : {}),
+    },
+    ...(notification ? { notification } : {}),
+  };
+
+  try {
+    await fcmHttpClient.post(
+      `https://fcm.googleapis.com/v1/projects/${auth.projectId}/messages:send`,
+      { message },
+      { headers: { Authorization: `Bearer ${auth.token}` } }
+    );
+    return true;
+  } catch (err) {
+    const status = err?.response?.status;
+    if (status === 401) {
+      cachedFcmAccessToken = "";
+      cachedFcmAccessTokenExpMs = 0;
+    }
+    console.warn("[Push] Direct FCM send failed, falling back to Expo Push:", err?.response?.data?.error?.message || err?.message || err);
+    return false;
+  }
 }
 
 async function postExpoPush(payload, retries = 0) {
@@ -53,6 +249,7 @@ async function postExpoPush(payload, retries = 0) {
 
 export async function sendIncomingCallPush({
   expoPushToken,
+  fcmToken = "",
   roomName,
   callerId,
   callerName,
@@ -63,28 +260,40 @@ export async function sendIncomingCallPush({
   callerScreenshotPrivacy = true,
   signalToken = "",
 }) {
+  const data = {
+    type: "incoming_call",
+    roomName,
+    from: callerId,
+    name: callerName || "Incoming Caller",
+    avatar: callerAvatar || "",
+    callType: callType || "video",
+    token: receiverToken || "",
+    url: livekitUrl || "",
+    callerScreenshotPrivacy: callerScreenshotPrivacy ? "true" : "false",
+    ...(signalToken ? { signalToken } : {}),
+    sentAt: String(Date.now()),
+  };
+
+  // Fast path: Direct FCM HTTP v1 (skips US Expo Push relay hop)
+  if (isValidFcmToken(fcmToken)) {
+    const sentDirect = await postDirectFcm({
+      fcmToken,
+      data,
+      priority: "HIGH",
+      ttlSeconds: 45,
+    });
+    if (sentDirect) return true;
+  }
+
   if (!isValidExpoToken(expoPushToken)) return false;
 
-  // Data-only high-priority payload ensures Android wakes ChatterFirebaseMessagingService
-  // directly even when killed/backgrounded instead of showing a passive OS banner.
+  // Fallback: Expo Push proxy (works out-of-the-box without Firebase service account or on older APKs)
   const payload = {
     to: expoPushToken,
     priority: "high",
     ttl: 45,
     _contentAvailable: true,
-    data: {
-      type: "incoming_call",
-      roomName,
-      from: callerId,
-      name: callerName || "Incoming Caller",
-      avatar: callerAvatar || "",
-      callType: callType || "video",
-      token: receiverToken || "",
-      url: livekitUrl || "",
-      callerScreenshotPrivacy: callerScreenshotPrivacy ? "true" : "false",
-      ...(signalToken ? { signalToken } : {}),
-      sentAt: String(Date.now()),
-    },
+    data,
   };
 
   try {
@@ -98,9 +307,27 @@ export async function sendIncomingCallPush({
 
 export async function sendCallCancelledPush({
   expoPushToken,
+  fcmToken = "",
   callerId,
   roomName,
 }) {
+  const data = {
+    type: "call_cancelled",
+    roomName,
+    from: callerId,
+    sentAt: String(Date.now()),
+  };
+
+  if (isValidFcmToken(fcmToken)) {
+    const sentDirect = await postDirectFcm({
+      fcmToken,
+      data,
+      priority: "HIGH",
+      ttlSeconds: 30,
+    });
+    if (sentDirect) return true;
+  }
+
   if (!isValidExpoToken(expoPushToken)) return false;
 
   const payload = {
@@ -108,12 +335,7 @@ export async function sendCallCancelledPush({
     priority: "high",
     ttl: 30,
     _contentAvailable: true,
-    data: {
-      type: "call_cancelled",
-      roomName,
-      from: callerId,
-      sentAt: String(Date.now()),
-    },
+    data,
   };
 
   try {
@@ -126,11 +348,34 @@ export async function sendCallCancelledPush({
 
 export async function sendMissedCallPush({
   expoPushToken,
+  fcmToken = "",
   callerId,
   callerName,
   callType,
   roomName,
 }) {
+  const title = callerName || "Missed Call";
+  const body = callType === "voice" ? "Missed voice call" : "Missed video call";
+  const data = {
+    type: "missed_call",
+    roomName,
+    from: callerId,
+    senderId: callerId,
+    callType: callType || "video",
+  };
+
+  if (isValidFcmToken(fcmToken)) {
+    const sentDirect = await postDirectFcm({
+      fcmToken,
+      data,
+      priority: "NORMAL",
+      ttlSeconds: 86400,
+      notification: { title, body },
+      channelId: "missed_calls",
+    });
+    if (sentDirect) return true;
+  }
+
   if (!isValidExpoToken(expoPushToken)) return false;
 
   const payload = {
@@ -138,15 +383,9 @@ export async function sendMissedCallPush({
     sound: "default",
     priority: "normal",
     channelId: "missed_calls",
-    title: callerName || "Missed Call",
-    body: callType === "voice" ? "Missed voice call" : "Missed video call",
-    data: {
-      type: "missed_call",
-      roomName,
-      from: callerId,
-      senderId: callerId,
-      callType: callType || "video",
-    },
+    title,
+    body,
+    data,
   };
 
   try {
@@ -159,6 +398,7 @@ export async function sendMissedCallPush({
 
 export async function sendNewMessagePush({
   expoPushToken,
+  fcmToken = "",
   senderId,
   senderName,
   senderAvatar,
@@ -172,7 +412,7 @@ export async function sendNewMessagePush({
   expiresAt,
   replyTo,
 }) {
-  if (!isValidExpoToken(expoPushToken)) return false;
+  if (!isValidFcmToken(fcmToken) && !isValidExpoToken(expoPushToken)) return false;
 
   const rawText = typeof text === "string" ? text.trim() : "";
   const isTruncated = rawText.length > 1200;
@@ -204,33 +444,43 @@ export async function sendNewMessagePush({
     }
   }
 
-  // WhatsApp-style high-priority data-only FCM push:
-  // Wakes ChatterFirebaseMessagingService even when the app is completely killed,
-  // stores the message directly onto device storage, ACKs double ticks (✓✓) to sender,
-  // and posts a native Android MessagingStyle notification.
+  const data = {
+    type: "new_message",
+    senderId: senderId?.toString() || "",
+    senderName: senderName || "New message",
+    senderAvatar: senderAvatar || "",
+    messageId: messageId?.toString() || "",
+    text: compactText,
+    previewBody,
+    ...(imageUrl ? { image: imageUrl } : {}),
+    hasImage: hasImage || Boolean(imageUrl) ? "true" : "false",
+    isSticker: isSticker ? "true" : "false",
+    ...(isTruncated ? { truncated: "true" } : {}),
+    ...(typeof seq === "number" && seq > 0 ? { seq: String(seq) } : {}),
+    createdAt: createdAt ? String(createdAt) : new Date().toISOString(),
+    ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
+    ...(replyJson ? { replyTo: replyJson } : {}),
+    sentAt: String(Date.now()),
+  };
+
+  if (isValidFcmToken(fcmToken)) {
+    const sentDirect = await postDirectFcm({
+      fcmToken,
+      data,
+      priority: "HIGH",
+      ttlSeconds: 60 * 60 * 24 * 7,
+    });
+    if (sentDirect) return true;
+  }
+
+  if (!isValidExpoToken(expoPushToken)) return false;
+
   const payload = {
     to: expoPushToken,
     priority: "high",
     ttl: 60 * 60 * 24 * 7,
     _contentAvailable: true,
-    data: {
-      type: "new_message",
-      senderId: senderId?.toString() || "",
-      senderName: senderName || "New message",
-      senderAvatar: senderAvatar || "",
-      messageId: messageId?.toString() || "",
-      text: compactText,
-      previewBody,
-      ...(imageUrl ? { image: imageUrl } : {}),
-      hasImage: hasImage || Boolean(imageUrl) ? "true" : "false",
-      isSticker: isSticker ? "true" : "false",
-      ...(isTruncated ? { truncated: "true" } : {}),
-      ...(typeof seq === "number" && seq > 0 ? { seq: String(seq) } : {}),
-      createdAt: createdAt ? String(createdAt) : new Date().toISOString(),
-      ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
-      ...(replyJson ? { replyTo: replyJson } : {}),
-      sentAt: String(Date.now()),
-    },
+    data,
   };
 
   try {
@@ -248,6 +498,7 @@ export async function sendNewMessagePush({
  */
 export async function sendVoiceMessagePush({
   expoPushToken,
+  fcmToken = "",
   senderId,
   senderName,
   senderAvatar,
@@ -258,30 +509,44 @@ export async function sendVoiceMessagePush({
   createdAt = "",
   expiresAt = "",
 }) {
-  if (!isValidExpoToken(expoPushToken)) return false;
+  if (!isValidFcmToken(fcmToken) && !isValidExpoToken(expoPushToken)) return false;
 
   const waveformCompact = Array.isArray(waveform)
     ? JSON.stringify(waveform.slice(0, 64))
     : "[]";
+
+  const data = {
+    type: "voice_message",
+    senderId: senderId?.toString() || "",
+    senderName: senderName || "Chatter User",
+    senderAvatar: senderAvatar || "",
+    messageId: messageId?.toString() || "",
+    durationMs: String(Math.max(0, Math.round(Number(durationMs) || 0))),
+    waveform: waveformCompact,
+    mimeType: mimeType || "audio/mp4",
+    createdAt: createdAt || new Date().toISOString(),
+    ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
+    sentAt: String(Date.now()),
+  };
+
+  if (isValidFcmToken(fcmToken)) {
+    const sentDirect = await postDirectFcm({
+      fcmToken,
+      data,
+      priority: "HIGH",
+      ttlSeconds: 60 * 60 * 24 * 3,
+    });
+    if (sentDirect) return true;
+  }
+
+  if (!isValidExpoToken(expoPushToken)) return false;
 
   const payload = {
     to: expoPushToken,
     priority: "high",
     ttl: 60 * 60 * 24 * 3, // Match 3-day cloud retention
     _contentAvailable: true,
-    data: {
-      type: "voice_message",
-      senderId: senderId?.toString() || "",
-      senderName: senderName || "Chatter User",
-      senderAvatar: senderAvatar || "",
-      messageId: messageId?.toString() || "",
-      durationMs: String(Math.max(0, Math.round(Number(durationMs) || 0))),
-      waveform: waveformCompact,
-      mimeType: mimeType || "audio/mp4",
-      createdAt: createdAt || new Date().toISOString(),
-      ...(expiresAt ? { expiresAt: String(expiresAt) } : {}),
-      sentAt: String(Date.now()),
-    },
+    data,
   };
 
   try {

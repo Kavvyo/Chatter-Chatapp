@@ -18,6 +18,7 @@ import {
   getCachedAuthUser,
   setCachedAuthUser,
 } from '../lib/cache';
+import { isChatterForegroundVisible } from './usePrivacyStore';
 
 export interface AuthUser {
   _id: string;
@@ -81,6 +82,22 @@ let appStateSubscription: ReturnType<typeof AppState.addEventListener> | null = 
 let heartbeatWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 let consecutiveHeartbeatFailures = 0;
+let lastPrewarmedLiveKitHost = '';
+
+function prewarmLiveKitDnsOnce(livekitUrl?: string) {
+  if (!livekitUrl || typeof livekitUrl !== 'string') return;
+  const trimmed = livekitUrl.trim();
+  if (!trimmed) return;
+  const httpUrl = trimmed
+    .replace(/^wss:\/\//i, 'https://')
+    .replace(/^ws:\/\//i, 'http://')
+    .replace(/\/+$/, '');
+  if (!httpUrl.startsWith('http') || lastPrewarmedLiveKitHost === httpUrl) return;
+  lastPrewarmedLiveKitHost = httpUrl;
+  fetch(httpUrl, { method: 'HEAD' }).catch(() => {
+    lastPrewarmedLiveKitHost = '';
+  });
+}
 
 function clearSocketTimers() {
   if (heartbeatWatchdogTimer) {
@@ -113,7 +130,9 @@ function syncChatStateOnActiveOrConnect() {
     chatState.flushPendingVoices();
     if (chatState.selectedUser?._id) {
       chatState.getMessages(chatState.selectedUser._id);
-      chatState.markMessageAsRead(chatState.selectedUser._id);
+      if (isChatterForegroundVisible()) {
+        chatState.markMessageAsRead(chatState.selectedUser._id);
+      }
     }
   } catch {
     // ignore
@@ -399,13 +418,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         cb({
           ...(jwtToken ? { token: jwtToken } : {}),
           platform: Platform.OS,
-          foreground: AppState.currentState === 'active',
+          foreground: isChatterForegroundVisible(),
         });
       },
       query: {
         userId: authUser._id,
         platform: Platform.OS,
-        foreground: AppState.currentState === 'active' ? 'true' : 'false',
+        foreground: isChatterForegroundVisible() ? 'true' : 'false',
       },
       // WebSocket-first handshake (~60ms 1-RTT connect instead of 400-700ms multi-RTT polling upgrade),
       // with automatic HTTP polling fallback + 2G-safe timeouts.
@@ -575,6 +594,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
     });
 
+    socket.on('serverConfig', (cfg: { livekitUrl?: string } | null) => {
+      if (cfg?.livekitUrl) {
+        prewarmLiveKitDnsOnce(cfg.livekitUrl);
+      }
+    });
+
     socket.on('connect', () => {
       consecutiveHeartbeatFailures = 0;
       if (disconnectGraceTimer) {
@@ -582,7 +607,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         disconnectGraceTimer = null;
       }
       set({ isSocketConnected: true });
-      socket.emit('appState', { foreground: AppState.currentState === 'active' });
+      socket.emit('appState', { foreground: isChatterForegroundVisible() });
       socket.emit('requestOnlineUsers');
       registerAndSyncPushToken().catch(() => {});
 
@@ -654,7 +679,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         } else {
           consecutiveHeartbeatFailures = 0;
           if (fullSync) {
-            activeSocket.emit('appState', { foreground: true });
+            activeSocket.emit('appState', { foreground: isChatterForegroundVisible() });
             activeSocket.emit('requestOnlineUsers');
             registerAndSyncPushToken().catch(() => {});
             syncChatStateOnActiveOrConnect();
@@ -680,7 +705,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
         const activeSocket = get().socket;
         if (activeSocket?.connected) {
-          activeSocket.emit('appState', { foreground: isForeground });
+          activeSocket.emit('appState', { foreground: isChatterForegroundVisible(nextState) });
         }
 
         if (!wasBackground || !isForeground) return;

@@ -425,12 +425,13 @@ export const sendMessages = async (req, res) => {
 
                 if (!targetHasForegroundMobile && req.user) {
                     User.findById(receiverId)
-                        .select("expoPushToken muteAllNotifications")
+                        .select("expoPushToken fcmToken muteAllNotifications")
                         .lean()
                         .then((target) => {
-                            if (target?.expoPushToken && !target?.muteAllNotifications) {
+                            if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
                                 sendNewMessagePush({
-                                    expoPushToken: target.expoPushToken,
+                                    expoPushToken: target.expoPushToken || "",
+                                    fcmToken: target.fcmToken || "",
                                     senderId,
                                     senderName: req.user.fullName || "New message",
                                     senderAvatar: req.user.profilePic || "",
@@ -503,12 +504,13 @@ export const sendStickerHttp = async (req, res) => {
 
         if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && req.user) {
             User.findById(targetId)
-                .select("expoPushToken muteAllNotifications")
+                .select("expoPushToken fcmToken muteAllNotifications")
                 .lean()
                 .then((target) => {
-                    if (target?.expoPushToken && !target?.muteAllNotifications) {
+                    if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
                         sendNewMessagePush({
-                            expoPushToken: target.expoPushToken,
+                            expoPushToken: target.expoPushToken || "",
+                            fcmToken: target.fcmToken || "",
                             senderId,
                             senderName: req.user.fullName || "New sticker",
                             senderAvatar: req.user.profilePic || "",
@@ -563,12 +565,13 @@ export const sendVoiceHttp = async (req, res) => {
 
         if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && req.user) {
             User.findById(targetId)
-                .select("expoPushToken muteAllNotifications")
+                .select("expoPushToken fcmToken muteAllNotifications")
                 .lean()
                 .then((target) => {
-                    if (target?.expoPushToken && !target?.muteAllNotifications) {
+                    if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
                         sendVoiceMessagePush({
-                            expoPushToken: target.expoPushToken,
+                            expoPushToken: target.expoPushToken || "",
+                            fcmToken: target.fcmToken || "",
                             senderId,
                             senderName: req.user.fullName || "New voice message",
                             senderAvatar: req.user.profilePic || "",
@@ -995,6 +998,16 @@ function toSummaryMessage(doc) {
         ...(doc.isVoice ? { isVoice: true } : {}),
         ...(doc.voiceDurationMs !== undefined ? { voiceDurationMs: Number(doc.voiceDurationMs) || 0 } : {}),
         ...(Array.isArray(doc.voiceWaveform) ? { voiceWaveform: doc.voiceWaveform } : {}),
+        ...(doc.callLog?.callType && doc.callLog?.status
+            ? {
+                  callLog: {
+                      callType: doc.callLog.callType === "voice" ? "voice" : "video",
+                      status: doc.callLog.status,
+                      durationSec: Math.max(0, Math.round(Number(doc.callLog.durationSec) || 0)),
+                      ...(doc.callLog.roomName ? { roomName: String(doc.callLog.roomName) } : {}),
+                  },
+              }
+            : {}),
         delivered: Boolean(doc.delivered),
         read: Boolean(doc.read),
         ...(doc.isEdited ? { isEdited: true } : {}),

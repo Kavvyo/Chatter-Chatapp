@@ -195,10 +195,15 @@ export const useAuthStore = create((set, get) => ({
             withCredentials: true,
             auth: {
                 platform: "web",
+                foreground: typeof document === "undefined" ? true : document.visibilityState === "visible",
             },
             query: {
                 userId: authUser._id,
                 platform: "web",
+                foreground:
+                    typeof document === "undefined" || document.visibilityState === "visible"
+                        ? "true"
+                        : "false",
             },
             transports: ["websocket", "polling"],
             timeout: 15000,
@@ -219,6 +224,9 @@ export const useAuthStore = create((set, get) => ({
                 webDisconnectGraceTimer = null;
             }
             set({ isSocketConnected: true });
+            socket.emit("appState", {
+                foreground: typeof document === "undefined" ? true : document.visibilityState === "visible",
+            });
             socket.emit("requestOnlineUsers");
             if (typeof socket.hasListeners === "function" && socket.hasListeners("newSticker")) {
                 socket.emit("syncPendingStickers");
@@ -381,7 +389,18 @@ export const useAuthStore = create((set, get) => ({
                 }, 1500);
             });
             document.addEventListener("visibilitychange", () => {
-                if (document.visibilityState === "visible") probeSocket();
+                const isVisible = document.visibilityState === "visible";
+                const activeSocket = get().socket;
+                if (activeSocket?.connected) {
+                    activeSocket.emit("appState", { foreground: isVisible });
+                }
+                if (isVisible) probeSocket();
+            });
+            window.addEventListener("pagehide", () => {
+                const activeSocket = get().socket;
+                if (activeSocket?.connected) {
+                    activeSocket.emit("appState", { foreground: false });
+                }
             });
         }
     },

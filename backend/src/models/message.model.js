@@ -60,6 +60,12 @@ const messageSchema = new mongoose.Schema(
             isVoice: { type: Boolean, default: false },
             voiceDurationMs: { type: Number, default: 0 },
         },
+        callLog: {
+            callType: { type: String, enum: ["voice", "video"] },
+            status: { type: String, enum: ["completed", "missed", "declined", "no_answer", "busy"] },
+            durationSec: { type: Number, default: 0 },
+            roomName: { type: String, default: null },
+        },
         expiresAt: {
             type: Date,
             default: null,

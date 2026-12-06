@@ -25,8 +25,11 @@ import {
   CornerUpLeft,
   Image as ImageIcon,
   Mic,
+  PhoneIncoming,
+  PhoneOutgoing,
   RotateCcw,
   Smile,
+  Video,
   X,
 } from 'lucide-react-native';
 import { Message, ReplyToSnapshot } from '../../store/useChatStore';
@@ -233,6 +236,7 @@ interface MessageBubbleProps {
   onReply?: (message: Message) => void;
   onPressReplyQuote?: (messageId: string) => void;
   onRetry?: (message: Message) => void;
+  onPressCallLog?: (callType: 'voice' | 'video') => void;
 }
 
 function formatTime(dateString: string) {
@@ -247,6 +251,24 @@ function formatShortDuration(ms?: number) {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+function formatCallLogDuration(durationSec?: number): string {
+  const total = Math.max(1, Math.round(Number(durationSec) || 0));
+  if (total < 60) {
+    return `${total} ${total === 1 ? 'sec' : 'secs'}`;
+  }
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return mins > 0
+      ? `${hrs} ${hrs === 1 ? 'hr' : 'hrs'} ${mins} ${mins === 1 ? 'min' : 'mins'}`
+      : `${hrs} ${hrs === 1 ? 'hr' : 'hrs'}`;
+  }
+  return secs > 0
+    ? `${mins} ${mins === 1 ? 'min' : 'mins'} ${secs} ${secs === 1 ? 'sec' : 'secs'}`
+    : `${mins} ${mins === 1 ? 'min' : 'mins'}`;
 }
 
 export function getReplyPreviewMeta(replyTo: ReplyToSnapshot): {
@@ -281,6 +303,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     onReply,
     onPressReplyQuote,
     onRetry,
+    onPressCallLog,
   }) => {
     const theme = useThemeStore((s) => s.theme);
     const [imageModalVisible, setImageModalVisible] = useState(false);
@@ -367,11 +390,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         onMoveShouldSetPanResponder: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
+          !messageRef.current.callLog &&
           Math.abs(g.dx) > 12 &&
           Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
         onMoveShouldSetPanResponderCapture: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
+          !messageRef.current.callLog &&
           Math.abs(g.dx) > 16 &&
           Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
         onPanResponderTerminationRequest: () => false,
@@ -766,6 +791,107 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             onPressReplyQuote={onPressReplyQuote}
             onLongPress={onLongPress ? triggerLongPress : undefined}
           />
+        ) : message.callLog ? (
+          (() => {
+            const cl = message.callLog;
+            const isVideoCall = cl.callType === 'video';
+            const isMissedOrFailed =
+              cl.status === 'missed' ||
+              cl.status === 'declined' ||
+              cl.status === 'no_answer' ||
+              cl.status === 'busy';
+            const isIncomingMissed =
+              !isSender && (cl.status === 'missed' || cl.status === 'no_answer');
+            const titleText = isIncomingMissed
+              ? isVideoCall
+                ? 'Missed video call'
+                : 'Missed call'
+              : isVideoCall
+              ? 'Video call'
+              : 'Voice call';
+            const subtitleText =
+              cl.status === 'completed'
+                ? formatCallLogDuration(cl.durationSec)
+                : cl.status === 'declined'
+                ? 'Declined'
+                : isSender
+                ? 'No answer'
+                : 'Tap to call back';
+
+            const iconColor = isMissedOrFailed
+              ? isSender || theme.isDark
+                ? '#f87171'
+                : '#dc2626'
+              : isSender
+              ? theme.primaryContent
+              : theme.baseContent;
+            const iconBadgeBg = isSender
+              ? 'rgba(255,255,255,0.16)'
+              : theme.isDark
+              ? 'rgba(255,255,255,0.11)'
+              : 'rgba(15,23,42,0.08)';
+            const innerCardBg = isSender
+              ? 'rgba(0,0,0,0.16)'
+              : theme.isDark
+              ? 'rgba(255,255,255,0.05)'
+              : 'rgba(15,23,42,0.045)';
+            const primaryTextColor = isSender ? theme.primaryContent : theme.baseContent;
+            const mutedTextColor = isSender ? theme.primaryContent + 'bf' : theme.baseContentMuted;
+            const timeTextColor = isSender ? theme.primaryContent + 'a6' : theme.baseContentMuted;
+
+            return (
+              <TouchableOpacity
+                activeOpacity={0.78}
+                onPress={() => onPressCallLog?.(isVideoCall ? 'video' : 'voice')}
+                onLongPress={triggerLongPress}
+                delayLongPress={320}
+                accessibilityRole="button"
+                accessibilityLabel={`${titleText}, ${subtitleText}, ${formattedTime}. Tap to call back`}
+                style={[
+                  styles.callLogBubble,
+                  !theme.isDark && styles.bubbleLightElevation,
+                  isSender
+                    ? [styles.senderBubble, { backgroundColor: theme.primary }]
+                    : [
+                        styles.receiverBubble,
+                        { backgroundColor: theme.isDark ? theme.neutral : theme.base200 },
+                      ],
+                  groupedCornerStyle,
+                ]}
+              >
+                <View style={[styles.callLogInnerCard, { backgroundColor: innerCardBg }]}>
+                  <View style={[styles.callLogIconBadge, { backgroundColor: iconBadgeBg }]}>
+                    {isVideoCall ? (
+                      <Video size={18} color={iconColor} strokeWidth={2.2} />
+                    ) : isSender ? (
+                      <PhoneOutgoing size={18} color={iconColor} strokeWidth={2.2} />
+                    ) : (
+                      <PhoneIncoming size={18} color={iconColor} strokeWidth={2.2} />
+                    )}
+                  </View>
+                  <View style={styles.callLogBody}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.callLogTitle, { color: primaryTextColor }]}
+                    >
+                      {titleText}
+                    </Text>
+                    <View style={styles.callLogSubRow}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.callLogSubtitle, { color: mutedTextColor }]}
+                      >
+                        {subtitleText}
+                      </Text>
+                      <Text style={[styles.callLogTime, { color: timeTextColor }]}>
+                        {formattedTime}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              </TouchableOpacity>
+            );
+          })()
         ) : (
           <Pressable
             onLongPress={triggerLongPress}
@@ -1003,6 +1129,9 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.message.stickerStatus === next.message.stickerStatus &&
     prev.message.voiceUri === next.message.voiceUri &&
     prev.message.voiceStatus === next.message.voiceStatus &&
+    prev.message.callLog?.status === next.message.callLog?.status &&
+    prev.message.callLog?.durationSec === next.message.callLog?.durationSec &&
+    prev.message.callLog?.callType === next.message.callLog?.callType &&
     prev.isSender === next.isSender &&
     prev.senderAvatar === next.senderAvatar &&
     prev.peerName === next.peerName &&
@@ -1012,7 +1141,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.onLongPress === next.onLongPress &&
     prev.onReply === next.onReply &&
     prev.onPressReplyQuote === next.onPressReplyQuote &&
-    prev.onRetry === next.onRetry
+    prev.onRetry === next.onRetry &&
+    prev.onPressCallLog === next.onPressCallLog
 );
 
 const styles = StyleSheet.create({
@@ -1305,5 +1435,53 @@ const styles = StyleSheet.create({
   stickerRetryText: {
     fontSize: 11,
     fontWeight: '600',
+  },
+  callLogBubble: {
+    minWidth: 232,
+    maxWidth: '78%',
+    borderRadius: 18,
+    padding: 6,
+  },
+  callLogInnerCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 13,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    gap: 11,
+  },
+  callLogIconBadge: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  callLogBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  callLogTitle: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    lineHeight: 19,
+  },
+  callLogSubRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginTop: 2,
+  },
+  callLogSubtitle: {
+    fontSize: 12.5,
+    lineHeight: 16,
+    flexShrink: 1,
+  },
+  callLogTime: {
+    fontSize: 11,
+    lineHeight: 14,
+    flexShrink: 0,
   },
 });

@@ -18,6 +18,7 @@ const NATIVE_KOTLIN_FILES = [
   'CallPushPackage.kt',
   'AppUpdaterModule.kt',
   'AppCloseCleanupService.kt',
+  'LowLatencyWebRtcConfig.kt',
 ];
 
 const FILE_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
@@ -355,6 +356,12 @@ module.exports = function withCallSupport(config) {
           '$1\n          add(CallPushPackage())'
         );
       }
+    }
+    if (!contents.includes('LowLatencyWebRtcConfig.apply(this)')) {
+      contents = contents.replace(
+        'ApplicationLifecycleDispatcher.onApplicationCreate(this)',
+        'ApplicationLifecycleDispatcher.onApplicationCreate(this)\n    LowLatencyWebRtcConfig.apply(this)'
+      );
     }
     cfg.modResults.contents = contents;
     return cfg;

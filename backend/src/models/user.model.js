@@ -32,6 +32,10 @@ const userSchema = new mongoose.Schema(
             type: String,
             default: "",
         },
+        fcmToken: {
+            type: String,
+            default: "",
+        },
         lastSeen: {
             type: Date,
             default: null,

@@ -3,6 +3,7 @@ import { Directory, File as ExpoFile, Paths } from 'expo-file-system';
 import { axiosInstance, getStoredAuthCookie } from '../lib/axios';
 import { API_URL } from '../lib/config';
 import { useAuthStore } from './useAuthStore';
+import { isChatterForegroundVisible } from './usePrivacyStore';
 import {
   clearAllChatDataCaches,
   getAllCachedMessagesByPeer,
@@ -79,6 +80,13 @@ export type MessageDeliveryStatus =
   | 'read'
   | 'failed';
 
+export interface CallLogInfo {
+  callType: 'voice' | 'video';
+  status: 'completed' | 'missed' | 'declined' | 'no_answer' | 'busy';
+  durationSec?: number;
+  roomName?: string | null;
+}
+
 export interface Message {
   _id: string;
   localId?: string;
@@ -90,6 +98,7 @@ export interface Message {
   image?: string;
   localImageUri?: string;
   replyTo?: ReplyToSnapshot | null;
+  callLog?: CallLogInfo | null;
   status?: MessageDeliveryStatus;
   errorMessage?: string;
   isSticker?: boolean;
@@ -1010,7 +1019,10 @@ async function ingestVoiceMessageIntoStore(
     clearTypingTimeout(peerId);
   }
 
-  if (selectedUser && selectedUser._id.toString() === peerId) {
+  const isViewingPeer = Boolean(selectedUser && selectedUser._id.toString() === peerId);
+  const isActivelyViewing = Boolean(isViewingPeer && isChatterForegroundVisible());
+
+  if (isActivelyViewing) {
     set((state) => ({
       messages: updatedList,
       messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
@@ -1034,6 +1046,7 @@ async function ingestVoiceMessageIntoStore(
     };
     if (myId) setCachedUnreadCounts(myId, nextUnread);
     set((state) => ({
+      ...(isViewingPeer ? { messages: updatedList } : {}),
       messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
       lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
       unreadCounts: nextUnread,
@@ -1601,7 +1614,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             prefetchImageUrls(incomingAll.map((m) => m.image));
           }
 
-          if (get().selectedUser?._id === peerId && delta.length > 0) {
+          if (get().selectedUser?._id === peerId && delta.length > 0 && isChatterForegroundVisible()) {
             const unreadIncoming = delta
               .filter((m) => m.senderId === peerId && !m.read)
               .map((m) => m._id);
@@ -1677,7 +1690,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (myId) setCachedMessages(myId, peerId, mergedInitial);
         prefetchImageUrls(fetched.map((m) => m.image));
 
-        if (get().selectedUser?._id === peerId) {
+        if (get().selectedUser?._id === peerId && isChatterForegroundVisible()) {
           const unreadIncoming = fetched
             .filter((m) => m.senderId === peerId && !m.read)
             .map((m) => m._id);
@@ -3283,7 +3296,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       setCachedMessages(myId, peerId, updatedList);
       const latestValid = getLatestValidMessage(updatedList);
       const isViewingPeer = Boolean(state.selectedUser && state.selectedUser._id.toString() === peerId);
-      isViewingPeerNow = isViewingPeer;
+      const isActivelyViewing = Boolean(isViewingPeer && isChatterForegroundVisible());
+      isViewingPeerNow = isActivelyViewing;
 
       const nextPeers =
         !state.conversationPeers[peerId] && payload.senderName
@@ -3301,7 +3315,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         setCachedConversationPeers(myId, nextPeers);
       }
 
-      if (isViewingPeer) {
+      if (isActivelyViewing) {
         return {
           messages: updatedList,
           messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
@@ -3317,6 +3331,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
         setCachedUnreadCounts(myId, nextUnread);
         return {
+          ...(isViewingPeer ? { messages: updatedList } : {}),
           messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
           lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
           conversationPeers: nextPeers,
@@ -3325,6 +3340,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       return {
+        ...(isViewingPeer ? { messages: updatedList } : {}),
         messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
         lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
         conversationPeers: nextPeers,
@@ -3572,8 +3588,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         const latestValid = getLatestValidMessage(updatedList);
         const isViewingPeer = Boolean(state.selectedUser && state.selectedUser._id.toString() === peerId);
+        const isActivelyViewing = Boolean(isViewingPeer && isChatterForegroundVisible());
 
-        if (isViewingPeer) {
+        if (isActivelyViewing) {
           return {
             messages: updatedList,
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
@@ -3589,7 +3606,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           };
         }
 
-        if (!isFromMe && !alreadyHadId) {
+        if (!isFromMe && !alreadyHadId && !newMessage.read) {
           wasNewUnread = true;
           const nextUnread = {
             ...state.unreadCounts,
@@ -3597,6 +3614,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           };
           if (myId) setCachedUnreadCounts(myId, nextUnread);
           return {
+            ...(isViewingPeer ? { messages: updatedList } : {}),
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
             lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
             unreadCounts: nextUnread,
@@ -3606,13 +3624,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
 
         return {
+          ...(isViewingPeer ? { messages: updatedList } : {}),
           messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
           lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId),
         };
       });
 
       const activeSelected = get().selectedUser;
-      if (activeSelected && activeSelected._id.toString() === peerId && !isFromMe && newMessage._id) {
+      if (
+        activeSelected &&
+        activeSelected._id.toString() === peerId &&
+        !isFromMe &&
+        !newMessage.read &&
+        newMessage._id &&
+        isChatterForegroundVisible()
+      ) {
         get().markMessageAsRead(activeSelected._id, [newMessage._id]);
       }
 
@@ -3953,6 +3979,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         const { selectedUser, unreadCounts } = get();
         const isViewing = Boolean(selectedUser && selectedUser._id.toString() === peerId);
+        const isActivelyViewing = Boolean(isViewing && isChatterForegroundVisible());
 
         const ackStickerReceipt = () => {
           if (isFromMe) return;
@@ -3962,7 +3989,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             stickerHash: incoming.stickerHash,
           });
           const activePeerId = get().selectedUser?._id?.toString();
-          if (activePeerId === peerId) {
+          if (activePeerId === peerId && isChatterForegroundVisible()) {
             get().markMessageAsRead(activePeerId, [incoming._id]);
           }
         };
@@ -3972,7 +3999,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           clearTypingTimeout(peerId);
         }
 
-        if (isViewing) {
+        if (isActivelyViewing) {
           set((state) => ({
             messages: updatedList,
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
@@ -3998,6 +4025,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           };
           if (myId) setCachedUnreadCounts(myId, nextUnread);
           set((state) => ({
+            ...(isViewing ? { messages: updatedList } : {}),
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
             lastMessageByUser: withUpdatedLastMessage(
               state.lastMessageByUser,
@@ -4011,6 +4039,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }));
         } else {
           set((state) => ({
+            ...(isViewing ? { messages: updatedList } : {}),
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
             lastMessageByUser: withUpdatedLastMessage(
               state.lastMessageByUser,
@@ -4587,6 +4616,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   markMessageAsRead: async (userId: string, messageIds?: string[]) => {
     if (!userId) return;
+    // Hard safety gate: NEVER send a blue "Seen" receipt or clear notifications while the app
+    // is in background, screen-locked, covered by BiometricLockOverlay, or disguised as Notes.
+    if (!isChatterForegroundVisible()) return;
     clearNativeChatNotifications(userId);
     const myId = useAuthStore.getState().authUser?._id;
     const existingList = get().messagesByUser[userId] || [];

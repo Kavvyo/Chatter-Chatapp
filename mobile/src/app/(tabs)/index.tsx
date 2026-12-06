@@ -25,9 +25,12 @@ import {
   Lock,
   MessageSquarePlus,
   Mic,
+  Phone,
+  PhoneMissed,
   Search,
   Sticker as StickerIcon,
   Users,
+  Video,
   X,
 } from 'lucide-react-native';
 import { formatVoiceDuration } from '../../lib/voiceMessages';
@@ -75,7 +78,22 @@ function formatConversationTime(iso?: string | null): string {
   return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
 }
 
-function getPreviewSummary(msg: Message): { kind: 'sticker' | 'photo' | 'voice' | 'text'; label: string } {
+function getPreviewSummary(
+  msg: Message,
+  myId?: string | null
+): { kind: 'sticker' | 'photo' | 'voice' | 'call_voice' | 'call_video' | 'call_missed' | 'text'; label: string } {
+  if (msg.callLog) {
+    const isVideo = msg.callLog.callType === 'video';
+    const isMine = Boolean(myId && msg.senderId === myId);
+    const isIncomingMissed = !isMine && (msg.callLog.status === 'missed' || msg.callLog.status === 'no_answer');
+    if (isIncomingMissed) {
+      return { kind: 'call_missed', label: isVideo ? 'Missed video call' : 'Missed call' };
+    }
+    return {
+      kind: isVideo ? 'call_video' : 'call_voice',
+      label: isVideo ? 'Video call' : 'Voice call',
+    };
+  }
   if (msg.isVoice) {
     const dur = msg.voiceDurationMs ? ` (${formatVoiceDuration(msg.voiceDurationMs)})` : '';
     return { kind: 'voice', label: `Voice message${dur}` };
@@ -384,7 +402,7 @@ export default function ChatsTab() {
     const isMine = Boolean(lastMessage && lastMessage.senderId === authUser?._id);
     const hasUnreadHighlight = unreadCount > 0 && !isMine;
     const previewColor = hasUnreadHighlight ? theme.baseContent : theme.baseContentMuted;
-    const preview = lastMessage ? getPreviewSummary(lastMessage) : null;
+    const preview = lastMessage ? getPreviewSummary(lastMessage, authUser?._id) : null;
     const timeLabel = lastMessage ? formatConversationTime(lastMessage.createdAt) : '';
 
     return (
@@ -445,7 +463,7 @@ export default function ChatsTab() {
                 </Text>
               ) : preview ? (
                 <>
-                  {isMine && lastMessage && renderOutgoingTick(lastMessage)}
+                  {isMine && lastMessage && !lastMessage.callLog && renderOutgoingTick(lastMessage)}
                   {preview.kind === 'photo' && (
                     <ImageIcon size={14} color={previewColor} style={styles.inlineIcon} />
                   )}
@@ -454,6 +472,15 @@ export default function ChatsTab() {
                   )}
                   {preview.kind === 'voice' && (
                     <Mic size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'call_voice' && (
+                    <Phone size={13} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'call_video' && (
+                    <Video size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'call_missed' && (
+                    <PhoneMissed size={13} color="#ef4444" style={styles.inlineIcon} />
                   )}
                   <Text
                     style={[

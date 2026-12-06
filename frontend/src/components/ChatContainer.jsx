@@ -11,15 +11,19 @@ import {
   CornerUpLeft,
   Mic,
   Pause,
+  PhoneIncoming,
+  PhoneOutgoing,
   Play,
   RotateCcw,
   Trash2,
+  Video,
   WifiOff,
   X,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { useChatStore } from "../store/useChatStore";
 import { useAuthStore } from "../store/useAuthStore";
+import { useCallStore } from "../store/useCallStore";
 import { useStickerStore } from "../store/useStickerStore";
 import { usePrivacyStore } from "../store/usePrivacyStore";
 import ChatHeader from "./ChatHeader";
@@ -328,6 +332,24 @@ const WebVoiceBubble = React.memo(function WebVoiceBubble({
   );
 });
 
+function formatCallLogDuration(durationSec) {
+  const total = Math.max(1, Math.round(Number(durationSec) || 0));
+  if (total < 60) {
+    return `${total} ${total === 1 ? "sec" : "secs"}`;
+  }
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return mins > 0
+      ? `${hrs} ${hrs === 1 ? "hr" : "hrs"} ${mins} ${mins === 1 ? "min" : "mins"}`
+      : `${hrs} ${hrs === 1 ? "hr" : "hrs"}`;
+  }
+  return secs > 0
+    ? `${mins} ${mins === 1 ? "min" : "mins"} ${secs} ${secs === 1 ? "sec" : "secs"}`
+    : `${mins} ${mins === 1 ? "min" : "mins"}`;
+}
+
 const ChatMessageRow = React.memo(function ChatMessageRow({
   message,
   isSender,
@@ -343,6 +365,7 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
   onRetry,
   onDelete,
   onImageLoad,
+  onCallBack,
 }) {
   const formattedTime = useMemo(
     () => formatMessageTime(message.createdAt),
@@ -506,6 +529,87 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
           replyPreviewText={replyPreviewText}
           onReply={onReply}
         />
+      ) : message.callLog ? (
+        (() => {
+          const cl = message.callLog;
+          const isVideoCall = cl.callType === "video";
+          const isMissedOrFailed =
+            cl.status === "missed" ||
+            cl.status === "declined" ||
+            cl.status === "no_answer" ||
+            cl.status === "busy";
+          const isIncomingMissed =
+            !isSender && (cl.status === "missed" || cl.status === "no_answer");
+          const titleText = isIncomingMissed
+            ? isVideoCall
+              ? "Missed video call"
+              : "Missed call"
+            : isVideoCall
+            ? "Video call"
+            : "Voice call";
+          const subtitleText =
+            cl.status === "completed"
+              ? formatCallLogDuration(cl.durationSec)
+              : cl.status === "declined"
+              ? "Declined"
+              : isSender
+              ? "No answer"
+              : "Tap to call back";
+
+          return (
+            <button
+              type="button"
+              onClick={() => onCallBack?.(isVideoCall ? "video" : "voice")}
+              className={`chat-bubble text-left min-w-[232px] max-w-[78%] p-1.5 shadow-sm transition-opacity hover:opacity-95 active:scale-[0.99] cursor-pointer ${
+                isSender
+                  ? "bg-primary text-primary-content rounded-[18px] rounded-br-md"
+                  : "bg-base-200 text-base-content rounded-[18px] rounded-bl-md"
+              }`}
+              title="Click to call back"
+            >
+              <div
+                className={`flex items-center gap-3 rounded-[13px] px-2.5 py-2 ${
+                  isSender ? "bg-black/15" : "bg-base-content/5"
+                }`}
+              >
+                <div
+                  className={`size-10 rounded-full flex items-center justify-center shrink-0 ${
+                    isSender ? "bg-white/15" : "bg-base-content/10"
+                  }`}
+                >
+                  {isVideoCall ? (
+                    <Video
+                      className={`size-[18px] ${
+                        isMissedOrFailed ? "text-error" : "text-current"
+                      }`}
+                    />
+                  ) : isSender ? (
+                    <PhoneOutgoing
+                      className={`size-[18px] ${
+                        isMissedOrFailed ? "text-error" : "text-current"
+                      }`}
+                    />
+                  ) : (
+                    <PhoneIncoming
+                      className={`size-[18px] ${
+                        isMissedOrFailed ? "text-error" : "text-current"
+                      }`}
+                    />
+                  )}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-semibold leading-tight truncate">
+                    {titleText}
+                  </div>
+                  <div className="flex items-baseline justify-between gap-3 mt-0.5">
+                    <span className="text-xs opacity-75 truncate">{subtitleText}</span>
+                    <span className="text-[11px] opacity-65 shrink-0">{formattedTime}</span>
+                  </div>
+                </div>
+              </div>
+            </button>
+          );
+        })()
       ) : (
         <div className={`flex items-center gap-1.5 max-w-[80%] ${isSender ? "flex-row-reverse" : "flex-row"}`}>
           <div
@@ -762,6 +866,14 @@ function ChatContainer() {
     isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
   }, []);
 
+  const handleCallBack = useCallback(
+    (callType) => {
+      if (!selectedUser) return;
+      useCallStore.getState().callUser(selectedUser, callType);
+    },
+    [selectedUser]
+  );
+
   const handleImageLoad = useCallback(() => {
     if (isNearBottomRef.current) {
       scrollToBottom("auto");
@@ -894,6 +1006,7 @@ function ChatContainer() {
                   onRetry={handleRetry}
                   onDelete={handleDelete}
                   onImageLoad={handleImageLoad}
+                  onCallBack={handleCallBack}
                 />
               );
             })

@@ -1,7 +1,7 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 
 export interface NativeCallActionPayload {
-  action: 'accept' | 'decline' | 'ring';
+  action: 'accept' | 'decline' | 'ring' | 'prewarm' | 'cancel_prewarm' | 'call_cancelled';
   callerId: string;
   callerName: string;
   callerAvatar: string;

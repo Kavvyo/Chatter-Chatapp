@@ -206,21 +206,35 @@ export const updateFullname = async(req, res) => {
 
 export const savePushToken = async (req, res) => {
     try {
-        const { expoPushToken } = req.body;
+        const { expoPushToken, fcmToken } = req.body || {};
         const userId = req.user._id;
-        const cleanToken = typeof expoPushToken === "string" ? expoPushToken.trim() : "";
+        const update = {};
 
-        if (
-            cleanToken &&
-            !cleanToken.startsWith("ExponentPushToken[") &&
-            !cleanToken.startsWith("ExpoPushToken[")
-        ) {
-            return res.status(400).json({ message: "Invalid Expo push token format" });
+        if (expoPushToken !== undefined) {
+            const cleanExpo = typeof expoPushToken === "string" ? expoPushToken.trim() : "";
+            if (
+                cleanExpo &&
+                !cleanExpo.startsWith("ExponentPushToken[") &&
+                !cleanExpo.startsWith("ExpoPushToken[")
+            ) {
+                return res.status(400).json({ message: "Invalid Expo push token format" });
+            }
+            update.expoPushToken = cleanExpo;
         }
 
-        await User.findByIdAndUpdate(userId, { expoPushToken: cleanToken });
-        invalidateCallTargetCache(userId);
-        invalidateAuthUserCache(userId);
+        if (fcmToken !== undefined) {
+            const cleanFcm = typeof fcmToken === "string" ? fcmToken.trim() : "";
+            if (cleanFcm && cleanFcm.length > 512) {
+                return res.status(400).json({ message: "Invalid FCM push token format" });
+            }
+            update.fcmToken = cleanFcm;
+        }
+
+        if (Object.keys(update).length > 0) {
+            await User.findByIdAndUpdate(userId, { $set: update });
+            invalidateCallTargetCache(userId);
+            invalidateAuthUserCache(userId);
+        }
         res.status(200).json({ ok: true });
     } catch (error) {
         console.log("Error in savePushToken", error.message);

@@ -29,6 +29,7 @@ import {
   type LocalTrack,
   type Participant,
   type RemoteParticipant,
+  type RemoteTrackPublication,
   type TrackPublication,
 } from 'livekit-client';
 import { VideoTrack } from '@livekit/react-native';
@@ -47,7 +48,7 @@ import {
 } from 'lucide-react-native';
 import { useCallStore, type BridgeCommand } from '../../store/useCallStore';
 import { useToastStore } from '../../store/useToastStore';
-import { isInSystemPictureInPicture } from '../../lib/callAudio';
+import { isInSystemPictureInPicture, RoundedVideoClipContainer } from '../../lib/callAudio';
 import {
   ensureLiveKitGlobals,
   isNativeLiveKitAvailable,
@@ -92,33 +93,37 @@ function mapConnectionQuality(q: ConnectionQuality): string {
 
 function createCallRoom(): Room {
   return new Room({
-    adaptiveStream: { pixelDensity: 'screen' },
-    dynacast: true,
+    // 1-to-1 single-stream calls don't need viewport-polling pause/resume or simulcast dynacast
+    adaptiveStream: false,
+    dynacast: false,
     stopLocalTrackOnUnpublish: true,
     audioCaptureDefaults: {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
+      channelCount: 1,
     },
     videoCaptureDefaults: {
       facingMode: 'user',
-      resolution: VideoPresets.h540.resolution,
+      resolution: VideoPresets.h360.resolution,
       frameRate: 24,
     },
     publishDefaults: {
       dtx: true,
-      red: true,
+      // Use pure Opus + built-in in-band FEC without RFC 2198 RED delayed-frame overhead
+      red: false,
       audioPreset: {
         maxBitrate: AudioPresets.speech.maxBitrate,
         priority: 'high',
       },
-      simulcast: true,
+      // 1-to-1 calls: single low-latency Constrained Baseline H.264 stream at 360p/500kbps
+      // prevents 4G cellular uplink bufferbloat while keeping crisp mobile video.
+      simulcast: false,
       videoCodec: 'h264',
-      backupCodec: true,
+      backupCodec: false,
       degradationPreference: 'maintain-framerate',
-      videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
       videoEncoding: {
-        maxBitrate: 900_000,
+        maxBitrate: 500_000,
         maxFramerate: 24,
         priority: 'low',
       },
@@ -135,7 +140,9 @@ const PIP_EDGE = 14;
 export const ActiveCallView = () => {
   const {
     callActive,
+    callAccepted,
     receivingCall,
+    preConnectCall,
     callType,
     callStatus,
     callDuration,
@@ -175,7 +182,9 @@ export const ActiveCallView = () => {
 
   const roomRef = useRef<Room | null>(null);
   const pendingTracksRef = useRef<LocalTrack[]>([]);
-  const prewarmedKeyRef = useRef<string | null>(null);
+  const preConnectedSessionRef = useRef<string | null>(null);
+  const preConnectPromiseRef = useRef<Promise<Room | null> | null>(null);
+  const preConnectCancelUnsubRef = useRef<(() => void) | null>(null);
   const connectedSessionRef = useRef<string | null>(null);
   const userInitiatedDisconnectRef = useRef(false);
   const micRecoveringRef = useRef(false);
@@ -222,7 +231,14 @@ export const ActiveCallView = () => {
     }
     const room = roomRef.current;
     roomRef.current = null;
-    prewarmedKeyRef.current = null;
+    try {
+      preConnectCancelUnsubRef.current?.();
+    } catch {
+      // ignore
+    }
+    preConnectCancelUnsubRef.current = null;
+    preConnectedSessionRef.current = null;
+    preConnectPromiseRef.current = null;
     connectedSessionRef.current = null;
     setRemoteVideoRef(null);
     setLocalVideoRef(null);
@@ -437,7 +453,8 @@ export const ActiveCallView = () => {
     [pan, setMinimized]
   );
 
-  const shouldKeepEngineAlive = Platform.OS !== 'web' && (callActive || receivingCall);
+  const shouldKeepEngineAlive =
+    Platform.OS !== 'web' && (callActive || receivingCall || Boolean(preConnectCall));
 
   // Register imperative native LiveKit command handler for mute, camera, flip & disconnect
   useEffect(() => {
@@ -476,7 +493,7 @@ export const ActiveCallView = () => {
               cmd.enabled
                 ? {
                     facingMode: currentFacing,
-                    resolution: VideoPresets.h540.resolution,
+                    resolution: VideoPresets.h360.resolution,
                     frameRate: 24,
                   }
                 : undefined
@@ -497,12 +514,12 @@ export const ActiveCallView = () => {
             camTrack instanceof LocalVideoTrack
               ? camTrack.restartTrack({
                   facingMode: cmd.facingMode,
-                  resolution: VideoPresets.h540.resolution,
+                  resolution: VideoPresets.h360.resolution,
                   frameRate: 24,
                 })
               : room.localParticipant.setCameraEnabled(true, {
                   facingMode: cmd.facingMode,
-                  resolution: VideoPresets.h540.resolution,
+                  resolution: VideoPresets.h360.resolution,
                   frameRate: 24,
                 });
 
@@ -535,33 +552,85 @@ export const ActiveCallView = () => {
     };
   }, [shouldKeepEngineAlive, registerBridgeCommandHandler, syncRoomMedia, teardownRoom]);
 
-  // Pre-warm LiveKit DNS, TLS & signaling socket while phone rings so Accept connects instantly
+  // Signal RingRTC-style silent pre-connect WHILE RINGING:
+  // Completes DNS, TLS, LiveKit Cloud region selection, WebSocket Join, SDP, 4G CGNAT ICE/TURN,
+  // and full DTLS/SRTP encryption handshake BEFORE the user taps Answer!
+  // Privacy & audio safety: autoSubscribe is FALSE (zero caller audio leaks) and mic/camera are NOT opened.
   useEffect(() => {
-    if (
-      Platform.OS === 'web' ||
-      callActive ||
-      !receivingCall ||
-      !preparedUrl ||
-      !preparedToken ||
-      !isNativeLiveKitAvailable()
-    ) {
+    if (Platform.OS === 'web' || callActive || !isNativeLiveKitAvailable()) {
+      return;
+    }
+
+    const preTarget =
+      receivingCall && roomName && preparedUrl && preparedToken
+        ? { roomName, url: preparedUrl, token: preparedToken }
+        : preConnectCall?.roomName && preConnectCall.url && preConnectCall.token
+        ? { roomName: preConnectCall.roomName, url: preConnectCall.url, token: preConnectCall.token }
+        : null;
+
+    if (!preTarget) return;
+
+    const preSessionKey = `${preTarget.roomName}:${preTarget.token}`;
+    if (preConnectedSessionRef.current === preSessionKey && roomRef.current) {
       return;
     }
 
     ensureLiveKitGlobals();
-    const key = `${preparedUrl}:${preparedToken}`;
-    if (prewarmedKeyRef.current === key && roomRef.current) {
+    if (roomRef.current && preConnectedSessionRef.current !== preSessionKey) {
+      teardownRoom();
+    }
+
+    const room = createCallRoom();
+    roomRef.current = room;
+    preConnectedSessionRef.current = preSessionKey;
+    userInitiatedDisconnectRef.current = false;
+
+    // 3rd instant cancel channel: if caller leaves the LiveKit room while callee is still ringing
+    // (before tapping Answer), LiveKit notifies us in ~50ms even if Socket.IO/FCM were delayed!
+    const onPreConnectCallerLeft = () => {
+      if (roomRef.current !== room) return;
+      const live = useCallStore.getState();
+      if (!live.callActive && room.remoteParticipants.size === 0) {
+        live.handleRemoteCallCancelled(preTarget.roomName);
+      }
+    };
+    room.on(RoomEvent.ParticipantDisconnected, onPreConnectCallerLeft);
+    preConnectCancelUnsubRef.current = () => {
+      room.off(RoomEvent.ParticipantDisconnected, onPreConnectCallerLeft);
+    };
+
+    const connectPromise = room
+      .connect(preTarget.url, preTarget.token, {
+        autoSubscribe: false,
+        rtcConfig: {
+          iceCandidatePoolSize: 6,
+        },
+      })
+      .then(() => (roomRef.current === room ? room : null))
+      .catch(() => null);
+
+    preConnectPromiseRef.current = connectPromise;
+  }, [callActive, receivingCall, preConnectCall, roomName, preparedUrl, preparedToken, teardownRoom]);
+
+  // Instant caller promotion: when callee was silently pre-connected while ringing,
+  // the exact millisecond `callAccepted` arrives (~60ms), Caller transitions straight to 00:00!
+  useEffect(() => {
+    if (Platform.OS === 'web' || !callActive || !callAccepted || callStatus === 'connected') {
       return;
     }
+    const room = roomRef.current;
+    if (!room || room.state !== ConnectionState.Connected) return;
+    const firstRemote = Array.from(room.remoteParticipants.values())[0];
+    if (!firstRemote) return;
+    syncRoomMedia(room);
+    handleBridgeEvent({
+      type: 'PARTICIPANT_CONNECTED',
+      identity: firstRemote.identity,
+      name: firstRemote.name,
+    });
+  }, [callActive, callAccepted, callStatus, syncRoomMedia, handleBridgeEvent]);
 
-    if (!roomRef.current) {
-      roomRef.current = createCallRoom();
-    }
-    prewarmedKeyRef.current = key;
-    roomRef.current.prepareConnection(preparedUrl, preparedToken).catch(() => {});
-  }, [callActive, receivingCall, preparedUrl, preparedToken]);
-
-  // Connect native LiveKit room & publish local tracks once callActive + credentials are ready
+  // Connect (or instantly promote pre-connected) native LiveKit room & publish local tracks
   useEffect(() => {
     if (
       Platform.OS === 'web' ||
@@ -587,15 +656,22 @@ export const ActiveCallView = () => {
     connectedSessionRef.current = sessionKey;
     userInitiatedDisconnectRef.current = false;
 
-    const canReusePrewarmed =
-      roomRef.current &&
-      prewarmedKeyRef.current === `${preparedUrl}:${preparedToken}` &&
-      roomRef.current.state === ConnectionState.Disconnected;
+    const canPromotePreConnected =
+      Boolean(roomRef.current) && preConnectedSessionRef.current === sessionKey;
 
     let room: Room;
-    if (canReusePrewarmed && roomRef.current) {
+    let inFlightPreConnect: Promise<Room | null> | null = null;
+    if (canPromotePreConnected && roomRef.current) {
       room = roomRef.current;
-      room.removeAllListeners();
+      inFlightPreConnect = preConnectPromiseRef.current;
+      try {
+        preConnectCancelUnsubRef.current?.();
+      } catch {
+        // ignore
+      }
+      preConnectCancelUnsubRef.current = null;
+      // Do NOT call room.removeAllListeners() on an active/in-flight promoted room:
+      // livekit-client registers internal once(RoomEvent.Connected/Disconnected) hooks during connect().
     } else {
       teardownRoom();
       connectedSessionRef.current = sessionKey;
@@ -605,18 +681,27 @@ export const ActiveCallView = () => {
     }
 
     let cancelled = false;
-    let localAudioSettled = useCallStore.getState().isMicMuted;
-    let remoteMediaReady = false;
     let connectedNotified = false;
-    let mutedFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let emptyRoomWatchdog: ReturnType<typeof setTimeout> | null = null;
+
+    const clearEmptyRoomWatchdog = () => {
+      if (emptyRoomWatchdog) {
+        clearTimeout(emptyRoomWatchdog);
+        emptyRoomWatchdog = null;
+      }
+    };
 
     const notifyConnectedOnce = (identity: string, name?: string) => {
       if (connectedNotified || cancelled || roomRef.current !== room) return;
-      connectedNotified = true;
-      if (mutedFallbackTimer) {
-        clearTimeout(mutedFallbackTimer);
-        mutedFallbackTimer = null;
+      const liveStore = useCallStore.getState();
+      // Caller must NEVER mark connected while callee is only silently pre-connected (ringing)!
+      if (liveStore.isCaller && !liveStore.callAccepted) return;
+      clearEmptyRoomWatchdog();
+      if (liveStore.callStatus === 'connected') {
+        connectedNotified = true;
+        return;
       }
+      connectedNotified = true;
       handleBridgeEvent({
         type: 'PARTICIPANT_CONNECTED',
         identity,
@@ -624,26 +709,34 @@ export const ActiveCallView = () => {
       });
     };
 
-    const checkMediaReady = () => {
-      if (connectedNotified || cancelled || roomRef.current !== room) return;
-      const firstRemote = Array.from(room.remoteParticipants.values())[0];
-      if (!firstRemote) return;
-
-      if (remoteMediaReady || localAudioSettled) {
-        notifyConnectedOnce(firstRemote.identity, firstRemote.name);
-        return;
-      }
-      if (!mutedFallbackTimer) {
-        mutedFallbackTimer = setTimeout(() => {
-          const remoteNow = Array.from(room.remoteParticipants.values())[0];
-          if (remoteNow && !connectedNotified && !cancelled && roomRef.current === room) {
-            notifyConnectedOnce(remoteNow.identity, remoteNow.name);
+    const subscribeAllRemoteTracks = () => {
+      if (!useCallStore.getState().callActive) return;
+      for (const remote of room.remoteParticipants.values()) {
+        for (const pub of remote.trackPublications.values()) {
+          const remotePub = pub as RemoteTrackPublication;
+          if (!remotePub.isSubscribed && !remotePub.isDesired && typeof remotePub.setSubscribed === 'function') {
+            try {
+              remotePub.setSubscribed(true);
+            } catch {
+              // ignore
+            }
           }
-        }, 180);
+        }
       }
     };
 
+    const checkMediaReady = () => {
+      if (connectedNotified || cancelled || roomRef.current !== room) return;
+      const liveStore = useCallStore.getState();
+      if (liveStore.isCaller && !liveStore.callAccepted) return;
+      const firstRemote = Array.from(room.remoteParticipants.values())[0];
+      if (!firstRemote) return;
+      // Peer is connected in the live SFU room and call is accepted -> transition to 00:00 immediately!
+      notifyConnectedOnce(firstRemote.identity, firstRemote.name);
+    };
+
     const onParticipantConnected = () => {
+      subscribeAllRemoteTracks();
       syncRoomMedia(room);
       checkMediaReady();
     };
@@ -651,6 +744,12 @@ export const ActiveCallView = () => {
     const onParticipantDisconnected = (participant: RemoteParticipant) => {
       syncRoomMedia(room);
       if (room.remoteParticipants.size === 0) {
+        const liveStore = useCallStore.getState();
+        // If a pre-connected callee disconnects before accepting (decline / multi-device),
+        // let socket 'callRejected' handle the decline toast rather than ending prematurely.
+        if (liveStore.isCaller && !liveStore.callAccepted) {
+          return;
+        }
         handleBridgeEvent({
           type: 'PARTICIPANT_DISCONNECTED',
           identity: participant.identity,
@@ -659,16 +758,28 @@ export const ActiveCallView = () => {
     };
 
     const onDisconnected = () => {
-      if (mutedFallbackTimer) {
-        clearTimeout(mutedFallbackTimer);
-        mutedFallbackTimer = null;
-      }
       if (userInitiatedDisconnectRef.current) return;
       handleBridgeEvent({ type: 'ROOM_DISCONNECTED' });
     };
 
+    const onTrackPublished = (publication: TrackPublication) => {
+      const remotePub = publication as RemoteTrackPublication;
+      if (
+        useCallStore.getState().callActive &&
+        !remotePub.isSubscribed &&
+        !remotePub.isDesired &&
+        typeof remotePub.setSubscribed === 'function'
+      ) {
+        try {
+          remotePub.setSubscribed(true);
+        } catch {
+          // ignore
+        }
+      }
+      syncRoomMedia(room);
+    };
+
     const onTrackSubscribed = () => {
-      remoteMediaReady = true;
       syncRoomMedia(room);
       checkMediaReady();
     };
@@ -703,6 +814,7 @@ export const ActiveCallView = () => {
 
     const onReconnected = () => {
       handleBridgeEvent({ type: 'RECONNECTED' });
+      subscribeAllRemoteTracks();
       syncRoomMedia(room);
       recoverLocalMicrophone(room, 'room_reconnected').catch(() => {});
       setLiveKitSpeakerphoneOn(useCallStore.getState().isSpeakerOn).catch(() => {});
@@ -714,7 +826,7 @@ export const ActiveCallView = () => {
       .on(RoomEvent.Disconnected, onDisconnected)
       .on(RoomEvent.TrackSubscribed, onTrackSubscribed)
       .on(RoomEvent.TrackUnsubscribed, onMediaChanged)
-      .on(RoomEvent.TrackPublished, onMediaChanged)
+      .on(RoomEvent.TrackPublished, onTrackPublished)
       .on(RoomEvent.TrackUnpublished, onMediaChanged)
       .on(RoomEvent.LocalTrackPublished, onMediaChanged)
       .on(RoomEvent.LocalTrackUnpublished, onLocalTrackUnpublished)
@@ -731,44 +843,73 @@ export const ActiveCallView = () => {
         const wantInitialCamera = latest.callType === 'video' && !latest.isCameraOff;
         cameraBootstrappingRef.current = wantInitialCamera;
 
-        // Ensure communication AudioSession is warming in parallel WITHOUT blocking room.connect/publishTrack
-        startLiveKitCallAudio(
-          latest.isSpeakerOn,
-          latest.callType === 'voice' && !latest.isSpeakerOn && !latest.isMinimized && !latest.isSystemPip
-        ).catch(() => {});
+        // 1. Prime Android AudioSession FIRST (bounded to 120ms) so AudioManager enters
+        // MODE_IN_COMMUNICATION cleanly before AudioRecord opens — prevents AudioFlinger lock stall!
+        const audioSessionReady = Promise.race([
+          startLiveKitCallAudio(
+            latest.isSpeakerOn,
+            latest.callType === 'voice' && !latest.isSpeakerOn && !latest.isMinimized && !latest.isSystemPip
+          ).catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 120)),
+        ]);
 
-        // Capture mic & camera CONCURRENTLY with LiveKit WARP ICE/DTLS connect
-        // so tracks publish at 0ms the instant room.connect() finishes (zero serial hardware stall!).
+        // 2. Ensure LiveKit room is connected (0ms if pre-connected while ringing!)
+        const ensureRoomConnected = (async () => {
+          const isConnectedNow = () => (room.state as ConnectionState) === ConnectionState.Connected;
+          if (isConnectedNow()) {
+            return;
+          }
+          if (inFlightPreConnect) {
+            await inFlightPreConnect.catch(() => null);
+            if (cancelled || roomRef.current !== room) return;
+            if (isConnectedNow()) {
+              return;
+            }
+          }
+          await room.connect(preparedUrl, preparedToken, {
+            autoSubscribe: true,
+            rtcConfig: {
+              iceCandidatePoolSize: 6,
+            },
+          });
+        })();
+
+        // 3. Start mic + camera capture immediately once AudioSession settles (parallel with network!)
         const micCapturePromise: Promise<LocalAudioTrack | null> = latest.isMicMuted
           ? Promise.resolve(null)
-          : createLocalTracks({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-              },
-              video: false,
-            })
-              .then((tracks) => {
-                const audioTrack =
-                  (tracks.find((t) => t.kind === Track.Kind.Audio) as LocalAudioTrack | undefined) || null;
-                if (audioTrack) {
-                  if (cancelled || roomRef.current !== room) {
-                    audioTrack.stop();
-                    return null;
-                  }
-                  pendingTracksRef.current.push(audioTrack);
-                }
-                return audioTrack;
-              })
-              .catch(() => null);
+          : audioSessionReady.then(() =>
+              cancelled || roomRef.current !== room
+                ? null
+                : createLocalTracks({
+                    audio: {
+                      echoCancellation: true,
+                      noiseSuppression: true,
+                      autoGainControl: true,
+                      channelCount: 1,
+                    },
+                    video: false,
+                  })
+                    .then((tracks) => {
+                      const audioTrack =
+                        (tracks.find((t) => t.kind === Track.Kind.Audio) as LocalAudioTrack | undefined) || null;
+                      if (audioTrack) {
+                        if (cancelled || roomRef.current !== room) {
+                          audioTrack.stop();
+                          return null;
+                        }
+                        pendingTracksRef.current.push(audioTrack);
+                      }
+                      return audioTrack;
+                    })
+                    .catch(() => null)
+            );
 
         const camCapturePromise: Promise<LocalVideoTrack | null> = wantInitialCamera
           ? createLocalTracks({
               audio: false,
               video: {
                 facingMode: latest.facingMode,
-                resolution: VideoPresets.h540.resolution,
+                resolution: VideoPresets.h360.resolution,
                 frameRate: 24,
               },
             })
@@ -787,48 +928,56 @@ export const ActiveCallView = () => {
               .catch(() => null)
           : Promise.resolve(null);
 
-        const [, micTrack] = await Promise.all([
-          room.connect(preparedUrl, preparedToken, {
-            autoSubscribe: true,
-            rtcConfig: {
-              iceCandidatePoolSize: 6,
-            },
-          }),
-          micCapturePromise,
-        ]);
+        // Wait ONLY for the network room (0ms if pre-connected!), NEVER block remote audio subscription on mic capture!
+        await ensureRoomConnected;
 
         if (cancelled || roomRef.current !== room) {
           cameraBootstrappingRef.current = false;
-          if (micTrack) micTrack.stop();
+          micCapturePromise.then((t) => t?.stop()).catch(() => {});
+          camCapturePromise.then((t) => t?.stop()).catch(() => {});
           return;
         }
 
         handleBridgeEvent({ type: 'CONNECTED' });
 
-        // Check immediately if caller is already in the room with live tracks so timer starts at 0ms
-        for (const remote of room.remoteParticipants.values()) {
-          for (const pub of remote.trackPublications.values()) {
-            if (pub.isSubscribed && pub.track) {
-              remoteMediaReady = true;
-              break;
-            }
-          }
-          if (remoteMediaReady) break;
-        }
+        // Immediately subscribe to caller's already-published tracks (crucial for promoted autoSubscribe:false room!)
+        subscribeAllRemoteTracks();
+
         if (room.remoteParticipants.size > 0) {
           syncRoomMedia(room);
           checkMediaReady();
+        } else if (!useCallStore.getState().isCaller) {
+          // Callee joined LiveKit room but caller is NOT in it (already hung up right before Accept).
+          // Give caller 4.5s grace in case caller is still reconnecting, else cleanly end the dead call.
+          clearEmptyRoomWatchdog();
+          emptyRoomWatchdog = setTimeout(() => {
+            if (cancelled || roomRef.current !== room) return;
+            const live = useCallStore.getState();
+            if (
+              live.callActive &&
+              !live.isCaller &&
+              live.callStatus !== 'connected' &&
+              room.remoteParticipants.size === 0
+            ) {
+              useToastStore.getState().showToast('Call ended', 'info');
+              live.leaveCall(false);
+            }
+          }, 4500);
         }
 
-        // Publish pre-captured microphone track AND camera track IN PARALLEL (eliminates serial 2nd SDP RTT!)
-        const micPublishPromise = (async () => {
+        // Publish pre-captured microphone track first with highest priority
+        const micPublishPromise = micCapturePromise.then(async (micTrack) => {
+          if (cancelled || roomRef.current !== room) {
+            if (micTrack) micTrack.stop();
+            return;
+          }
           const postConnectState = useCallStore.getState();
           if (!postConnectState.isMicMuted) {
             if (micTrack) {
               await room.localParticipant.publishTrack(micTrack, {
                 source: Track.Source.Microphone,
                 dtx: true,
-                red: true,
+                red: false,
                 audioPreset: {
                   maxBitrate: AudioPresets.speech.maxBitrate,
                   priority: 'high',
@@ -846,12 +995,11 @@ export const ActiveCallView = () => {
             micTrack.stop();
             pendingTracksRef.current = pendingTracksRef.current.filter((t) => t !== micTrack);
           }
-          localAudioSettled = true;
           if (!cancelled && roomRef.current === room) {
             syncRoomMedia(room);
             checkMediaReady();
           }
-        })();
+        });
 
         if (wantInitialCamera) {
           camCapturePromise
@@ -865,13 +1013,12 @@ export const ActiveCallView = () => {
                 if (camTrack) {
                   await room.localParticipant.publishTrack(camTrack, {
                     source: Track.Source.Camera,
-                    simulcast: true,
+                    simulcast: false,
                     videoCodec: 'h264',
-                    backupCodec: true,
+                    backupCodec: false,
                     degradationPreference: 'maintain-framerate',
-                    videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
                     videoEncoding: {
-                      maxBitrate: 900_000,
+                      maxBitrate: 500_000,
                       maxFramerate: 24,
                       priority: 'low',
                     },
@@ -880,7 +1027,7 @@ export const ActiveCallView = () => {
                 } else {
                   await room.localParticipant.setCameraEnabled(true, {
                     facingMode: camState.facingMode,
-                    resolution: VideoPresets.h540.resolution,
+                    resolution: VideoPresets.h360.resolution,
                     frameRate: 24,
                   });
                 }
@@ -916,10 +1063,23 @@ export const ActiveCallView = () => {
 
     return () => {
       cancelled = true;
-      if (mutedFallbackTimer) {
-        clearTimeout(mutedFallbackTimer);
-        mutedFallbackTimer = null;
-      }
+      clearEmptyRoomWatchdog();
+      room
+        .off(RoomEvent.ParticipantConnected, onParticipantConnected)
+        .off(RoomEvent.ParticipantDisconnected, onParticipantDisconnected)
+        .off(RoomEvent.Disconnected, onDisconnected)
+        .off(RoomEvent.TrackSubscribed, onTrackSubscribed)
+        .off(RoomEvent.TrackUnsubscribed, onMediaChanged)
+        .off(RoomEvent.TrackPublished, onTrackPublished)
+        .off(RoomEvent.TrackUnpublished, onMediaChanged)
+        .off(RoomEvent.LocalTrackPublished, onMediaChanged)
+        .off(RoomEvent.LocalTrackUnpublished, onLocalTrackUnpublished)
+        .off(RoomEvent.TrackMuted, onMediaChanged)
+        .off(RoomEvent.TrackUnmuted, onMediaChanged)
+        .off(RoomEvent.TrackStreamStateChanged, onMediaChanged)
+        .off(RoomEvent.ConnectionQualityChanged, onConnectionQualityChanged)
+        .off(RoomEvent.Reconnecting, onReconnecting)
+        .off(RoomEvent.Reconnected, onReconnected);
     };
   }, [
     callActive,
@@ -1146,13 +1306,18 @@ export const ActiveCallView = () => {
             }
           }}
         >
-          <VideoTrack
-            trackRef={mainTrackRef}
+          <RoundedVideoClipContainer
+            cornerRadius={isInAppMinimized ? (isVoice ? 32.5 : 16.5) : 0}
             style={styles.videoFill}
-            objectFit="cover"
-            zOrder={isInAppMinimized ? 1 : 0}
-            mirror={mainIsLocal && facingMode === 'user'}
-          />
+          >
+            <VideoTrack
+              trackRef={mainTrackRef}
+              style={styles.videoFill}
+              objectFit="cover"
+              zOrder={isInAppMinimized ? 1 : 0}
+              mirror={mainIsLocal && facingMode === 'user'}
+            />
+          </RoundedVideoClipContainer>
         </Pressable>
       )}
 
@@ -1166,13 +1331,15 @@ export const ActiveCallView = () => {
             { bottom: showControls ? 132 : 34 },
           ]}
         >
-          <VideoTrack
-            trackRef={cornerTrackRef}
-            style={styles.videoFill}
-            objectFit="cover"
-            zOrder={1}
-            mirror={cornerIsLocal && facingMode === 'user'}
-          />
+          <RoundedVideoClipContainer cornerRadius={14.5} style={styles.videoFill}>
+            <VideoTrack
+              trackRef={cornerTrackRef}
+              style={styles.videoFill}
+              objectFit="cover"
+              zOrder={1}
+              mirror={cornerIsLocal && facingMode === 'user'}
+            />
+          </RoundedVideoClipContainer>
         </TouchableOpacity>
       )}
 

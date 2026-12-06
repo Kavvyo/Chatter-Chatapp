@@ -154,15 +154,29 @@ export async function registerAndSyncPushToken(force = false): Promise<string | 
         Constants.expoConfig?.extra?.eas?.projectId ||
         Constants.easConfig?.projectId;
 
-      if (!projectId) return null;
+      const [expoRes, deviceRes] = await Promise.allSettled([
+        projectId ? Notifications.getExpoPushTokenAsync({ projectId }) : Promise.resolve(null),
+        Platform.OS === 'android' ? Notifications.getDevicePushTokenAsync() : Promise.resolve(null),
+      ]);
 
-      const tokenRes = await Notifications.getExpoPushTokenAsync({ projectId });
-      const expoPushToken = tokenRes.data;
+      const expoPushToken =
+        expoRes.status === 'fulfilled' && expoRes.value?.data
+          ? String(expoRes.value.data)
+          : '';
+      const fcmToken =
+        deviceRes.status === 'fulfilled' &&
+        deviceRes.value?.type === 'android' &&
+        typeof deviceRes.value?.data === 'string'
+          ? deviceRes.value.data.trim()
+          : '';
 
-      if (expoPushToken) {
-        await axiosInstance.put('/auth/push-token', { expoPushToken });
-        lastSyncedPushToken = expoPushToken;
-        return expoPushToken;
+      if (expoPushToken || fcmToken) {
+        const body: { expoPushToken?: string; fcmToken?: string } = {};
+        if (expoPushToken) body.expoPushToken = expoPushToken;
+        if (fcmToken) body.fcmToken = fcmToken;
+        await axiosInstance.put('/auth/push-token', body);
+        lastSyncedPushToken = fcmToken || expoPushToken;
+        return lastSyncedPushToken;
       }
     } catch (err) {
       console.warn('[Notifications] Push registration skipped:', err);
@@ -185,7 +199,7 @@ export async function clearSyncedPushToken() {
   lastSyncedPushToken = null;
   if (Platform.OS === 'web') return;
   try {
-    await axiosInstance.put('/auth/push-token', { expoPushToken: '' });
+    await axiosInstance.put('/auth/push-token', { expoPushToken: '', fcmToken: '' });
   } catch {
     // Ignore on logout failure
   }

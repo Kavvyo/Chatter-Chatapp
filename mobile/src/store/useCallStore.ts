@@ -77,11 +77,19 @@ function showPermissionAlert(perm: CallPermissionResult, actionLabel: string) {
   );
 }
 
+export interface PreConnectCallInfo {
+  roomName: string;
+  url: string;
+  token: string;
+  callType: 'voice' | 'video';
+}
+
 interface CallState {
   roomName: string | null;
   preparedToken: string | null;
   preparedUrl: string | null;
   pendingSignalToken: string | null;
+  preConnectCall: PreConnectCallInfo | null;
   remoteHasVideo: boolean;
   remoteVideoMuted: boolean;
   remoteAudioMuted: boolean;
@@ -126,6 +134,9 @@ interface CallState {
     urlOverride?: string | null
   ) => Promise<{ token: string; url: string } | null>;
   callUser: (userToCall: CallTargetUser, type?: 'voice' | 'video') => Promise<void>;
+  prewarmIncomingCall: (data: any) => void;
+  clearPreConnectCall: (roomName?: string | null) => void;
+  handleRemoteCallCancelled: (roomName?: string | null) => void;
   receivePushCall: (data: any, autoAccept?: boolean) => Promise<void>;
   answerCall: () => Promise<void>;
   rejectCall: (callerIdOverride?: string | null) => void;
@@ -145,11 +156,27 @@ const grantedCallPermCache = {
   video: false,
 };
 
+let preConnectExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function warmCallPermissionCache(callType: 'voice' | 'video') {
+  if (Platform.OS !== 'android') return;
+  if (grantedCallPermCache[callType]) return;
+  hasCallPermissions(callType)
+    .then((granted) => {
+      if (granted) {
+        grantedCallPermCache.voice = true;
+        if (callType === 'video') grantedCallPermCache.video = true;
+      }
+    })
+    .catch(() => {});
+}
+
 export const useCallStore = create<CallState>((set, get) => ({
   roomName: null,
   preparedToken: null,
   preparedUrl: null,
   pendingSignalToken: null,
+  preConnectCall: null,
   remoteHasVideo: false,
   remoteVideoMuted: false,
   remoteAudioMuted: false,
@@ -204,6 +231,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
       case 'PARTICIPANT_CONNECTED': {
         if (!get().callActive) return;
+        if (get().callStatus === 'connected') return;
         stopCallSounds();
         const {
           callTimeoutId,
@@ -405,8 +433,13 @@ export const useCallStore = create<CallState>((set, get) => ({
         playRingtone();
       }
 
+      const incomingType: 'voice' | 'video' =
+        data.callType === 'voice' || data.callType === 'audio' ? 'voice' : 'video';
+      warmCallPermissionCache(incomingType);
+
       set({
         receivingCall: true,
+        preConnectCall: null,
         roomName: data.roomName,
         preparedToken: data.token || null,
         preparedUrl: data.url || null,
@@ -414,7 +447,7 @@ export const useCallStore = create<CallState>((set, get) => ({
         caller: data.from,
         callerName: data.name || 'Incoming Caller',
         callerAvatar: data.avatar || '',
-        callType: data.callType || 'video',
+        callType: incomingType,
         targetUser: {
           _id: data.from,
           fullName: data.name || 'Incoming Caller',
@@ -452,9 +485,20 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
     });
 
-    socket.on('callEnded', () => {
-      const { callActive, receivingCall } = get();
+    socket.on('callEnded', (data?: any) => {
+      const { callActive, receivingCall, preConnectCall, roomName } = get();
+      const endedRoom = data?.roomName ? String(data.roomName) : null;
+      // Ignore stale callEnded meant for a different previous room if we're already in a new call
+      if (endedRoom && roomName && endedRoom !== roomName) {
+        if (preConnectCall?.roomName === endedRoom) {
+          get().clearPreConnectCall(endedRoom);
+        }
+        return;
+      }
       dismissIncomingCallNotifications();
+      if (preConnectCall) {
+        get().clearPreConnectCall();
+      }
       if (!callActive && !receivingCall) return;
       stopCallSounds();
       get().leaveCall(false);
@@ -463,6 +507,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     socket.on('callRejected', () => {
       dismissIncomingCallNotifications();
+      get().clearPreConnectCall();
       stopCallSounds();
       get().leaveCall(false);
       useToastStore.getState().showToast('Call was declined', 'info');
@@ -482,11 +527,15 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     socket.on('callHandledElsewhere', () => {
       dismissIncomingCallNotifications();
-      const { receivingCall, callActive } = get();
+      const { receivingCall, callActive, preConnectCall } = get();
+      if (preConnectCall) {
+        get().clearPreConnectCall();
+      }
       if (receivingCall && !callActive) {
         stopCallSounds();
         set({
           receivingCall: false,
+          preConnectCall: null,
           roomName: null,
           preparedToken: null,
           preparedUrl: null,
@@ -700,18 +749,110 @@ export const useCallStore = create<CallState>((set, get) => ({
     set({ callTimeoutId: timeoutId });
   },
 
+  prewarmIncomingCall: (data) => {
+    if (!data?.roomName || !data?.token || !data?.url) return;
+    if (get().callActive) return;
+    if (data.sentAt && Date.now() - Number(data.sentAt) > 90_000) return;
+
+    const incomingType: 'voice' | 'video' =
+      data.callType === 'voice' || data.callType === 'audio' ? 'voice' : 'video';
+    warmCallPermissionCache(incomingType);
+
+    if (preConnectExpiryTimer) {
+      clearTimeout(preConnectExpiryTimer);
+      preConnectExpiryTimer = null;
+    }
+    const targetRoom = String(data.roomName);
+    preConnectExpiryTimer = setTimeout(() => {
+      preConnectExpiryTimer = null;
+      if (get().preConnectCall?.roomName === targetRoom && !get().callActive) {
+        set({ preConnectCall: null });
+      }
+    }, 55_000);
+
+    set({
+      preConnectCall: {
+        roomName: targetRoom,
+        url: String(data.url),
+        token: String(data.token),
+        callType: incomingType,
+      },
+    });
+  },
+
+  clearPreConnectCall: (roomName) => {
+    const cur = get().preConnectCall;
+    if (!cur) return;
+    if (roomName && cur.roomName !== roomName) return;
+    if (preConnectExpiryTimer) {
+      clearTimeout(preConnectExpiryTimer);
+      preConnectExpiryTimer = null;
+    }
+    set({ preConnectCall: null });
+  },
+
+  handleRemoteCallCancelled: (cancelledRoomName) => {
+    const { callActive, isCaller, callStatus, receivingCall, roomName, preConnectCall } = get();
+    dismissIncomingCallNotifications();
+
+    if (preConnectCall && (!cancelledRoomName || preConnectCall.roomName === cancelledRoomName)) {
+      get().clearPreConnectCall(cancelledRoomName);
+    }
+
+    // If callee is still ringing (foreground modal or background pre-connect), dismiss cleanly
+    if (receivingCall && !callActive) {
+      if (!cancelledRoomName || !roomName || roomName === cancelledRoomName) {
+        stopCallSounds();
+        if (preConnectExpiryTimer) {
+          clearTimeout(preConnectExpiryTimer);
+          preConnectExpiryTimer = null;
+        }
+        set({
+          receivingCall: false,
+          preConnectCall: null,
+          roomName: null,
+          preparedToken: null,
+          preparedUrl: null,
+          pendingSignalToken: null,
+          caller: null,
+          callerName: '',
+          callerAvatar: '',
+          targetUser: null,
+          callStatus: 'idle',
+        });
+      }
+      return;
+    }
+
+    // If callee tapped Answer right as caller hung up and is still stuck on "Connecting...", exit cleanly
+    if (
+      callActive &&
+      !isCaller &&
+      callStatus !== 'connected' &&
+      (!cancelledRoomName || !roomName || roomName === cancelledRoomName)
+    ) {
+      stopCallSounds();
+      get().leaveCall(false);
+      useToastStore.getState().showToast('Call ended', 'info');
+    }
+  },
+
   receivePushCall: async (data, autoAccept = false) => {
     if (!data?.roomName || !data?.from) return;
 
     // Ignore stale unaccepted call pushes older than 90s; never drop an explicit user accept action
     if (!autoAccept && data.sentAt && Date.now() - Number(data.sentAt) > 90_000) {
       dismissIncomingCallNotifications();
+      get().clearPreConnectCall(data.roomName);
       useToastStore.getState().showToast('Missed call from ' + (data.name || 'User'), 'info');
       return;
     }
 
-    const { callActive, roomName } = get();
+    const { callActive, receivingCall, roomName } = get();
     if (callActive && roomName === data.roomName) {
+      return;
+    }
+    if (!autoAccept && receivingCall && roomName === data.roomName) {
       return;
     }
 
@@ -726,8 +867,17 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
     }
 
+    const incomingType: 'voice' | 'video' =
+      data.callType === 'voice' || data.callType === 'audio' ? 'voice' : 'video';
+    if (!autoAccept) {
+      warmCallPermissionCache(incomingType);
+    }
+
     set({
       receivingCall: !autoAccept,
+      // When autoAccept is true, keep preConnectCall alive until answerCall() atomically sets
+      // callActive: true — otherwise shouldKeepEngineAlive would flash false and tear down the pre-connected room!
+      preConnectCall: autoAccept ? get().preConnectCall : null,
       roomName: data.roomName,
       preparedToken: data.token || null,
       preparedUrl: data.url || null,
@@ -735,7 +885,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       caller: data.from,
       callerName: data.name || 'Incoming Caller',
       callerAvatar: data.avatar || '',
-      callType: data.callType || 'video',
+      callType: incomingType,
       targetUser: {
         _id: data.from,
         fullName: data.name || 'Incoming Caller',
@@ -781,6 +931,11 @@ export const useCallStore = create<CallState>((set, get) => ({
             roomName,
             ...(pendingSignalToken ? { signalToken: pendingSignalToken } : {}),
           })
+          .then((res) => {
+            if (res?.data?.ended && get().roomName === roomName) {
+              get().handleRemoteCallCancelled(roomName);
+            }
+          })
           .catch(() => {});
       }
       if (socket) {
@@ -817,6 +972,11 @@ export const useCallStore = create<CallState>((set, get) => ({
 
       const perm = await requestCallPermissions(callType);
       if (!perm.granted) {
+        if (preConnectExpiryTimer) {
+          clearTimeout(preConnectExpiryTimer);
+          preConnectExpiryTimer = null;
+        }
+        set({ preConnectCall: null, receivingCall: false, callStatus: 'idle' });
         showPermissionAlert(perm, `join this ${callType} call`);
         return;
       }
@@ -840,13 +1000,33 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     startLiveKitCallAudio(initialSpeaker, callType === 'voice' && !initialSpeaker).catch(() => {});
 
+    if (preConnectExpiryTimer) {
+      clearTimeout(preConnectExpiryTimer);
+      preConnectExpiryTimer = null;
+    }
+
+    const prevTimeout = get().callTimeoutId;
+    if (prevTimeout) clearTimeout(prevTimeout);
+
+    // Callee connect watchdog: if caller already hung up / never appears in the LiveKit room,
+    // never leave callee stuck on "Connecting..." forever.
+    const calleeConnectWatchdog = setTimeout(() => {
+      const live = get();
+      if (live.callActive && !live.isCaller && live.roomName === roomName && live.callStatus !== 'connected') {
+        useToastStore.getState().showToast('Call ended', 'info');
+        live.leaveCall(false);
+      }
+    }, 10_000);
+
     set({
       callAccepted: true,
       callActive: true,
       receivingCall: false,
+      preConnectCall: null,
       callStatus: 'connecting',
       callDuration: 0,
       callConnectedAtMs: null,
+      callTimeoutId: calleeConnectWatchdog,
       isCaller: false,
       isMicMuted: false,
       isCameraOff: callType === 'voice',
@@ -896,8 +1076,14 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
     }
 
+    if (preConnectExpiryTimer) {
+      clearTimeout(preConnectExpiryTimer);
+      preConnectExpiryTimer = null;
+    }
+
     set({
       receivingCall: false,
+      preConnectCall: null,
       roomName: null,
       preparedToken: null,
       preparedUrl: null,
@@ -913,6 +1099,9 @@ export const useCallStore = create<CallState>((set, get) => ({
   leaveCall: (emitEvent = true) => {
     const {
       caller,
+      roomName,
+      callDuration,
+      callConnectedAtMs,
       callActive,
       receivingCall,
       callTimeoutId,
@@ -963,7 +1152,19 @@ export const useCallStore = create<CallState>((set, get) => ({
     }
 
     if (emitEvent && callActive && socket && caller) {
-      socket.emit('endCall', { to: caller });
+      const exactDurationSec = callConnectedAtMs
+        ? Math.max(1, Math.round((Date.now() - callConnectedAtMs) / 1000))
+        : callDuration;
+      socket.emit('endCall', {
+        to: caller,
+        ...(roomName ? { roomName } : {}),
+        ...(exactDurationSec > 0 ? { durationSec: exactDurationSec } : {}),
+      });
+    }
+
+    if (preConnectExpiryTimer) {
+      clearTimeout(preConnectExpiryTimer);
+      preConnectExpiryTimer = null;
     }
 
     set({
@@ -971,6 +1172,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       preparedToken: null,
       preparedUrl: null,
       pendingSignalToken: null,
+      preConnectCall: null,
       remoteHasVideo: false,
       remoteVideoMuted: false,
       remoteAudioMuted: false,

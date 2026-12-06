@@ -55,6 +55,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -126,6 +127,7 @@ object CallPushBridge {
   const val EXTRA_CALL_SIGNAL_TOKEN = "chatter_call_signal_token"
 
   private val pendingActions = ConcurrentLinkedQueue<NativeCallActionPayload>()
+  private val recentlyCancelledCallIds = ConcurrentHashMap<String, Long>()
   private val activeListeners = AtomicInteger(0)
   private val networkExecutor = Executors.newCachedThreadPool()
 
@@ -800,6 +802,7 @@ object CallPushBridge {
     val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
     if (signalToken.isBlank() && authCookie.isBlank()) return
 
+    val appCtx = context.applicationContext
     networkExecutor.execute {
       try {
         val conn = (URL("$apiUrl/livekit/signal").openConnection() as HttpURLConnection).apply {
@@ -821,8 +824,83 @@ object CallPushBridge {
         OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
           writer.write(body)
         }
-        conn.responseCode
+        val statusCode = conn.responseCode
+        if (statusCode in 200..299 && (action == "ringing" || action == "accept")) {
+          val respText = try {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+          } catch (_: Throwable) {
+            ""
+          }
+          if (respText.isNotEmpty()) {
+            val respJson = try {
+              JSONObject(respText)
+            } catch (_: Throwable) {
+              null
+            }
+            if (respJson?.optBoolean("ended", false) == true) {
+              dismissIncomingCall(appCtx, callId.ifBlank { null }, markCancelled = true)
+              emitIncomingCallToJs(
+                NativeCallActionPayload(
+                  action = "call_cancelled",
+                  callerId = callerId,
+                  callerName = "",
+                  callerAvatar = "",
+                  callType = "video",
+                  callId = callId,
+                )
+              )
+            }
+          }
+        }
         conn.disconnect()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  /**
+   * Pre-warms LiveKit Cloud DNS, 4G radio RRC state, TLS session cache, and regional edge routing
+   * right when an incoming_call FCM push arrives (even when the app process is killed/cold).
+   */
+  fun prewarmLiveKitEndpoint(livekitUrl: String, token: String) {
+    val raw = livekitUrl.trim()
+    if (raw.isEmpty()) return
+    networkExecutor.execute {
+      try {
+        val httpBase = when {
+          raw.startsWith("wss://", ignoreCase = true) -> "https://" + raw.substring(6)
+          raw.startsWith("ws://", ignoreCase = true) -> "http://" + raw.substring(5)
+          raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true) -> raw
+          else -> "https://$raw"
+        }.trimEnd('/')
+
+        val parsed = URL(httpBase)
+        // 1. Warm base LiveKit host DNS + TLS socket pool
+        try {
+          val headConn = (URL(httpBase).openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            connectTimeout = 3500
+            readTimeout = 3500
+          }
+          headConn.responseCode
+          headConn.disconnect()
+        } catch (_: Throwable) {
+        }
+
+        // 2. If LiveKit Cloud, also warm regional routing config endpoint
+        if (parsed.host.endsWith(".livekit.cloud", ignoreCase = true) && token.isNotBlank()) {
+          try {
+            val regConn = (URL("$httpBase/settings/regions").openConnection() as HttpURLConnection).apply {
+              requestMethod = "GET"
+              connectTimeout = 3500
+              readTimeout = 3500
+              setRequestProperty("Authorization", "Bearer $token")
+            }
+            regConn.responseCode
+            regConn.disconnect()
+          } catch (_: Throwable) {
+          }
+        }
       } catch (_: Throwable) {
       }
     }
@@ -979,6 +1057,31 @@ object CallPushBridge {
     }
   }
 
+  fun markCallCancelled(callId: String?) {
+    val clean = callId?.trim().orEmpty()
+    if (clean.isEmpty()) return
+    val now = System.currentTimeMillis()
+    recentlyCancelledCallIds[clean] = now
+    if (recentlyCancelledCallIds.size > 40) {
+      val cutoff = now - 90_000L
+      val it = recentlyCancelledCallIds.entries.iterator()
+      while (it.hasNext()) {
+        if (it.next().value < cutoff) it.remove()
+      }
+    }
+  }
+
+  fun isCallCancelled(callId: String?): Boolean {
+    val clean = callId?.trim().orEmpty()
+    if (clean.isEmpty()) return false
+    val ts = recentlyCancelledCallIds[clean] ?: return false
+    if (System.currentTimeMillis() - ts > 90_000L) {
+      recentlyCancelledCallIds.remove(clean)
+      return false
+    }
+    return true
+  }
+
   fun showIncomingCall(
     context: Context,
     callerId: String,
@@ -997,6 +1100,7 @@ object CallPushBridge {
     val resolvedType = if (callType == "audio" || callType == "voice") "voice" else "video"
     val resolvedName = callerName.ifBlank { "Incoming Caller" }
     val resolvedCallId = callId.ifBlank { callerId }
+    if (isCallCancelled(resolvedCallId) || isCallCancelled(callId)) return
     val now = System.currentTimeMillis()
 
     if (resolvedCallId == lastShownCallId && now - lastShownAtMs < 15_000L) {
@@ -1246,7 +1350,11 @@ object CallPushBridge {
     }
   }
 
-  fun dismissIncomingCall(context: Context, callId: String? = null) {
+  fun dismissIncomingCall(context: Context, callId: String? = null, markCancelled: Boolean = false) {
+    if (markCancelled && !callId.isNullOrBlank()) {
+      markCallCancelled(callId)
+      pendingActions.removeAll { it.callId == callId }
+    }
     val activeId = activeIncomingCallId
     if (!callId.isNullOrBlank() && !activeId.isNullOrBlank() && callId != activeId) {
       return
@@ -1329,7 +1437,11 @@ object CallPushBridge {
     val signalToken = intent.getStringExtra(EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
 
     intent.removeExtra(EXTRA_CALL_ACTION)
+    val alreadyCancelled = action == "accept" && isCallCancelled(callId)
     dismissIncomingCall(context, callId.ifEmpty { null })
+    if (alreadyCancelled) {
+      return
+    }
 
     // Immediately notify caller over HTTP on accept so caller stops ringing at ~60ms even during cold app launch
     if (action == "accept") {

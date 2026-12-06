@@ -1,5 +1,6 @@
-import { Platform } from 'react-native';
-import { requireOptionalNativeModule } from 'expo-modules-core';
+import React from 'react';
+import { Platform, View, type ViewProps } from 'react-native';
+import { requireNativeViewManager, requireOptionalNativeModule } from 'expo-modules-core';
 
 interface NativeCallAudioModule {
   startCallAudio(speakerOn: boolean, proximityEnabled: boolean): boolean;
@@ -54,6 +55,46 @@ const CallAudioNative: NativeCallAudioModule | null =
 
 /** True when running in a compiled APK/Dev Client with native audio routing & proximity lock. */
 export const isNativeCallAudioAvailable = Boolean(CallAudioNative);
+
+export interface RoundedVideoClipProps extends ViewProps {
+  cornerRadius: number;
+  children?: React.ReactNode;
+}
+
+const NativeRoundedVideoClipView: React.ComponentType<RoundedVideoClipProps> | null = (() => {
+  if (Platform.OS !== 'android' || !CallAudioNative) return null;
+  try {
+    return requireNativeViewManager<RoundedVideoClipProps>('CallAudio', 'RoundedVideoClipView');
+  } catch {
+    return null;
+  }
+})();
+
+export function RoundedVideoClipContainer({
+  cornerRadius,
+  style,
+  children,
+  ...rest
+}: RoundedVideoClipProps) {
+  if (NativeRoundedVideoClipView) {
+    return React.createElement(
+      NativeRoundedVideoClipView,
+      { cornerRadius, style, ...rest },
+      children
+    );
+  }
+  return React.createElement(
+    View,
+    {
+      style: [
+        style,
+        cornerRadius > 0 ? { borderRadius: cornerRadius, overflow: 'hidden' as const } : undefined,
+      ],
+      ...rest,
+    },
+    children
+  );
+}
 
 export function startCallAudio(speakerOn: boolean, proximityEnabled: boolean) {
   try {

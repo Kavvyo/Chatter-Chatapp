@@ -15,6 +15,7 @@ import android.hardware.SensorManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -66,6 +67,9 @@ class CallAudioModule : Module() {
   private val ringHandler = Handler(Looper.getMainLooper())
   private var ringbackRunnable: Runnable? = null
   private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+  private var proximityAudioDeviceCallback: AudioDeviceCallback? = null
+  @Volatile
+  private var desiredProximityEnabled: Boolean = false
   @Volatile
   private var desiredSpeakerOn: Boolean = false
   @Volatile
@@ -378,6 +382,13 @@ class CallAudioModule : Module() {
       stopVoicePlaybackInternal()
       cleanupCallAudio(immediate = true)
     }
+
+    View(RoundedVideoClipView::class) {
+      Name("RoundedVideoClipView")
+      Prop("cornerRadius") { view: RoundedVideoClipView, radius: Float ->
+        view.setCornerRadiusDp(radius)
+      }
+    }
   }
 
   private fun isDeviceKeyguardSecure(): Boolean {
@@ -665,31 +676,119 @@ class CallAudioModule : Module() {
     }
   }
 
-  private fun updateProximityLock(enabled: Boolean) {
+  private fun isExternalHeadsetOrEarphone(device: AudioDeviceInfo): Boolean {
+    return when (device.type) {
+      AudioDeviceInfo.TYPE_WIRED_HEADSET,
+      AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+      AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+      AudioDeviceInfo.TYPE_USB_DEVICE -> true
+      else -> {
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+          device.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+          (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            device.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+          (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+              device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+      }
+    }
+  }
+
+  private fun hasExternalAudioOutputConnected(audioManager: AudioManager): Boolean {
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        if (outputs.any { isExternalHeadsetOrEarphone(it) }) {
+          return true
+        }
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val comm = audioManager.communicationDevice
+        if (comm != null && isExternalHeadsetOrEarphone(comm)) {
+          return true
+        }
+      }
+      @Suppress("DEPRECATION")
+      audioManager.isWiredHeadsetOn || audioManager.isBluetoothScoOn || audioManager.isBluetoothA2dpOn
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun registerProximityAudioDeviceCallback() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    if (proximityAudioDeviceCallback != null) return
     try {
-      val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-      if (enabled) {
-        if (!powerManager.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
-          return
+      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      val cb = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+          syncProximityLockForCurrentAudioRoute()
         }
-        if (proximityWakeLock == null) {
-          proximityWakeLock = powerManager.newWakeLock(
-            PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
-            "Chatter:CallProximity"
-          ).apply {
-            setReferenceCounted(false)
-          }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+          syncProximityLockForCurrentAudioRoute()
         }
-        proximityWakeLock?.let { lock ->
-          if (!lock.isHeld) {
-            // 2-hour max failsafe timeout
-            lock.acquire(2 * 60 * 60 * 1000L)
-          }
-        }
-      } else {
+      }
+      proximityAudioDeviceCallback = cb
+      audioManager.registerAudioDeviceCallback(cb, ringHandler)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterProximityAudioDeviceCallback() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    val cb = proximityAudioDeviceCallback ?: return
+    proximityAudioDeviceCallback = null
+    try {
+      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      audioManager.unregisterAudioDeviceCallback(cb)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun syncProximityLockForCurrentAudioRoute() {
+    try {
+      if (!desiredProximityEnabled) {
         releaseProximityLock()
+        return
+      }
+      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      // Never turn off screen via proximity sensor when wired, USB-C, or Bluetooth earphones are connected!
+      if (hasExternalAudioOutputConnected(audioManager)) {
+        releaseProximityLock()
+        return
+      }
+      val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+      if (!powerManager.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+        return
+      }
+      if (proximityWakeLock == null) {
+        proximityWakeLock = powerManager.newWakeLock(
+          PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+          "Chatter:CallProximity"
+        ).apply {
+          setReferenceCounted(false)
+        }
+      }
+      proximityWakeLock?.let { lock ->
+        if (!lock.isHeld) {
+          // 2-hour max failsafe timeout
+          lock.acquire(2 * 60 * 60 * 1000L)
+        }
       }
     } catch (_: Exception) {
+    }
+  }
+
+  private fun updateProximityLock(enabled: Boolean) {
+    desiredProximityEnabled = enabled
+    if (enabled) {
+      registerProximityAudioDeviceCallback()
+      syncProximityLockForCurrentAudioRoute()
+    } else {
+      unregisterProximityAudioDeviceCallback()
+      releaseProximityLock()
     }
   }
 
@@ -982,7 +1081,9 @@ class CallAudioModule : Module() {
   private fun cleanupCallAudio(immediate: Boolean = false) {
     isAudioCallSessionActive = false
     desiredSpeakerOn = false
+    desiredProximityEnabled = false
     stopRingingInternal()
+    unregisterProximityAudioDeviceCallback()
     releaseProximityLock()
     cancelPendingAudioReset()
 
@@ -1172,7 +1273,15 @@ class CallAudioModule : Module() {
       val sensor = sm.getDefaultSensor(Sensor.TYPE_PROXIMITY) ?: return
       val listener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
-          val near = event.values.isNotEmpty() && event.values[0] < sensor.maximumRange && event.values[0] < 5f
+          val rawNear = event.values.isNotEmpty() && event.values[0] < sensor.maximumRange && event.values[0] < 5f
+          val audioManager = try {
+            context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+          } catch (_: Throwable) {
+            null
+          }
+          val hasEarphones = audioManager != null && hasExternalAudioOutputConnected(audioManager)
+          // Only switch voice playback to earpiece & turn off screen when NO wired/Bluetooth earphones are connected
+          val near = rawNear && !hasEarphones
           if (near != voiceEarpieceActive) {
             voiceEarpieceActive = near
             applyVoicePlaybackAudioRoute(near)

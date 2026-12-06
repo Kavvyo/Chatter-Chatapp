@@ -1632,7 +1632,7 @@ export const useChatStore = create((set, get) => ({
                 if (myId) saveCachedChatMessages(myId, peerId, merged);
 
                 const isViewingPeer = Boolean(state.selectedUser && state.selectedUser._id.toString() === peerId);
-                if (isViewingPeer && !isFromMe && isTabVisible) {
+                if (isViewingPeer && !isFromMe && !newMessage.read && isTabVisible) {
                     shouldMarkRead = true;
                 }
 
@@ -1643,7 +1643,7 @@ export const useChatStore = create((set, get) => ({
                     ? { ...state.typingActivityByUser, [peerId]: false }
                     : state.typingActivityByUser;
 
-                if (!isFromMe && !alreadyHad && (!isViewingPeer || !isTabVisible)) {
+                if (!isFromMe && !alreadyHad && !newMessage.read && (!isViewingPeer || !isTabVisible)) {
                     const currentCount = state.unreadCounts[peerId] || 0;
                     return {
                         messagesByUser: { ...state.messagesByUser, [peerId]: merged },
@@ -2387,6 +2387,7 @@ export const useChatStore = create((set, get) => ({
 
     markMessageAsRead: async (userId, messageIds) => {
         if (!userId) return;
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
         postCrossTabEvent("unreadCleared", { peerId: userId });
         const socket = useAuthStore.getState().socket;
         if (socket?.connected) {

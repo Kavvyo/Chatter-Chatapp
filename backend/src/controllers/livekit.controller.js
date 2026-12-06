@@ -94,14 +94,17 @@ export const handleNativeCallSignal = async (req, res) => {
       return res.status(400).json({ ok: false, message: "Missing caller or callee id" });
     }
 
-    handleCallSignalAction({
+    const result = handleCallSignalAction({
       callerId: resolvedCallerId,
       calleeId: resolvedCalleeId,
       roomName: resolvedRoomName,
       action,
     });
 
-    return res.status(200).json({ ok: true });
+    return res.status(200).json({
+      ok: Boolean(result?.ok),
+      ended: Boolean(result?.ended),
+    });
   } catch (error) {
     console.error("Error handling native call signal:", error?.message || error);
     return res.status(500).json({ ok: false, message: "Internal Server Error" });
