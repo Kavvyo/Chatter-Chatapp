@@ -261,5 +261,5 @@ class CallPushPackage : ReactPackage {
 
   override fun createViewManagers(
     reactContext: ReactApplicationContext,
-  ): List<ViewManager<in Nothing, in Nothing>> = emptyList()
+  ): List<ViewManager<*, *>> = listOf(ChatterTextureVideoViewManager())
 }

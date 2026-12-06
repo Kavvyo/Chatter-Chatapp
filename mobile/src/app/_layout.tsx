@@ -32,6 +32,7 @@ import {
   subscribeBackgroundVoiceDownloaded,
   subscribeNativeCallActions,
   subscribeNativeCallControls,
+  subscribeNativeCallHold,
   subscribeNativeIncomingCalls,
   subscribeOpenChatFromNotification,
 } from '../lib/callPush';
@@ -373,6 +374,9 @@ export default function RootLayout() {
         callStore.leaveCall(true);
       }
     });
+    const unsubHold = subscribeNativeCallHold((onHold) => {
+      useCallStore.getState().setLocalCallHold(onHold);
+    });
 
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
@@ -383,6 +387,7 @@ export default function RootLayout() {
       unsubNative();
       unsubIncoming();
       unsubControls();
+      unsubHold();
     };
   }, []);
 

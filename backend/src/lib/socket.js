@@ -289,13 +289,18 @@ function createCallSignalToken(callerId, calleeId, roomName) {
     }
 }
 
-export function dismissPendingCallPush(callerUid, calleeUid) {
+export function dismissPendingCallPush(callerUid, calleeUid, { notifyCancel = true } = {}) {
     if (!callerUid || !calleeUid) return null;
     const pushKey = `${callerUid.toString()}:${calleeUid.toString()}`;
     const pushedCall = pendingPushedCalls.get(pushKey);
     if (!pushedCall) return null;
     pendingPushedCalls.delete(pushKey);
-    sendCallCancelledPush(pushedCall);
+    // Only dispatch `call_cancelled` FCM when caller cancelled/timed out — NEVER when callee
+    // accepted/declined, otherwise the callee's own phone receives `call_cancelled` ~300ms later
+    // and kills the call they just answered!
+    if (notifyCancel) {
+        sendCallCancelledPush(pushedCall);
+    }
     return pushedCall;
 }
 
@@ -352,7 +357,7 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
         return { ok: true, ended: false };
     }
 
-    dismissPendingCallPush(cId, tId);
+    dismissPendingCallPush(cId, tId, { notifyCancel: false });
 
     if (action === "accept") {
         // Reject stale accept on an already-ended call so callee NEVER gets stuck on "Connecting..."!
@@ -1413,10 +1418,19 @@ io.on("connection", (socket) => {
         });
     });
 
+    socket.on("callHold", ({ to, roomName, onHold } = {}) => {
+        if (!to || !socket.userId) return;
+        socket.to(to.toString()).emit("callHold", {
+            from: socket.userId.toString(),
+            roomName: roomName || "",
+            onHold: Boolean(onHold),
+        });
+    });
+
     socket.on("answerCall", ({ to, roomName } = {}) => {
         const calleeId = socket.userId?.toString() || "";
         const callerId = to ? to.toString() : "";
-        dismissPendingCallPush(callerId, calleeId);
+        dismissPendingCallPush(callerId, calleeId, { notifyCancel: false });
 
         const matched = roomName
             ? { roomName, session: activeCallSessions.get(roomName) }
@@ -1449,7 +1463,7 @@ io.on("connection", (socket) => {
     socket.on("rejectCall", ({ to, roomName } = {}) => {
         const calleeId = socket.userId?.toString() || "";
         const callerId = to ? to.toString() : "";
-        dismissPendingCallPush(callerId, calleeId);
+        dismissPendingCallPush(callerId, calleeId, { notifyCancel: false });
         const matched = roomName
             ? { roomName, session: activeCallSessions.get(roomName) }
             : findSessionBetween(callerId, calleeId);
@@ -1479,7 +1493,7 @@ io.on("connection", (socket) => {
     socket.on("userBusy", ({ to, roomName } = {}) => {
         const calleeId = socket.userId?.toString() || "";
         const callerId = to ? to.toString() : "";
-        dismissPendingCallPush(callerId, calleeId);
+        dismissPendingCallPush(callerId, calleeId, { notifyCancel: false });
         const matched = roomName
             ? { roomName, session: activeCallSessions.get(roomName) }
             : findSessionBetween(callerId, calleeId);

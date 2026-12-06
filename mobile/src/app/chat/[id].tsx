@@ -38,38 +38,32 @@ import Avatar from '../../components/ui/Avatar';
 const CHAT_BG_TILE = require('../../../assets/images/chat-bg-tile.png');
 
 const BURST_WINDOW_MS = 5 * 60 * 1000;
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-function getMessageDayKey(iso?: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
+interface ChatTimelineRow {
+  message: Message;
+  showDateDivider: boolean;
+  dateLabel: string;
+  isFirstInGroup: boolean;
+  isLastInGroup: boolean;
+}
+
+function getMessageDayKey(d: Date): string {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
-function formatDateDivider(iso?: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+function formatDateDivider(d: Date, nowYear: number, startOfTodayMs: number): string {
   const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const diffDays = Math.round((startOfToday - startOfDay) / 86400000);
+  const diffDays = Math.round((startOfTodayMs - startOfDay) / 86400000);
 
   if (diffDays === 0) return 'Today';
   if (diffDays === 1) return 'Yesterday';
   if (diffDays > 1 && diffDays < 7) {
-    return d.toLocaleDateString([], { weekday: 'long' });
+    return WEEKDAYS[d.getDay()] || '';
   }
-  if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-  }
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-function getMessageTimestampMs(msg?: Message): number {
-  if (!msg) return 0;
-  const ts = new Date(msg.createdAt).getTime();
-  return Number.isNaN(ts) ? msg.clientCreatedAt || 0 : ts;
+  const monthDay = `${MONTHS_SHORT[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === nowYear ? monthDay : `${monthDay}, ${d.getFullYear()}`;
 }
 
 export default function ChatConversationScreen() {
@@ -119,7 +113,7 @@ export default function ChatConversationScreen() {
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const flatListRef = useRef<FlatList<Message>>(null);
+  const flatListRef = useRef<FlatList<ChatTimelineRow>>(null);
   const chatBlurTargetRef = useRef<React.ComponentRef<typeof View>>(null);
   const initialUnreadCountRef = useRef<number>(
     parseInt(paramUnreadCount || '0', 10) || (id ? useChatStore.getState().unreadCounts[id] || 0 : 0)
@@ -131,10 +125,81 @@ export default function ChatConversationScreen() {
   const [scrolledUnreadCount, setScrolledUnreadCount] = useState(0);
   const isScrolledUpRef = useRef(false);
 
-  // Inverted list expects [newest, ..., oldest] so recent messages anchor at bottom in 0ms
-  const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
-  const reversedMessagesRef = useRef(reversedMessages);
-  reversedMessagesRef.current = reversedMessages;
+  // Pre-compute reversed timeline rows + grouping/date metadata ONCE per message list change
+  // (eliminates 6x `new Date()` & ICU `toLocaleDateString()` calls per row during render/scroll!)
+  const reversedRows = useMemo<ChatTimelineRow[]>(() => {
+    const len = messages.length;
+    if (len === 0) return [];
+
+    const now = new Date();
+    const nowYear = now.getFullYear();
+    const startOfTodayMs = new Date(nowYear, now.getMonth(), now.getDate()).getTime();
+
+    const parsedDates: (Date | null)[] = new Array(len);
+    const tsArr: number[] = new Array(len);
+    const dayKeys: string[] = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const m = messages[i];
+      const d = m.createdAt ? new Date(m.createdAt) : null;
+      const t = d ? d.getTime() : NaN;
+      if (d && !Number.isNaN(t)) {
+        parsedDates[i] = d;
+        tsArr[i] = t;
+        dayKeys[i] = getMessageDayKey(d);
+      } else {
+        parsedDates[i] = null;
+        tsArr[i] = m.clientCreatedAt || 0;
+        dayKeys[i] = '';
+      }
+    }
+
+    const out: ChatTimelineRow[] = new Array(len);
+    for (let i = len - 1, outIdx = 0; i >= 0; i--, outIdx++) {
+      const item = messages[i];
+      const olderMsg = i > 0 ? messages[i - 1] : undefined;
+      const newerMsg = i < len - 1 ? messages[i + 1] : undefined;
+
+      const itemDayKey = dayKeys[i];
+      const olderDayKey = i > 0 ? dayKeys[i - 1] : '';
+      const newerDayKey = i < len - 1 ? dayKeys[i + 1] : '';
+      const showDateDivider = Boolean(itemDayKey && (!olderMsg || itemDayKey !== olderDayKey));
+      const dateLabel =
+        showDateDivider && parsedDates[i]
+          ? formatDateDivider(parsedDates[i]!, nowYear, startOfTodayMs)
+          : '';
+
+      const isFirstUnread = item._id === firstUnreadId;
+      const itemTs = tsArr[i];
+      const olderTs = i > 0 ? tsArr[i - 1] : 0;
+      const newerTs = i < len - 1 ? tsArr[i + 1] : 0;
+
+      const isFirstInGroup =
+        !olderMsg ||
+        showDateDivider ||
+        isFirstUnread ||
+        olderMsg.senderId !== item.senderId ||
+        Math.abs(itemTs - olderTs) > BURST_WINDOW_MS;
+
+      const isLastInGroup =
+        !newerMsg ||
+        (Boolean(newerDayKey) && newerDayKey !== itemDayKey) ||
+        newerMsg._id === firstUnreadId ||
+        newerMsg.senderId !== item.senderId ||
+        Math.abs(newerTs - itemTs) > BURST_WINDOW_MS;
+
+      out[outIdx] = {
+        message: item,
+        showDateDivider,
+        dateLabel,
+        isFirstInGroup,
+        isLastInGroup,
+      };
+    }
+    return out;
+  }, [messages, firstUnreadId]);
+
+  const reversedRowsRef = useRef(reversedRows);
+  reversedRowsRef.current = reversedRows;
 
   // Automatically close chat screen if peer becomes mutually blocked
   useEffect(() => {
@@ -165,8 +230,17 @@ export default function ChatConversationScreen() {
     }
   }, [id, friends, users]);
 
-  // Load cached messages immediately + run silent delta sync on mount
+  // Load cached messages immediately + run silent delta sync AFTER navigation transition settles
+  // so tapping a chat slides in at locked 60/120fps without competing network/purge work mid-animation.
   useEffect(() => {
+    let rafId: number | null = null;
+    let deferTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleAfterTransition = (fn: () => void) => {
+      rafId = requestAnimationFrame(() => {
+        deferTimer = setTimeout(fn, 220);
+      });
+    };
+
     if (id) {
       unreadEvaluatedRef.current = false;
       lastNewestKeyRef.current = null;
@@ -174,11 +248,24 @@ export default function ChatConversationScreen() {
       setFirstUnreadId(null);
       setShowScrollToBottom(false);
       setScrolledUnreadCount(0);
-      useChatStore.getState().purgeExpiredLocalMessages();
-      getMessages(id);
+
+      const hasInMemoryMessages = Boolean(useChatStore.getState().messagesByUser[id]?.length);
+      if (hasInMemoryMessages) {
+        scheduleAfterTransition(() => {
+          useChatStore.getState().purgeExpiredLocalMessages();
+          getMessages(id);
+        });
+      } else {
+        getMessages(id);
+        scheduleAfterTransition(() => {
+          useChatStore.getState().purgeExpiredLocalMessages();
+        });
+      }
     }
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (deferTimer !== null) clearTimeout(deferTimer);
       if (highlightTimerRef.current) {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
@@ -236,7 +323,7 @@ export default function ChatConversationScreen() {
   }, [messages, id, authUser]);
 
   // Snap smoothly to newest message when sending; track unseen incoming count while scrolled up
-  const newestItem = reversedMessages[0];
+  const newestItem = reversedRows[0]?.message;
   const newestKey = newestItem ? newestItem.localId || newestItem._id : null;
   useEffect(() => {
     if (!newestItem || !newestKey) return;
@@ -404,20 +491,20 @@ export default function ChatConversationScreen() {
     [id, retryMessage, retrySticker, retryVoiceMessage]
   );
 
-  // Uses reversedMessagesRef so callback identity stays 100% stable across messages,
+  // Uses reversedRowsRef so callback identity stays 100% stable across messages,
   // preserving React.memo on every mounted MessageBubble!
   const handlePressReplyQuote = useCallback(
     (targetMessageId: string) => {
-      const list = reversedMessagesRef.current;
+      const list = reversedRowsRef.current;
       const idx = list.findIndex(
-        (m) => m._id === targetMessageId || m.localId === targetMessageId
+        (row) => row.message._id === targetMessageId || row.message.localId === targetMessageId
       );
       if (idx === -1) {
         showToast('Original message is older or deleted', 'info');
         return;
       }
 
-      const targetId = list[idx]._id;
+      const targetId = list[idx].message._id;
       try {
         flatListRef.current?.scrollToIndex({
           index: idx,
@@ -477,36 +564,9 @@ export default function ChatConversationScreen() {
   );
 
   const renderItem = useCallback(
-    ({ item, index }: { item: Message; index: number }) => {
-      const list = reversedMessagesRef.current;
-      // Inverted list: index + 1 is visually ABOVE (older), index - 1 is visually BELOW (newer)
-      const olderMsg = list[index + 1];
-      const newerMsg = list[index - 1];
-
-      const itemDayKey = getMessageDayKey(item.createdAt);
-      const olderDayKey = olderMsg ? getMessageDayKey(olderMsg.createdAt) : '';
-      const newerDayKey = newerMsg ? getMessageDayKey(newerMsg.createdAt) : '';
-      const showDateDivider = Boolean(itemDayKey && (!olderMsg || itemDayKey !== olderDayKey));
-      const dateLabel = showDateDivider ? formatDateDivider(item.createdAt) : '';
-
+    ({ item: row }: { item: ChatTimelineRow }) => {
+      const { message: item, showDateDivider, dateLabel, isFirstInGroup, isLastInGroup } = row;
       const isFirstUnread = item._id === firstUnreadId;
-      const itemTs = getMessageTimestampMs(item);
-      const olderTs = getMessageTimestampMs(olderMsg);
-      const newerTs = getMessageTimestampMs(newerMsg);
-
-      const isFirstInGroup =
-        !olderMsg ||
-        showDateDivider ||
-        isFirstUnread ||
-        olderMsg.senderId !== item.senderId ||
-        Math.abs(itemTs - olderTs) > BURST_WINDOW_MS;
-
-      const isLastInGroup =
-        !newerMsg ||
-        (Boolean(newerDayKey) && newerDayKey !== itemDayKey) ||
-        newerMsg._id === firstUnreadId ||
-        newerMsg.senderId !== item.senderId ||
-        Math.abs(newerTs - itemTs) > BURST_WINDOW_MS;
 
       return (
         <View>
@@ -581,7 +641,10 @@ export default function ChatConversationScreen() {
     ]
   );
 
-  const keyExtractor = useCallback((item: Message) => item.localId || item._id, []);
+  const keyExtractor = useCallback(
+    (row: ChatTimelineRow) => row.message.localId || row.message._id,
+    []
+  );
 
   const listHeader = useMemo(
     () => (
@@ -647,7 +710,7 @@ export default function ChatConversationScreen() {
             <View style={styles.loadingContainer}>
               <ActivityIndicator size="large" color={theme.primary} />
             </View>
-          ) : reversedMessages.length === 0 ? (
+          ) : reversedRows.length === 0 ? (
             <View style={styles.emptyWrapper}>
               <View style={styles.emptyContainer}>
                 <Avatar
@@ -674,12 +737,14 @@ export default function ChatConversationScreen() {
             <FlatList
               ref={flatListRef}
               inverted={true}
-              data={reversedMessages}
+              data={reversedRows}
               keyExtractor={keyExtractor}
               renderItem={renderItem}
-              initialNumToRender={20}
-              maxToRenderPerBatch={12}
-              windowSize={11}
+              initialNumToRender={12}
+              maxToRenderPerBatch={8}
+              updateCellsBatchingPeriod={25}
+              windowSize={7}
+              removeClippedSubviews={Platform.OS === 'android'}
               keyboardShouldPersistTaps="handled"
               contentContainerStyle={styles.listContent}
               onScroll={handleListScroll}
@@ -692,7 +757,7 @@ export default function ChatConversationScreen() {
             />
           )}
 
-          {showScrollToBottom && reversedMessages.length > 0 && (
+          {showScrollToBottom && reversedRows.length > 0 && (
             <TouchableOpacity
               onPress={handleScrollToBottomPress}
               activeOpacity={0.85}

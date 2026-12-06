@@ -242,7 +242,12 @@ interface MessageBubbleProps {
 function formatTime(dateString: string) {
   if (!dateString) return '';
   const date = new Date(dateString);
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+  const hours24 = date.getHours();
+  if (Number.isNaN(hours24)) return '';
+  const mins = date.getMinutes();
+  const suffix = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 || 12;
+  return `${hours12 < 10 ? '0' : ''}${hours12}:${mins < 10 ? '0' : ''}${mins} ${suffix}`;
 }
 
 function formatShortDuration(ms?: number) {
@@ -308,6 +313,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     const theme = useThemeStore((s) => s.theme);
     const [imageModalVisible, setImageModalVisible] = useState(false);
     const [stickerModalVisible, setStickerModalVisible] = useState(false);
+    const [isSwiping, setIsSwiping] = useState(false);
     const bubbleAnchorRef = useRef<React.ComponentRef<typeof View>>(null);
 
     const isPending =
@@ -344,44 +350,48 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       Boolean(message.clientCreatedAt && Date.now() - message.clientCreatedAt < 10_000)
     ).current;
 
-    const opacity = useRef(new Animated.Value(shouldAnimateOnMount ? 0 : 1)).current;
+    const opacity = useRef(shouldAnimateOnMount ? new Animated.Value(0) : null).current;
     const translateY = useRef(
-      new Animated.Value(shouldAnimateOnMount ? (message.isSticker ? 14 : 18) : 0)
+      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 14 : 18) : null
     ).current;
     const translateX = useRef(
-      new Animated.Value(
-        shouldAnimateOnMount && !message.isSticker ? (isSender ? 12 : -12) : 0
-      )
+      shouldAnimateOnMount ? new Animated.Value(!message.isSticker ? (isSender ? 12 : -12) : 0) : null
     ).current;
     const scale = useRef(
-      new Animated.Value(shouldAnimateOnMount ? (message.isSticker ? 0.72 : 0.92) : 1)
+      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 0.72 : 0.92) : null
     ).current;
 
-    // Bidirectional swipe-to-reply animation + highlight flash
+    // Bidirectional swipe-to-reply animation + lazy highlight flash
     const swipeX = useRef(new Animated.Value(0)).current;
-    const combinedTranslateX = useRef(Animated.add(translateX, swipeX)).current;
+    const combinedTranslateX = useRef(
+      translateX ? Animated.add(translateX, swipeX) : swipeX
+    ).current;
     const swipeTriggeredRef = useRef(false);
-    const highlightAnim = useRef(new Animated.Value(0)).current;
+    const highlightAnim = useRef<Animated.Value | null>(null);
+    if (isHighlighted && !highlightAnim.current) {
+      highlightAnim.current = new Animated.Value(0);
+    }
 
     useEffect(() => {
-      if (!isHighlighted) return;
-      highlightAnim.setValue(0);
+      if (!isHighlighted || !highlightAnim.current) return;
+      const anim = highlightAnim.current;
+      anim.setValue(0);
       Animated.sequence([
-        Animated.timing(highlightAnim, {
+        Animated.timing(anim, {
           toValue: 1,
           duration: 180,
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.delay(520),
-        Animated.timing(highlightAnim, {
+        Animated.timing(anim, {
           toValue: 0,
           duration: 500,
           easing: Easing.inOut(Easing.cubic),
           useNativeDriver: true,
         }),
       ]).start();
-    }, [isHighlighted, highlightAnim]);
+    }, [isHighlighted]);
 
     const panResponder = useRef(
       PanResponder.create({
@@ -402,6 +412,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
           swipeTriggeredRef.current = false;
+          setIsSwiping(true);
         },
         onPanResponderMove: (_evt, g) => {
           const sign = g.dx >= 0 ? 1 : -1;
@@ -429,7 +440,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             stiffness: 300,
             mass: 0.7,
             useNativeDriver: true,
-          }).start();
+          }).start(() => setIsSwiping(false));
           if (shouldFire && onReplyRef.current) {
             onReplyRef.current(messageRef.current);
           }
@@ -442,50 +453,52 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             stiffness: 300,
             mass: 0.7,
             useNativeDriver: true,
-          }).start();
+          }).start(() => setIsSwiping(false));
         },
       })
     ).current;
 
-    const leftBadgeOpacity = useRef(
-      swipeX.interpolate({
-        inputRange: [6, SWIPE_TRIGGER_PX, 68],
-        outputRange: [0, 1, 1],
-        extrapolate: 'clamp',
-      })
-    ).current;
-    const leftBadgeScale = useRef(
-      swipeX.interpolate({
-        inputRange: [6, SWIPE_TRIGGER_PX, 68],
-        outputRange: [0.55, 1.04, 1],
-        extrapolate: 'clamp',
-      })
-    ).current;
-    const rightBadgeOpacity = useRef(
-      swipeX.interpolate({
-        inputRange: [-68, -SWIPE_TRIGGER_PX, -6],
-        outputRange: [1, 1, 0],
-        extrapolate: 'clamp',
-      })
-    ).current;
-    const rightBadgeScale = useRef(
-      swipeX.interpolate({
-        inputRange: [-68, -SWIPE_TRIGGER_PX, -6],
-        outputRange: [1, 1.04, 0.55],
-        extrapolate: 'clamp',
-      })
-    ).current;
-    const highlightOpacity = useRef(
-      highlightAnim.interpolate({
-        inputRange: [0, 1],
-        outputRange: [0, 0.22],
-      })
-    ).current;
+    const swipeBadgeAnims = useMemo(() => {
+      if (!isSwiping) return null;
+      return {
+        leftOpacity: swipeX.interpolate({
+          inputRange: [6, SWIPE_TRIGGER_PX, 68],
+          outputRange: [0, 1, 1],
+          extrapolate: 'clamp',
+        }),
+        leftScale: swipeX.interpolate({
+          inputRange: [6, SWIPE_TRIGGER_PX, 68],
+          outputRange: [0.55, 1.04, 1],
+          extrapolate: 'clamp',
+        }),
+        rightOpacity: swipeX.interpolate({
+          inputRange: [-68, -SWIPE_TRIGGER_PX, -6],
+          outputRange: [1, 1, 0],
+          extrapolate: 'clamp',
+        }),
+        rightScale: swipeX.interpolate({
+          inputRange: [-68, -SWIPE_TRIGGER_PX, -6],
+          outputRange: [1, 1.04, 0.55],
+          extrapolate: 'clamp',
+        }),
+      };
+    }, [isSwiping, swipeX]);
+
+    const highlightOpacity = useMemo(
+      () =>
+        isHighlighted && highlightAnim.current
+          ? highlightAnim.current.interpolate({
+              inputRange: [0, 1],
+              outputRange: [0, 0.22],
+            })
+          : null,
+      [isHighlighted]
+    );
 
     const formattedTime = useMemo(() => formatTime(message.createdAt), [message.createdAt]);
 
     useEffect(() => {
-      if (!shouldAnimateOnMount) return;
+      if (!shouldAnimateOnMount || !opacity || !translateY || !translateX || !scale) return;
 
       Animated.parallel([
         Animated.timing(opacity, {
@@ -583,49 +596,54 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
 
     return (
       <View style={styles.swipeOuter} {...panResponder.panHandlers}>
-        {/* Jump-to-message brief highlight tint */}
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.highlightOverlay,
-            {
-              backgroundColor: theme.primary,
-              opacity: highlightOpacity,
-            },
-          ]}
-        />
+        {/* Jump-to-message brief highlight tint (mounted only while highlighted) */}
+        {highlightOpacity && (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.highlightOverlay,
+              {
+                backgroundColor: theme.primary,
+                opacity: highlightOpacity,
+              },
+            ]}
+          />
+        )}
 
-        {/* Swipe right reveal badge (left edge) */}
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.swipeBadge,
-            styles.swipeBadgeLeft,
-            {
-              backgroundColor: replyBadgeBg,
-              opacity: leftBadgeOpacity,
-              transform: [{ scale: leftBadgeScale }],
-            },
-          ]}
-        >
-          <CornerUpLeft size={16} color={theme.baseContent} strokeWidth={2.2} />
-        </Animated.View>
+        {/* Swipe reveal badges (mounted lazily ONLY while actively swiping — saves 40+ SVGs on chat open) */}
+        {swipeBadgeAnims && (
+          <>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.swipeBadge,
+                styles.swipeBadgeLeft,
+                {
+                  backgroundColor: replyBadgeBg,
+                  opacity: swipeBadgeAnims.leftOpacity,
+                  transform: [{ scale: swipeBadgeAnims.leftScale }],
+                },
+              ]}
+            >
+              <CornerUpLeft size={16} color={theme.baseContent} strokeWidth={2.2} />
+            </Animated.View>
 
-        {/* Swipe left reveal badge (right edge) */}
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.swipeBadge,
-            styles.swipeBadgeRight,
-            {
-              backgroundColor: replyBadgeBg,
-              opacity: rightBadgeOpacity,
-              transform: [{ scale: rightBadgeScale }],
-            },
-          ]}
-        >
-          <CornerUpLeft size={16} color={theme.baseContent} strokeWidth={2.2} />
-        </Animated.View>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.swipeBadge,
+                styles.swipeBadgeRight,
+                {
+                  backgroundColor: replyBadgeBg,
+                  opacity: swipeBadgeAnims.rightOpacity,
+                  transform: [{ scale: swipeBadgeAnims.rightScale }],
+                },
+              ]}
+            >
+              <CornerUpLeft size={16} color={theme.baseContent} strokeWidth={2.2} />
+            </Animated.View>
+          </>
+        )}
 
         <Animated.View
           ref={bubbleAnchorRef as any}
@@ -634,10 +652,14 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             styles.row,
             rowSpacingStyle,
             isSender ? styles.senderRow : styles.receiverRow,
-            {
-              opacity,
-              transform: [{ translateY }, { translateX: combinedTranslateX }, { scale }],
-            },
+            shouldAnimateOnMount && opacity && translateY && scale
+              ? {
+                  opacity,
+                  transform: [{ translateY }, { translateX: combinedTranslateX }, { scale }],
+                }
+              : isSwiping
+              ? { transform: [{ translateX: swipeX }] }
+              : undefined,
           ]}
         >
         {/* Sender Avatar only on bottom bubble of incoming burst (WhatsApp/Telegram Gestalt grouping) */}

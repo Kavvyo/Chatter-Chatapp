@@ -9,8 +9,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
@@ -21,6 +23,7 @@ import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
@@ -34,6 +37,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Rational
+import android.view.WindowManager
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
@@ -153,6 +157,17 @@ object CallPushBridge {
   private var isSystemPipActive: Boolean = false
 
   @Volatile
+  private var isShowWhenLockedActive: Boolean = false
+
+  @Volatile
+  private var isLocalExternalHoldActive: Boolean = false
+
+  private var audioModeChangedListener: Any? = null
+  private var audioRecordingCallback: Any? = null
+  private var screenStateReceiver: BroadcastReceiver? = null
+  private var registeredMonitorContext: Context? = null
+
+  @Volatile
   private var incomingRingtone: Ringtone? = null
 
   @Volatile
@@ -183,6 +198,9 @@ object CallPushBridge {
 
   @Volatile
   private var lastAcceptActionAtMs: Long = 0L
+
+  @Volatile
+  private var lastAcceptedCallId: String? = null
 
   @Volatile
   private var activeIncomingActivityRef: WeakReference<IncomingCallActivity>? = null
@@ -481,6 +499,9 @@ object CallPushBridge {
 
   fun attachMainActivity(activity: MainActivity?) {
     mainActivityRef = activity?.let { WeakReference(it) }
+    if (activity != null && isCallActiveForPip) {
+      setActivityKeepScreenOn(activity, activeCallType == "video")
+    }
   }
 
   fun startCallForegroundService(
@@ -512,6 +533,195 @@ object CallPushBridge {
     return ctx.hasActiveReactInstance()
   }
 
+  fun setActivityShowWhenLocked(activity: Activity?, enabled: Boolean) {
+    if (activity == null || activity.isFinishing || activity.isDestroyed) return
+    isShowWhenLockedActive = enabled
+    activity.runOnUiThread {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+          activity.setShowWhenLocked(enabled)
+          activity.setTurnScreenOn(enabled)
+        }
+        @Suppress("DEPRECATION")
+        if (enabled) {
+          activity.window.addFlags(
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+              WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+          )
+        } else {
+          activity.window.clearFlags(
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+              WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+          )
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun setActivityKeepScreenOn(activity: Activity?, keepOn: Boolean) {
+    if (activity == null || activity.isFinishing || activity.isDestroyed) return
+    activity.runOnUiThread {
+      try {
+        if (keepOn) {
+          activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+          activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun updateActiveCallSystemMonitors(context: Context, active: Boolean) {
+    val appCtx = context.applicationContext
+    if (!active) {
+      isLocalExternalHoldActive = false
+      val regCtx = registeredMonitorContext ?: appCtx
+      registeredMonitorContext = null
+      try {
+        screenStateReceiver?.let { regCtx.unregisterReceiver(it) }
+      } catch (_: Throwable) {
+      }
+      screenStateReceiver = null
+      try {
+        val am = regCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          (audioModeChangedListener as? AudioManager.OnModeChangedListener)?.let {
+            am?.removeOnModeChangedListener(it)
+          }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+          (audioRecordingCallback as? AudioManager.AudioRecordingCallback)?.let {
+            am?.unregisterAudioRecordingCallback(it)
+          }
+        }
+      } catch (_: Throwable) {
+      }
+      audioModeChangedListener = null
+      audioRecordingCallback = null
+      return
+    }
+
+    if (registeredMonitorContext != null) return
+    registeredMonitorContext = appCtx
+
+    // 1. Detect screen lock/off immediately during video calls so camera turns off instantly
+    try {
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          when (intent?.action) {
+            Intent.ACTION_SCREEN_OFF -> emitScreenStateToJs(true)
+            Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
+              val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+              val stillLocked = km?.isKeyguardLocked == true
+              if (!stillLocked || intent.action == Intent.ACTION_USER_PRESENT) {
+                emitScreenStateToJs(false)
+              }
+            }
+          }
+        }
+      }
+      val filter = IntentFilter().apply {
+        addAction(Intent.ACTION_SCREEN_OFF)
+        addAction(Intent.ACTION_SCREEN_ON)
+        addAction(Intent.ACTION_USER_PRESENT)
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        appCtx.registerReceiver(receiver, filter)
+      }
+      screenStateReceiver = receiver
+    } catch (_: Throwable) {
+    }
+
+    // 2. Detect external SIM/GSM or other-app VoIP calls (zero dangerous permissions needed!)
+    try {
+      val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      val reevaluateExternalHold = {
+        val mode = am.mode
+        val modeIsExternalCall =
+          mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_RINGTONE ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+              mode == AudioManager.MODE_CALL_SCREENING)
+
+        var micSilencedByOtherApp = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          try {
+            val configs: List<AudioRecordingConfiguration> = am.activeRecordingConfigurations
+            if (configs.isNotEmpty() && configs.any { it.isClientSilenced }) {
+              micSilencedByOtherApp = true
+            }
+          } catch (_: Throwable) {
+          }
+        }
+
+        val shouldHold = isCallActiveForPip && (modeIsExternalCall || micSilencedByOtherApp)
+        if (shouldHold != isLocalExternalHoldActive) {
+          isLocalExternalHoldActive = shouldHold
+          emitCallHoldToJs(shouldHold)
+        }
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val modeListener = AudioManager.OnModeChangedListener {
+          reevaluateExternalHold()
+        }
+        audioModeChangedListener = modeListener
+        am.addOnModeChangedListener(appCtx.mainExecutor, modeListener)
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        val recCb = object : AudioManager.AudioRecordingCallback() {
+          override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+            reevaluateExternalHold()
+          }
+        }
+        audioRecordingCallback = recCb
+        am.registerAudioRecordingCallback(recCb, ringHandler)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun emitCallHoldToJs(onHold: Boolean) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putBoolean("onHold", onHold)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onNativeCallHold", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun emitScreenStateToJs(screenOff: Boolean) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putBoolean("screenOff", screenOff)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onNativeScreenState", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   fun updateCallPipState(
     active: Boolean,
     callType: String,
@@ -523,13 +733,28 @@ object CallPushBridge {
     activeCallType = normalizedType
     activeCallIsMicMuted = isMicMuted
     activeCallIsCameraOff = isCameraOff
+    if (!active) {
+      lastAcceptedCallId = null
+    }
 
-    val activity = mainActivityRef?.get() ?: return
-    if (activity.isFinishing || activity.isDestroyed) return
+    val activity = mainActivityRef?.get()
+    val monitorCtx: Context? = activity ?: reactContextRef
+    if (monitorCtx != null) {
+      updateActiveCallSystemMonitors(monitorCtx, active)
+    }
+
+    if (activity == null || activity.isFinishing || activity.isDestroyed) return
+
+    // Keep screen awake automatically during video calls; allow normal screen timeout on voice calls.
+    setActivityKeepScreenOn(activity, active && normalizedType == "video")
+    // Clear lock-screen bypass as soon as the call ends so the phone stays locked behind keyguard.
+    if (!active && isShowWhenLockedActive) {
+      setActivityShowWhenLocked(activity, false)
+    }
 
     activity.runOnUiThread {
       refreshMainActivityPipParamsInternal(activity)
-      if (!active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode) {
+      if ((!active || normalizedType == "voice") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode) {
         try {
           activity.moveTaskToBack(false)
         } catch (_: Throwable) {
@@ -548,12 +773,14 @@ object CallPushBridge {
   private fun refreshMainActivityPipParamsInternal(activity: Activity) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+    // Only VIDEO calls use Android System PiP; voice calls rely on the ongoing call notification!
+    val allowSystemPip = isCallActiveForPip && activeCallType == "video"
     try {
       val params = buildPictureInPictureParams(
         context = activity,
-        isVoice = activeCallType == "voice",
+        isVoice = false,
         isMicMuted = activeCallIsMicMuted,
-        autoEnter = isCallActiveForPip,
+        autoEnter = allowSystemPip,
       )
       activity.setPictureInPictureParams(params)
     } catch (_: Throwable) {
@@ -561,41 +788,53 @@ object CallPushBridge {
   }
 
   fun onMainActivityUserLeaveHint(activity: Activity) {
-    if (!isCallActiveForPip) return
+    // Only video calls should enter system PiP (voice calls stay in background with ongoing notification)
+    if (!isCallActiveForPip || activeCallType != "video") return
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     if (activity.isFinishing || activity.isDestroyed) return
     if (activity.isInPictureInPictureMode) return
     if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
 
+    // Notify JS immediately BEFORE enterPictureInPictureMode so ActiveCallView collapses to
+    // pure edge-to-edge video (never showing chat list / whole app inside the PiP window!)
+    isSystemPipActive = true
+    emitPipModeChangedToJs(true)
+
     try {
       val params = buildPictureInPictureParams(
         context = activity,
-        isVoice = activeCallType == "voice",
+        isVoice = false,
         isMicMuted = activeCallIsMicMuted,
         autoEnter = true,
       )
       activity.enterPictureInPictureMode(params)
     } catch (_: Throwable) {
+      isSystemPipActive = false
+      emitPipModeChangedToJs(false)
     }
   }
 
   fun enterSystemPipFromJs(): Boolean {
     val activity = mainActivityRef?.get() ?: return false
-    if (!isCallActiveForPip || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+    if (!isCallActiveForPip || activeCallType != "video" || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
     if (activity.isFinishing || activity.isDestroyed) return false
     if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
     activity.runOnUiThread {
       try {
         if (!activity.isInPictureInPictureMode) {
+          isSystemPipActive = true
+          emitPipModeChangedToJs(true)
           val params = buildPictureInPictureParams(
             context = activity,
-            isVoice = activeCallType == "voice",
+            isVoice = false,
             isMicMuted = activeCallIsMicMuted,
             autoEnter = true,
           )
           activity.enterPictureInPictureMode(params)
         }
       } catch (_: Throwable) {
+        isSystemPipActive = false
+        emitPipModeChangedToJs(false)
       }
     }
     return true
@@ -745,8 +984,21 @@ object CallPushBridge {
 
   private fun isJsListenerReady(): Boolean = activeListeners.get() > 0
 
-  fun markAcceptInitiated() {
+  fun markAcceptInitiated(callId: String? = null) {
     lastAcceptActionAtMs = System.currentTimeMillis()
+    val clean = callId?.trim().orEmpty()
+    if (clean.isNotEmpty()) {
+      lastAcceptedCallId = clean
+      recentlyCancelledCallIds.remove(clean)
+    }
+  }
+
+  private fun isRecentlyAcceptedCall(callId: String?): Boolean {
+    val clean = callId?.trim().orEmpty()
+    val now = System.currentTimeMillis()
+    if (now - lastAcceptActionAtMs > 15_000L) return false
+    if (clean.isEmpty()) return isCallActiveForPip
+    return clean == lastAcceptedCallId
   }
 
   fun shouldBypassInitialBiometricLock(): Boolean {
@@ -756,7 +1008,7 @@ object CallPushBridge {
   }
 
   fun stageAcceptedCall(payload: NativeCallActionPayload) {
-    lastAcceptActionAtMs = System.currentTimeMillis()
+    markAcceptInitiated(payload.callId)
     val sig = "${payload.action}:${payload.callerId}:${payload.callId}"
     pendingActions.removeAll { "${it.action}:${it.callerId}:${it.callId}" == sig }
     pendingActions.add(payload)
@@ -1352,8 +1604,11 @@ object CallPushBridge {
 
   fun dismissIncomingCall(context: Context, callId: String? = null, markCancelled: Boolean = false) {
     if (markCancelled && !callId.isNullOrBlank()) {
-      markCallCancelled(callId)
-      pendingActions.removeAll { it.callId == callId }
+      // Never wipe a call that this exact device just accepted!
+      if (!isRecentlyAcceptedCall(callId)) {
+        markCallCancelled(callId)
+        pendingActions.removeAll { it.callId == callId }
+      }
     }
     val activeId = activeIncomingCallId
     if (!callId.isNullOrBlank() && !activeId.isNullOrBlank() && callId != activeId) {
@@ -1437,15 +1692,16 @@ object CallPushBridge {
     val signalToken = intent.getStringExtra(EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
 
     intent.removeExtra(EXTRA_CALL_ACTION)
-    val alreadyCancelled = action == "accept" && isCallCancelled(callId)
+    val alreadyCancelled = action == "accept" && isCallCancelled(callId) && !isRecentlyAcceptedCall(callId)
     dismissIncomingCall(context, callId.ifEmpty { null })
     if (alreadyCancelled) {
       return
     }
 
-    // Immediately notify caller over HTTP on accept so caller stops ringing at ~60ms even during cold app launch
+    // Immediately show MainActivity over the lock screen & notify caller over HTTP at ~60ms
     if (action == "accept") {
-      markAcceptInitiated()
+      markAcceptInitiated(callId)
+      setActivityShowWhenLocked(mainActivityRef?.get(), true)
       sendNativeCallSignal(
         context = context.applicationContext,
         action = "accept",

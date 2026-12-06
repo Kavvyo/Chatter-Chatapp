@@ -19,6 +19,7 @@ const NATIVE_KOTLIN_FILES = [
   'AppUpdaterModule.kt',
   'AppCloseCleanupService.kt',
   'LowLatencyWebRtcConfig.kt',
+  'ChatterTextureVideoView.kt',
 ];
 
 const FILE_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
@@ -391,12 +392,12 @@ module.exports = function withCallSupport(config) {
       if (contents.includes('StickerIntentHandler.handleIntent(this, intent)')) {
         contents = contents.replace(
           'StickerIntentHandler.handleIntent(this, intent)',
-          'StickerIntentHandler.handleIntent(this, intent)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
+          'StickerIntentHandler.handleIntent(this, intent)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    if (intent?.getStringExtra(CallPushBridge.EXTRA_CALL_ACTION) == "accept") {\n      CallPushBridge.setActivityShowWhenLocked(this, true)\n    }\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       } else {
         contents = contents.replace(
           'super.onCreate(null)',
-          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
+          'super.onCreate(null)\n    CallPushBridge.registerLifecycle(application)\n    CallPushBridge.attachMainActivity(this)\n    if (intent?.getStringExtra(CallPushBridge.EXTRA_CALL_ACTION) == "accept") {\n      CallPushBridge.setActivityShowWhenLocked(this, true)\n    }\n    CallPushBridge.markUiProcessCreated(this)\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       }
     } else if (!contents.includes('CallPushBridge.attachMainActivity(this)')) {
@@ -447,18 +448,18 @@ module.exports = function withCallSupport(config) {
     if (!contents.includes('override fun onNewIntent(')) {
       contents = contents.replace(
         'override fun getMainComponentName(): String = "main"',
-        'override fun onNewIntent(intent: Intent) {\n    super.onNewIntent(intent)\n    setIntent(intent)\n    CallPushBridge.handleCallIntent(this, intent)\n  }\n\n  override fun getMainComponentName(): String = "main"'
+        'override fun onNewIntent(intent: Intent) {\n    super.onNewIntent(intent)\n    setIntent(intent)\n    if (intent.getStringExtra(CallPushBridge.EXTRA_CALL_ACTION) == "accept") {\n      CallPushBridge.setActivityShowWhenLocked(this, true)\n    }\n    CallPushBridge.handleCallIntent(this, intent)\n  }\n\n  override fun getMainComponentName(): String = "main"'
       );
     } else if (!contents.match(/onNewIntent[\s\S]*?CallPushBridge\.handleCallIntent/)) {
       if (contents.match(/onNewIntent[\s\S]*?StickerIntentHandler\.handleIntent\(this, intent\)/)) {
         contents = contents.replace(
           /(override fun onNewIntent[\s\S]*?StickerIntentHandler\.handleIntent\(this, intent\))/,
-          '$1\n    CallPushBridge.handleCallIntent(this, intent)'
+          '$1\n    if (intent.getStringExtra(CallPushBridge.EXTRA_CALL_ACTION) == "accept") {\n      CallPushBridge.setActivityShowWhenLocked(this, true)\n    }\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       } else {
         contents = contents.replace(
           /(override fun onNewIntent[\s\S]*?setIntent\(intent\))/,
-          '$1\n    CallPushBridge.handleCallIntent(this, intent)'
+          '$1\n    if (intent.getStringExtra(CallPushBridge.EXTRA_CALL_ACTION) == "accept") {\n      CallPushBridge.setActivityShowWhenLocked(this, true)\n    }\n    CallPushBridge.handleCallIntent(this, intent)'
         );
       }
     }

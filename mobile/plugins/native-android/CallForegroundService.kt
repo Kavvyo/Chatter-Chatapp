@@ -609,6 +609,8 @@ class CallForegroundService : Service() {
   override fun onTaskRemoved(rootIntent: Intent?) {
     // Only tear down an active WebRTC session if swiped away; keep an incoming ringing alert alive
     if (!isIncomingMode) {
+      // Notify JS immediately so camera/LiveKit disconnects cleanly when app is closed from Recents
+      CallPushBridge.emitCallControlEvent("end_call")
       stopSelfSafely()
     }
     super.onTaskRemoved(rootIntent)

@@ -429,7 +429,7 @@ class IncomingCallActivity : Activity() {
     if (actionHandled) return
     actionHandled = true
 
-    CallPushBridge.markAcceptInitiated()
+    CallPushBridge.markAcceptInitiated(callId)
     CallPushBridge.cancelNotificationOnly(this, callId.ifEmpty { null })
 
     val acceptPayload = NativeCallActionPayload(
@@ -457,49 +457,30 @@ class IncomingCallActivity : Activity() {
       CallPushBridge.stageAcceptedCall(acceptPayload)
     }
 
-    val launchMain = {
-      val launchIntent = Intent(this, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-          Intent.FLAG_ACTIVITY_SINGLE_TOP or
-          Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(CallPushBridge.EXTRA_CALL_ACTION, "accept")
-        putExtra(CallPushBridge.EXTRA_CALLER_ID, callerId)
-        putExtra(CallPushBridge.EXTRA_CALLER_NAME, callerName)
-        putExtra(CallPushBridge.EXTRA_CALLER_AVATAR, callerAvatar)
-        putExtra(CallPushBridge.EXTRA_CALL_TYPE, callType)
-        putExtra(CallPushBridge.EXTRA_CALL_ID, callId)
-        putExtra(CallPushBridge.EXTRA_CALL_TOKEN, callToken)
-        putExtra(CallPushBridge.EXTRA_CALL_URL, livekitUrl)
-        putExtra(CallPushBridge.EXTRA_CALL_SENT_AT, sentAtMs)
-        putExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
-        putExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN, signalToken)
-      }
-      try {
-        startActivity(launchIntent)
-      } catch (_: Throwable) {
-      }
-      finishAndRemoveTaskSafely()
+    // Launch MainActivity IMMEDIATELY over the lock screen (just like WhatsApp/Signal) —
+    // MainActivity enables setShowWhenLocked(true) during the active call and clears it when the call ends!
+    val launchIntent = Intent(this, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+        Intent.FLAG_ACTIVITY_CLEAR_TOP
+      putExtra(CallPushBridge.EXTRA_CALL_ACTION, "accept")
+      putExtra(CallPushBridge.EXTRA_CALLER_ID, callerId)
+      putExtra(CallPushBridge.EXTRA_CALLER_NAME, callerName)
+      putExtra(CallPushBridge.EXTRA_CALLER_AVATAR, callerAvatar)
+      putExtra(CallPushBridge.EXTRA_CALL_TYPE, callType)
+      putExtra(CallPushBridge.EXTRA_CALL_ID, callId)
+      putExtra(CallPushBridge.EXTRA_CALL_TOKEN, callToken)
+      putExtra(CallPushBridge.EXTRA_CALL_URL, livekitUrl)
+      putExtra(CallPushBridge.EXTRA_CALL_SENT_AT, sentAtMs)
+      putExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
+      putExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN, signalToken)
     }
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-      if (km.isKeyguardLocked) {
-        km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-          override fun onDismissSucceeded() {
-            launchMain()
-          }
-          override fun onDismissCancelled() {
-            actionHandled = false
-          }
-          override fun onDismissError() {
-            launchMain()
-          }
-        })
-        return
-      }
+    try {
+      startActivity(launchIntent)
+    } catch (_: Throwable) {
     }
-    launchMain()
+    finishAndRemoveTaskSafely()
   }
 
   private fun loadFullScreenAvatar(urlStr: String, target: ImageView) {

@@ -7,6 +7,7 @@ import cors from 'cors';
 import path from 'path';
 
 import mongoose from 'mongoose';
+import Message from './models/message.model.js';
 import { connectDB } from './lib/db.js';
 import authRoutes from './routes/auth.route.js';
 import messageRoutes from './routes/message.route.js';
@@ -52,6 +53,11 @@ if (process.env.NODE_ENV === "production") {
 async function bootstrap() {
   try {
     await connectDB();
+    // One-time non-blocking cleanup of any legacy empty callLog stubs created by earlier Mongoose defaults
+    Message.updateMany(
+      { callLog: { $exists: true }, 'callLog.status': { $exists: false } },
+      { $unset: { callLog: '' } }
+    ).catch(() => {});
     server.listen(PORT, () => {
       console.log('Server running on port:' + PORT);
     });

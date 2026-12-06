@@ -11,6 +11,7 @@ interface CallFullScreenBackdropProps {
   subtitle: string;
   showPhoto?: boolean;
   mutedBadge?: boolean;
+  onHoldBadge?: boolean;
   headerOpacity?: Animated.Value;
   connectionQuality?: ConnectionQualityLevel;
 }
@@ -25,6 +26,7 @@ export const CallFullScreenBackdrop: React.FC<CallFullScreenBackdropProps> = ({
   subtitle,
   showPhoto = true,
   mutedBadge = false,
+  onHoldBadge = false,
   headerOpacity,
   connectionQuality = 'unknown',
 }) => {
@@ -62,11 +64,15 @@ export const CallFullScreenBackdrop: React.FC<CallFullScreenBackdropProps> = ({
         <Text style={styles.name} numberOfLines={1}>
           {name}
         </Text>
-        {mutedBadge && (
+        {onHoldBadge ? (
+          <View style={styles.holdPill}>
+            <Text style={styles.holdText}>On hold</Text>
+          </View>
+        ) : mutedBadge ? (
           <View style={styles.mutedPill}>
             <Text style={styles.mutedText}>Muted</Text>
           </View>
-        )}
+        ) : null}
       </Animated.View>
     </>
   );
@@ -125,6 +131,20 @@ const styles = StyleSheet.create({
   mutedText: {
     color: '#fecaca',
     fontSize: 11,
+    fontWeight: '600',
+  },
+  holdPill: {
+    marginTop: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 12,
+    backgroundColor: 'rgba(245, 158, 11, 0.3)',
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.45)',
+  },
+  holdText: {
+    color: '#fef3c7',
+    fontSize: 12,
     fontWeight: '600',
   },
 });

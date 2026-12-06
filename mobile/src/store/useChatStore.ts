@@ -1460,44 +1460,77 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const myId = useAuthStore.getState().authUser?._id;
 
     // 1. Check fast in-memory map first, then AsyncStorage disk cache (filtering out expired messages before render)
-    let rawCached = get().messagesByUser[peerId];
+    const memCached = get().messagesByUser[peerId];
+    let rawCached = memCached;
+    let cameFromDisk = false;
     if ((!rawCached || rawCached.length === 0) && myId) {
       const diskCached = await getCachedMessages<Message>(myId, peerId);
       if (diskCached && diskCached.length > 0) {
         rawCached = diskCached;
+        cameFromDisk = true;
+      }
+    }
+
+    // Scrub any legacy empty callLog stubs from local cache once so normal chats never re-check them
+    let scrubbedStaleCallLog = false;
+    if (rawCached && rawCached.length > 0) {
+      for (let i = 0; i < rawCached.length; i++) {
+        const c = rawCached[i].callLog;
+        if (c && (!c.callType || !c.status)) {
+          scrubbedStaleCallLog = true;
+          break;
+        }
+      }
+      if (scrubbedStaleCallLog) {
+        rawCached = rawCached.map((m) => {
+          if (m.callLog && (!m.callLog.callType || !m.callLog.status)) {
+            const { callLog: _drop, ...rest } = m;
+            return rest;
+          }
+          return m;
+        });
       }
     }
 
     const validCached = rawCached ? filterExpiredMessages(rawCached) : [];
     const hadExpiredCached = Boolean(rawCached && validCached.length !== rawCached.length);
-    if (rawCached && rawCached.length > 0) {
+    const cached = validCached.length > 0 ? validCached : undefined;
+    const hasCachedData = Boolean(cached && cached.length > 0 && !forceFull);
+
+    // Avoid redundant store updates during screen transition when in-memory messages are already rendered!
+    const currentState = get();
+    const needsMessagesUpdate =
+      Boolean(rawCached && rawCached.length > 0) &&
+      (cameFromDisk ||
+        hadExpiredCached ||
+        scrubbedStaleCallLog ||
+        currentState.messagesByUser[peerId] !== rawCached ||
+        (currentState.selectedUser?._id === peerId && currentState.messages !== rawCached));
+    const targetLoading = !hasCachedData && !hadExpiredCached;
+    const needsLoadingUpdate = currentState.isMessagesLoading !== targetLoading;
+
+    if (needsMessagesUpdate) {
+      const nextList = hadExpiredCached ? validCached : rawCached!;
       set((state) => ({
-        messagesByUser: { ...state.messagesByUser, [peerId]: validCached },
-        messages: state.selectedUser?._id === peerId || !state.selectedUser ? validCached : state.messages,
+        messagesByUser: { ...state.messagesByUser, [peerId]: nextList },
+        messages: state.selectedUser?._id === peerId || !state.selectedUser ? nextList : state.messages,
+        isMessagesLoading: targetLoading,
         ...(hadExpiredCached
           ? {
               lastMessageByUser: withUpdatedLastMessage(
                 state.lastMessageByUser,
                 peerId,
-                getLatestValidMessage(validCached),
+                getLatestValidMessage(nextList),
                 myId
               ),
             }
           : {}),
       }));
-      if (hadExpiredCached && myId) {
-        setCachedMessages(myId, peerId, validCached);
+      if ((hadExpiredCached || scrubbedStaleCallLog) && myId) {
+        setCachedMessages(myId, peerId, nextList);
       }
-    }
-
-    const cached = validCached.length > 0 ? validCached : undefined;
-    const hasCachedData = Boolean(cached && cached.length > 0 && !forceFull);
-
-    // Show spinner ONLY when no local messages exist yet
-    if (!hasCachedData && !hadExpiredCached) {
-      set({ isMessagesLoading: true, messages: [] });
-    } else {
-      set({ isMessagesLoading: false });
+    } else if (needsLoadingUpdate) {
+      set(targetLoading ? { isMessagesLoading: true, messages: [] } : { isMessagesLoading: false });
     }
 
     try {
@@ -4390,6 +4423,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isTyping: peerTyping,
       typingActivity: peerTyping ? (peerAct || 'typing') : null,
       messages: peerMessages,
+      isMessagesLoading: false,
       editingMessage: null,
       replyingToMessage: null,
     });

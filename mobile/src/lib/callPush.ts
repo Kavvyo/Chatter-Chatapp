@@ -1,4 +1,24 @@
-import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
+import {
+  NativeEventEmitter,
+  NativeModules,
+  Platform,
+  UIManager,
+  requireNativeComponent,
+  type ViewProps,
+} from 'react-native';
+
+export interface TextureVideoViewProps extends ViewProps {
+  streamURL?: string;
+  mirror?: boolean;
+  cornerRadius?: number;
+}
+
+export const NativeTextureVideoView =
+  Platform.OS === 'android' &&
+  typeof UIManager.getViewManagerConfig === 'function' &&
+  Boolean(UIManager.getViewManagerConfig('ChatterTextureVideoView'))
+    ? requireNativeComponent<TextureVideoViewProps>('ChatterTextureVideoView')
+    : null;
 
 export interface NativeCallActionPayload {
   action: 'accept' | 'decline' | 'ring' | 'prewarm' | 'cancel_prewarm' | 'call_cancelled';
@@ -361,6 +381,38 @@ export function subscribeNativeCallControls(
     if (payload?.control === 'toggle_mic' || payload?.control === 'end_call') {
       listener(payload.control);
     }
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export function subscribeNativeCallHold(
+  listener: (onHold: boolean) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onNativeCallHold', (payload: any) => {
+    listener(Boolean(payload?.onHold));
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export function subscribeNativeScreenState(
+  listener: (screenOff: boolean) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onNativeScreenState', (payload: any) => {
+    listener(Boolean(payload?.screenOff));
   });
   return () => {
     try {

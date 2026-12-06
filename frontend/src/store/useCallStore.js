@@ -67,6 +67,7 @@ export const useCallStore = create((set, get) => ({
   remoteAudioMuted: false,
   audioBlocked: false,
   isReconnecting: false,
+  remoteOnHold: false,
   localConnectionQuality: "unknown",
 
   receivingCall: false,
@@ -100,6 +101,7 @@ export const useCallStore = create((set, get) => ({
     socket.off("userBusy");
     socket.off("callFailed");
     socket.off("callHandledElsewhere");
+    socket.off("callHold");
 
     socket.on("incomingCall", (data) => {
       const { callActive, caller, roomName } = get();
@@ -266,6 +268,12 @@ export const useCallStore = create((set, get) => ({
         });
       }
     });
+    socket.on("callHold", (data) => {
+      const { callActive, roomName } = get();
+      if (!callActive) return;
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      set({ remoteOnHold: Boolean(data?.onHold) });
+    });
   },
 
   uninitializeSocketListeners: () => {
@@ -279,6 +287,7 @@ export const useCallStore = create((set, get) => ({
       socket.off("userBusy");
       socket.off("callFailed");
       socket.off("callHandledElsewhere");
+      socket.off("callHold");
     }
   },
 
@@ -805,6 +814,7 @@ export const useCallStore = create((set, get) => ({
       callConnectedAtMs: null,
       callTimeoutId: calleeConnectWatchdog,
       isReconnecting: false,
+      remoteOnHold: false,
       isCaller: false,
     });
 
@@ -893,6 +903,7 @@ export const useCallStore = create((set, get) => ({
       remoteAudioMuted: false,
       audioBlocked: false,
       isReconnecting: false,
+      remoteOnHold: false,
       localConnectionQuality: "unknown",
       receivingCall: false,
       caller: null,

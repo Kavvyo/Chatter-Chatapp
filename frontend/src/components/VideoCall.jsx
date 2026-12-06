@@ -28,6 +28,7 @@ function VideoCall() {
     remoteAudioMuted,
     audioBlocked,
     isReconnecting,
+    remoteOnHold,
     localConnectionQuality,
     targetUser,
     caller,
@@ -130,7 +131,9 @@ function VideoCall() {
     setIsSpeakerMuted((prev) => !prev);
   };
 
-  const statusText = isReconnecting
+  const statusText = remoteOnHold
+    ? "On hold"
+    : isReconnecting
     ? "Reconnecting..."
     : isConnected
     ? formatDuration(callDuration)
