@@ -82,7 +82,7 @@ function getPreviewSummary(
   msg: Message,
   myId?: string | null
 ): { kind: 'sticker' | 'photo' | 'voice' | 'call_voice' | 'call_video' | 'call_missed' | 'text'; label: string } {
-  if (msg.callLog) {
+  if (msg.callLog?.callType && msg.callLog?.status) {
     const isVideo = msg.callLog.callType === 'video';
     const isMine = Boolean(myId && msg.senderId === myId);
     const isIncomingMissed = !isMine && (msg.callLog.status === 'missed' || msg.callLog.status === 'no_answer');
@@ -463,7 +463,7 @@ export default function ChatsTab() {
                 </Text>
               ) : preview ? (
                 <>
-                  {isMine && lastMessage && !lastMessage.callLog && renderOutgoingTick(lastMessage)}
+                  {isMine && lastMessage && !(lastMessage.callLog?.callType && lastMessage.callLog?.status) && renderOutgoingTick(lastMessage)}
                   {preview.kind === 'photo' && (
                     <ImageIcon size={14} color={previewColor} style={styles.inlineIcon} />
                   )}

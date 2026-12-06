@@ -1,5 +1,15 @@
 import mongoose from 'mongoose';
 
+const callLogSchema = new mongoose.Schema(
+    {
+        callType: { type: String, enum: ["voice", "video"] },
+        status: { type: String, enum: ["completed", "missed", "declined", "no_answer", "busy"] },
+        durationSec: { type: Number, default: 0 },
+        roomName: { type: String, default: null },
+    },
+    { _id: false }
+);
+
 const messageSchema = new mongoose.Schema(
     {
         senderId: {
@@ -61,10 +71,8 @@ const messageSchema = new mongoose.Schema(
             voiceDurationMs: { type: Number, default: 0 },
         },
         callLog: {
-            callType: { type: String, enum: ["voice", "video"] },
-            status: { type: String, enum: ["completed", "missed", "declined", "no_answer", "busy"] },
-            durationSec: { type: Number, default: 0 },
-            roomName: { type: String, default: null },
+            type: callLogSchema,
+            default: undefined,
         },
         expiresAt: {
             type: Date,

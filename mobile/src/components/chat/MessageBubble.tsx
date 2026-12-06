@@ -390,13 +390,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         onMoveShouldSetPanResponder: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
-          !messageRef.current.callLog &&
+          !(messageRef.current.callLog?.callType && messageRef.current.callLog?.status) &&
           Math.abs(g.dx) > 12 &&
           Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
         onMoveShouldSetPanResponderCapture: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
-          !messageRef.current.callLog &&
+          !(messageRef.current.callLog?.callType && messageRef.current.callLog?.status) &&
           Math.abs(g.dx) > 16 &&
           Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
         onPanResponderTerminationRequest: () => false,
@@ -791,7 +791,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             onPressReplyQuote={onPressReplyQuote}
             onLongPress={onLongPress ? triggerLongPress : undefined}
           />
-        ) : message.callLog ? (
+        ) : message.callLog?.callType && message.callLog?.status ? (
           (() => {
             const cl = message.callLog;
             const isVideoCall = cl.callType === 'video';

@@ -133,6 +133,18 @@ export const getMessages = async (req, res) => {
                       .lean()
                 : Promise.resolve([]);
 
+        // Strip any empty/default callLog stub left by earlier Mongoose schema defaults so
+        // normal text/image messages never masquerade as call log bubbles on clients.
+        const sanitizeLeanMessages = (list) => {
+            if (!Array.isArray(list)) return [];
+            for (const doc of list) {
+                if (doc && doc.callLog && (!doc.callLog.callType || !doc.callLog.status)) {
+                    delete doc.callLog;
+                }
+            }
+            return list;
+        };
+
         // Preferred gap-free delta sync via monotonic per-conversation `afterSeq`
         const parsedAfterSeq =
             typeof afterSeq === "string" && afterSeq.trim() !== ""
@@ -168,8 +180,8 @@ export const getMessages = async (req, res) => {
             const deletedIds = extractDeletedIds(convDoc);
 
             return res.status(200).json({
-                messages: deltaMessages,
-                updatedMessages,
+                messages: sanitizeLeanMessages(deltaMessages),
+                updatedMessages: sanitizeLeanMessages(updatedMessages),
                 deletedIds,
                 lastSeq: Number(convDoc?.lastSeq) || 0,
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
@@ -218,8 +230,8 @@ export const getMessages = async (req, res) => {
                     const deletedIds = extractDeletedIds(convDoc);
 
                     return res.status(200).json({
-                        messages: deltaMessages,
-                        updatedMessages,
+                        messages: sanitizeLeanMessages(deltaMessages),
+                        updatedMessages: sanitizeLeanMessages(updatedMessages),
                         deletedIds,
                         lastSeq: Number(convDoc?.lastSeq) || 0,
                         clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
@@ -237,7 +249,7 @@ export const getMessages = async (req, res) => {
                     .sort({ createdAt: 1, _id: 1 })
                     .limit(250)
                     .lean();
-                return res.status(200).json(deltaMessages);
+                return res.status(200).json(sanitizeLeanMessages(deltaMessages));
             }
         }
 
@@ -270,7 +282,7 @@ export const getMessages = async (req, res) => {
                 primePairSeq(pairKey, convDoc?.lastSeq);
 
                 return res.status(200).json({
-                    messages: recentDesc.reverse(),
+                    messages: sanitizeLeanMessages(recentDesc.reverse()),
                     lastSeq: Number(convDoc?.lastSeq) || 0,
                     clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                     disappearAfterMs,
@@ -284,7 +296,7 @@ export const getMessages = async (req, res) => {
                 .limit(safeLimit)
                 .lean();
 
-            return res.status(200).json(recentDesc.reverse());
+            return res.status(200).json(sanitizeLeanMessages(recentDesc.reverse()));
         }
 
         if (req.query.syncMeta === "1") {
@@ -300,7 +312,7 @@ export const getMessages = async (req, res) => {
                 getUserPrivacy(userToChatId),
             ]);
             return res.status(200).json({
-                messages: recentDesc.reverse(),
+                messages: sanitizeLeanMessages(recentDesc.reverse()),
                 lastSeq: Number(convDoc?.lastSeq) || 0,
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                 disappearAfterMs,
@@ -314,7 +326,7 @@ export const getMessages = async (req, res) => {
             .sort({ createdAt: -1, _id: -1 })
             .limit(300)
             .lean();
-        res.status(200).json(recentDesc.reverse());
+        res.status(200).json(sanitizeLeanMessages(recentDesc.reverse()));
     } catch (error) {
         console.log('Error in Getmessages: ', error.message);
         res.status(500).json({ message: 'Internal Server Error' });

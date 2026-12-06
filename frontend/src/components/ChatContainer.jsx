@@ -529,7 +529,7 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
           replyPreviewText={replyPreviewText}
           onReply={onReply}
         />
-      ) : message.callLog ? (
+      ) : message.callLog?.callType && message.callLog?.status ? (
         (() => {
           const cl = message.callLog;
           const isVideoCall = cl.callType === "video";
