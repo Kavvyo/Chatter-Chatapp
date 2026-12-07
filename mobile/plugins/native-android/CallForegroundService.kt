@@ -21,6 +21,8 @@ import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.facebook.proguard.annotations.DoNotStrip
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 @DoNotStrip
 class CallForegroundService : Service() {
@@ -51,6 +53,57 @@ class CallForegroundService : Service() {
     @Volatile
     var isIncomingMode: Boolean = false
       private set
+
+    @Volatile
+    var isOngoingForegroundActive: Boolean = false
+      private set
+
+    private val readyHandler = Handler(Looper.getMainLooper())
+    private val ongoingReadyWaiters = CopyOnWriteArrayList<() -> Unit>()
+
+    private fun notifyOngoingForegroundReady() {
+      isOngoingForegroundActive = true
+      val snapshot = ArrayList(ongoingReadyWaiters)
+      ongoingReadyWaiters.clear()
+      for (cb in snapshot) {
+        try {
+          cb()
+        } catch (_: Throwable) {
+        }
+      }
+    }
+
+    /**
+     * Invokes [onReady] the instant CallForegroundService has completed startForeground()
+     * with FOREGROUND_SERVICE_TYPE_MICROPHONE (preventing Android 14/15 silent AudioRecord capture).
+     */
+    fun whenOngoingForegroundReady(timeoutMs: Long, onReady: (Boolean) -> Unit) {
+      if (isOngoingForegroundActive) {
+        onReady(true)
+        return
+      }
+      val settled = AtomicBoolean(false)
+      lateinit var waiter: () -> Unit
+      val timeoutRunnable = Runnable {
+        if (settled.compareAndSet(false, true)) {
+          ongoingReadyWaiters.remove(waiter)
+          onReady(isOngoingForegroundActive)
+        }
+      }
+      waiter = {
+        if (settled.compareAndSet(false, true)) {
+          readyHandler.removeCallbacks(timeoutRunnable)
+          onReady(true)
+        }
+      }
+      ongoingReadyWaiters.add(waiter)
+      if (isOngoingForegroundActive) {
+        ongoingReadyWaiters.remove(waiter)
+        waiter()
+        return
+      }
+      readyHandler.postDelayed(timeoutRunnable, timeoutMs.coerceIn(50L, 1500L))
+    }
 
     fun startIncomingCall(
       context: Context,
@@ -163,6 +216,7 @@ class CallForegroundService : Service() {
       val appCtx = context.applicationContext
       isRunning = false
       isIncomingMode = false
+      isOngoingForegroundActive = false
       try {
         appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
       } catch (_: Throwable) {
@@ -194,14 +248,13 @@ class CallForegroundService : Service() {
     }
 
     if (intent.action == ACTION_STOP_INCOMING) {
-      // If an active ongoing call is already running (isRunning && !isIncomingMode and ONGOING_CALL_NOTIFICATION_ID is active),
-      // only clear the incoming notification; otherwise stop the foreground service completely.
+      // Never kill a newly promoted ongoing call FGS if ACTION_STOP_INCOMING arrives late!
       try {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
       } catch (_: Throwable) {
       }
-      if (!isRunning || isIncomingMode) {
+      if (!isOngoingForegroundActive && (!isRunning || isIncomingMode)) {
         stopSelfSafely()
       }
       return START_NOT_STICKY
@@ -316,6 +369,7 @@ class CallForegroundService : Service() {
 
     promoteToForeground(notification, wantCamera = hasCamera || callType == "video")
     isRunning = true
+    notifyOngoingForegroundReady()
 
     return START_NOT_STICKY
   }
@@ -592,6 +646,7 @@ class CallForegroundService : Service() {
     serviceHandler.removeCallbacks(incomingTimeoutRunnable)
     isRunning = false
     isIncomingMode = false
+    isOngoingForegroundActive = false
     releaseLocks()
     try {
       ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -620,6 +675,7 @@ class CallForegroundService : Service() {
     serviceHandler.removeCallbacks(incomingTimeoutRunnable)
     isRunning = false
     isIncomingMode = false
+    isOngoingForegroundActive = false
     releaseLocks()
     try {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

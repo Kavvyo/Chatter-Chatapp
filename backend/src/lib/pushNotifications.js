@@ -18,7 +18,7 @@ const expoPushClient = axios.create({
 });
 const fcmHttpClient = axios.create({
   httpsAgent: keepAliveAgent,
-  timeout: 4500,
+  timeout: 7000,
   headers: {
     Accept: "application/json",
     "Content-Type": "application/json",
@@ -130,13 +130,22 @@ async function getFcmAccessToken() {
   return fcmTokenRefreshInFlight;
 }
 
-// Proactively warm Google OAuth2 access token shortly after boot (after dotenv.config() runs)
+// Proactively warm Google OAuth2 access token shortly after boot & refresh every 45 min
+// so incoming call pushes NEVER wait 300-500ms on a cold/expired OAuth2 round-trip.
 const warmFcmTimer = setTimeout(() => {
   if (loadFirebaseServiceAccount()) {
     getFcmAccessToken().catch(() => {});
   }
 }, 2000);
 if (typeof warmFcmTimer.unref === "function") warmFcmTimer.unref();
+
+const refreshFcmInterval = setInterval(() => {
+  if (loadFirebaseServiceAccount()) {
+    cachedFcmAccessTokenExpMs = 0; // force proactive refresh ahead of 60-min expiry
+    getFcmAccessToken().catch(() => {});
+  }
+}, 45 * 60 * 1000);
+if (typeof refreshFcmInterval.unref === "function") refreshFcmInterval.unref();
 
 function isValidExpoToken(token) {
   return (
@@ -174,10 +183,10 @@ async function postDirectFcm({
   ttlSeconds = 45,
   notification = null,
   channelId = "",
+  retries = 1,
+  onInvalidToken = null,
 }) {
   if (!isValidFcmToken(fcmToken)) return false;
-  const auth = await getFcmAccessToken();
-  if (!auth) return false;
 
   const message = {
     token: fcmToken.trim(),
@@ -198,22 +207,58 @@ async function postDirectFcm({
     ...(notification ? { notification } : {}),
   };
 
-  try {
-    await fcmHttpClient.post(
-      `https://fcm.googleapis.com/v1/projects/${auth.projectId}/messages:send`,
-      { message },
-      { headers: { Authorization: `Bearer ${auth.token}` } }
-    );
-    return true;
-  } catch (err) {
-    const status = err?.response?.status;
-    if (status === 401) {
-      cachedFcmAccessToken = "";
-      cachedFcmAccessTokenExpMs = 0;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const auth = await getFcmAccessToken();
+    if (!auth) return false;
+    try {
+      await fcmHttpClient.post(
+        `https://fcm.googleapis.com/v1/projects/${auth.projectId}/messages:send`,
+        { message },
+        { headers: { Authorization: `Bearer ${auth.token}` } }
+      );
+      return true;
+    } catch (err) {
+      const status = err?.response?.status;
+      const errObj = err?.response?.data?.error;
+      const details = Array.isArray(errObj?.details) ? errObj.details : [];
+      const fcmErrorCode = details.find((d) => d?.errorCode)?.errorCode || errObj?.status || "";
+      const isUnregistered =
+        status === 404 ||
+        fcmErrorCode === "UNREGISTERED" ||
+        fcmErrorCode === "NOT_FOUND" ||
+        String(errObj?.message || "").includes("Requested entity was not found");
+
+      if (isUnregistered) {
+        if (typeof onInvalidToken === "function") {
+          try {
+            onInvalidToken();
+          } catch {
+            // ignore
+          }
+        }
+        console.warn("[Push] Direct FCM token unregistered, falling back to Expo Push");
+        return false;
+      }
+
+      if (status === 401) {
+        cachedFcmAccessToken = "";
+        cachedFcmAccessTokenExpMs = 0;
+      }
+
+      const retryable = !status || status === 401 || status === 429 || status >= 500;
+      if (attempt < retries && retryable) {
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+
+      console.warn(
+        "[Push] Direct FCM send failed, falling back to Expo Push:",
+        errObj?.message || err?.message || err
+      );
+      return false;
     }
-    console.warn("[Push] Direct FCM send failed, falling back to Expo Push:", err?.response?.data?.error?.message || err?.message || err);
-    return false;
   }
+  return false;
 }
 
 async function postExpoPush(payload, retries = 0) {
@@ -259,6 +304,7 @@ export async function sendIncomingCallPush({
   livekitUrl,
   callerScreenshotPrivacy = true,
   signalToken = "",
+  onInvalidToken = null,
 }) {
   const data = {
     type: "incoming_call",
@@ -274,13 +320,15 @@ export async function sendIncomingCallPush({
     sentAt: String(Date.now()),
   };
 
-  // Fast path: Direct FCM HTTP v1 (skips US Expo Push relay hop)
+  // Fast path: Direct FCM HTTP v1 (skips US Expo Push relay hop, retries transient failures once)
   if (isValidFcmToken(fcmToken)) {
     const sentDirect = await postDirectFcm({
       fcmToken,
       data,
       priority: "HIGH",
       ttlSeconds: 45,
+      retries: 1,
+      onInvalidToken,
     });
     if (sentDirect) return true;
   }

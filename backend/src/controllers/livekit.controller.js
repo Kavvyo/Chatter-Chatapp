@@ -1,6 +1,10 @@
 import jwt from "jsonwebtoken";
 import { AccessToken } from "livekit-server-sdk";
-import { handleCallSignalAction } from "../lib/socket.js";
+import {
+  getCallSessionState,
+  handleCallSignalAction,
+  initiateCallSession,
+} from "../lib/socket.js";
 
 export const getLiveKitToken = async (req, res) => {
   try {
@@ -108,5 +112,45 @@ export const handleNativeCallSignal = async (req, res) => {
   } catch (error) {
     console.error("Error handling native call signal:", error?.message || error);
     return res.status(500).json({ ok: false, message: "Internal Server Error" });
+  }
+};
+
+export const initiateCallHttp = async (req, res) => {
+  try {
+    const { userToCall, roomName, callType, receiverName, name, avatar } = req.body || {};
+    if (!userToCall || !roomName) {
+      return res.status(400).json({ ok: false, reason: "invalid", message: "userToCall and roomName are required" });
+    }
+    const caller = req.user;
+    const result = await initiateCallSession({
+      callerId: caller._id.toString(),
+      targetId: userToCall.toString(),
+      roomName: roomName.toString(),
+      name: name || caller.fullName || "User",
+      avatar: avatar !== undefined ? avatar : (caller.profilePic || ""),
+      callType: callType === "voice" || callType === "audio" ? "voice" : "video",
+      receiverName: receiverName || "User",
+      callerSocket: null,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Error initiating call over HTTP:", error?.message || error);
+    return res.status(500).json({ ok: false, reason: "error", message: "Call setup failed" });
+  }
+};
+
+export const getCallStateHttp = async (req, res) => {
+  try {
+    const { roomName } = req.query;
+    if (!roomName || typeof roomName !== "string") {
+      return res.status(400).json({ exists: false, active: false, answered: false, ringing: false });
+    }
+    const state = getCallSessionState({
+      roomName,
+      userId: req.user._id.toString(),
+    });
+    return res.status(200).json(state);
+  } catch {
+    return res.status(500).json({ exists: false, active: false, answered: false, ringing: false });
   }
 };

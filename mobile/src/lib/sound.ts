@@ -3,6 +3,8 @@ import {
   playNativeEndCallTone,
   playNativeIncomingRingtone,
   playNativeOutgoingRingback,
+  playNativeReconnectTone,
+  stopNativeReconnectTone,
   stopNativeRinging,
 } from './callAudio';
 import { areNotificationsMuted } from './notifications';
@@ -43,10 +45,22 @@ export function playEndCallTone() {
 }
 
 /**
- * Immediately stops all ringtone audio, outgoing ringback, and vibration.
+ * Play gentle WhatsApp-style reconnect cue while recovering a dropped network link.
+ */
+export function playReconnectTone() {
+  playNativeReconnectTone();
+}
+
+export function stopReconnectTone() {
+  stopNativeReconnectTone();
+}
+
+/**
+ * Immediately stops all ringtone audio, outgoing ringback, reconnect tone, and vibration.
  */
 export async function stopCallSounds() {
   stopNativeRinging();
+  stopNativeReconnectTone();
   if (vibrationActive) {
     try {
       Vibration.cancel();

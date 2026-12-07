@@ -26,8 +26,11 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class IncomingCallActivity : Activity() {
@@ -483,7 +486,39 @@ class IncomingCallActivity : Activity() {
     finishAndRemoveTaskSafely()
   }
 
+  private fun avatarCacheFile(urlStr: String): File {
+    val dir = File(cacheDir, "call_avatars")
+    if (!dir.exists()) dir.mkdirs()
+    val digest = try {
+      MessageDigest.getInstance("SHA-256")
+        .digest(urlStr.toByteArray(Charsets.UTF_8))
+        .take(12)
+        .joinToString("") { "%02x".format(it) }
+    } catch (_: Throwable) {
+      urlStr.hashCode().toString()
+    }
+    return File(dir, "$digest.jpg")
+  }
+
   private fun loadFullScreenAvatar(urlStr: String, target: ImageView) {
+    val cacheFile = avatarCacheFile(urlStr)
+    var renderedCached = false
+    if (cacheFile.exists() && cacheFile.length() > 0L) {
+      try {
+        val cachedBmp = BitmapFactory.decodeFile(cacheFile.absolutePath)
+        if (cachedBmp != null) {
+          target.setImageBitmap(cachedBmp)
+          target.alpha = 1f
+          renderedCached = true
+          // Fresh cache (<24h) -> 0ms instant portrait, zero network needed!
+          if (System.currentTimeMillis() - cacheFile.lastModified() < 24L * 60L * 60L * 1000L) {
+            return
+          }
+        }
+      } catch (_: Throwable) {
+      }
+    }
+
     val executor = Executors.newSingleThreadExecutor()
     executor.execute {
       try {
@@ -493,12 +528,18 @@ class IncomingCallActivity : Activity() {
           doInput = true
         }
         conn.connect()
-        conn.inputStream.use { stream ->
-          val raw: Bitmap = BitmapFactory.decodeStream(stream) ?: return@execute
-          runOnUiThread {
-            if (!isFinishing && !isDestroyed) {
-              target.setImageBitmap(raw)
-              target.animate().alpha(1f).setDuration(200L).start()
+        val bytes = conn.inputStream.use { it.readBytes() }
+        if (bytes.isEmpty()) return@execute
+        try {
+          FileOutputStream(cacheFile).use { it.write(bytes) }
+        } catch (_: Throwable) {
+        }
+        val raw: Bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@execute
+        runOnUiThread {
+          if (!isFinishing && !isDestroyed) {
+            target.setImageBitmap(raw)
+            if (!renderedCached) {
+              target.animate().alpha(1f).setDuration(180L).start()
             }
           }
         }

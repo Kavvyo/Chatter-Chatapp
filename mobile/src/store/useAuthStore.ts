@@ -97,6 +97,12 @@ function prewarmLiveKitDnsOnce(livekitUrl?: string) {
   fetch(httpUrl, { method: 'HEAD' }).catch(() => {
     lastPrewarmedLiveKitHost = '';
   });
+  try {
+    const { callEngine } = require('../lib/callEngine');
+    callEngine.prewarmLiveKitRegion(trimmed);
+  } catch {
+    // ignore
+  }
 }
 
 function clearSocketTimers() {

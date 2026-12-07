@@ -211,6 +211,29 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun waitForCallForegroundServiceReady(timeoutMs: Double, promise: Promise) {
+    try {
+      val safeMs = if (timeoutMs > 0) timeoutMs.toLong() else 350L
+      CallPushBridge.waitForOngoingCallFgsReady(safeMs) { ready ->
+        promise.resolve(ready)
+      }
+    } catch (_: Throwable) {
+      promise.resolve(false)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun getCurrentNetworkTransport(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.getCurrentNetworkTransport(reactContext))
+    } catch (_: Throwable) {
+      promise.resolve("unknown")
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun updateCallPipState(data: ReadableMap) {
     try {
       val active = data.hasKey("active") && !data.isNull("active") && data.getBoolean("active")

@@ -14,7 +14,25 @@ import {
 let globalsRegistered = false;
 let audioSessionActive = false;
 let activeSpeakerPref: boolean | null = null;
-let startSessionPromise: Promise<void> | null = null;
+let audioOpQueue: Promise<void> = Promise.resolve();
+let pendingStopTimer: ReturnType<typeof setTimeout> | null = null;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function enqueueAudioOp(op: () => Promise<void>): Promise<void> {
+  const next = audioOpQueue.then(op, op);
+  audioOpQueue = next.catch(() => {});
+  return next;
+}
+
+export function cancelPendingStopLiveKitCallAudio(): void {
+  if (pendingStopTimer) {
+    clearTimeout(pendingStopTimer);
+    pendingStopTimer = null;
+  }
+}
 
 /**
  * True when compiled with native @livekit/react-native & @livekit/react-native-webrtc modules.
@@ -91,25 +109,40 @@ export async function setLiveKitSpeakerphoneOn(useSpeaker: boolean): Promise<voi
 
 /**
  * Starts the native LiveKit communication audio session (owning Android AudioFocus,
- * MODE_IN_COMMUNICATION, and Bluetooth/headset/speaker/earpiece routing) while delegating
- * only the ear proximity screen-off lock to CallAudioModule so neither fights over AudioFocus.
+ * MODE_IN_COMMUNICATION, and Bluetooth/headset/speaker/earpiece routing) via a strictly
+ * serialized queue so start/stop transitions never race AudioSwitchManager's Main-thread handler.
  */
 export async function startLiveKitCallAudio(
   useSpeaker: boolean,
-  proximityEnabled: boolean
+  proximityEnabled: boolean,
+  forceRestart = false
 ): Promise<void> {
   if (Platform.OS === 'web') return;
+
+  cancelPendingStopLiveKitCallAudio();
 
   if (!isNativeLiveKitAvailable()) {
     legacyStartCallAudio(useSpeaker, proximityEnabled);
     return;
   }
 
-  const runStart = async () => {
+  await enqueueAudioOp(async () => {
     try {
       const preferredOutputList: ('speaker' | 'earpiece' | 'headset' | 'bluetooth')[] = useSpeaker
         ? ['bluetooth', 'headset', 'speaker', 'earpiece']
         : ['bluetooth', 'headset', 'earpiece', 'speaker'];
+
+      if (forceRestart && audioSessionActive) {
+        audioSessionActive = false;
+        activeSpeakerPref = null;
+        try {
+          await AudioSession.stopAudioSession();
+        } catch {
+          // ignore
+        }
+        // Let Android Main looper execute audioSwitch.stop() + audioSwitch = null before start()
+        await sleepMs(50);
+      }
 
       if (!audioSessionActive) {
         await AudioSession.configureAudio({
@@ -124,6 +157,12 @@ export async function startLiveKitCallAudio(
         await AudioSession.startAudioSession();
         audioSessionActive = true;
         activeSpeakerPref = useSpeaker;
+        // Give AudioSwitch's Main-thread activate() runnable time to enter MODE_IN_COMMUNICATION
+        // before WebRTC opens AudioRecord/AudioTrack.
+        if (Platform.OS === 'android') {
+          await sleepMs(75);
+        }
+        await setLiveKitSpeakerphoneOn(useSpeaker);
       } else if (activeSpeakerPref !== useSpeaker) {
         activeSpeakerPref = useSpeaker;
         await setLiveKitSpeakerphoneOn(useSpeaker);
@@ -135,30 +174,17 @@ export async function startLiveKitCallAudio(
     }
 
     setProximityEnabled(proximityEnabled);
-  };
-
-  if (startSessionPromise) {
-    await startSessionPromise.catch(() => {});
-    if (activeSpeakerPref !== useSpeaker) {
-      activeSpeakerPref = useSpeaker;
-      await setLiveKitSpeakerphoneOn(useSpeaker);
-    }
-    setProximityEnabled(proximityEnabled);
-    return;
-  }
-
-  startSessionPromise = runStart().finally(() => {
-    startSessionPromise = null;
   });
-  await startSessionPromise;
 }
 
 /**
  * Stops the active LiveKit audio session and releases proximity wake lock.
+ * Serialized with startLiveKitCallAudio so rapid retries never race AudioSwitchManager.
  */
 export async function stopLiveKitCallAudio(): Promise<void> {
   if (Platform.OS === 'web') return;
 
+  cancelPendingStopLiveKitCallAudio();
   setProximityEnabled(false);
 
   if (!isNativeLiveKitAvailable()) {
@@ -166,13 +192,33 @@ export async function stopLiveKitCallAudio(): Promise<void> {
     return;
   }
 
-  if (audioSessionActive) {
-    audioSessionActive = false;
-    activeSpeakerPref = null;
-    try {
-      await AudioSession.stopAudioSession();
-    } catch {
-      // ignore teardown errors
+  await enqueueAudioOp(async () => {
+    if (audioSessionActive) {
+      audioSessionActive = false;
+      activeSpeakerPref = null;
+      try {
+        await AudioSession.stopAudioSession();
+      } catch {
+        // ignore teardown errors
+      }
+      // Allow Android Main looper to execute audioSwitch.stop() + audioSwitch = null before any next start()
+      if (Platform.OS === 'android') {
+        await sleepMs(50);
+      }
     }
-  }
+  });
+}
+
+/**
+ * Schedules a cancelable delayed stop so an end-call chime finishes cleanly,
+ * while immediately aborting if a new call starts before the timer fires.
+ */
+export function scheduleStopLiveKitCallAudio(delayMs = 420): void {
+  if (Platform.OS === 'web') return;
+  cancelPendingStopLiveKitCallAudio();
+  setProximityEnabled(false);
+  pendingStopTimer = setTimeout(() => {
+    pendingStopTimer = null;
+    stopLiveKitCallAudio().catch(() => {});
+  }, Math.max(0, delayMs));
 }

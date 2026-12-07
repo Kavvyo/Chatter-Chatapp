@@ -26,6 +26,9 @@ import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -162,9 +165,15 @@ object CallPushBridge {
   @Volatile
   private var isLocalExternalHoldActive: Boolean = false
 
+  @Volatile
+  private var callActiveStartedAtMs: Long = 0L
+
   private var audioModeChangedListener: Any? = null
   private var audioRecordingCallback: Any? = null
   private var screenStateReceiver: BroadcastReceiver? = null
+  private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
+  private var lastActiveNetworkHandle: Long = -1L
+  private var lastNetworkTransport: String = "unknown"
   private var registeredMonitorContext: Context? = null
 
   @Volatile
@@ -528,6 +537,55 @@ object CallPushBridge {
     CallForegroundService.stop(context.applicationContext)
   }
 
+  fun waitForOngoingCallFgsReady(timeoutMs: Long, onReady: (Boolean) -> Unit) {
+    CallForegroundService.whenOngoingForegroundReady(timeoutMs, onReady)
+  }
+
+  fun getCurrentNetworkTransport(context: Context): String {
+    return try {
+      val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return "unknown"
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val net = cm.activeNetwork ?: return "none"
+        val caps = cm.getNetworkCapabilities(net) ?: return "unknown"
+        classifyTransport(caps)
+      } else {
+        "unknown"
+      }
+    } catch (_: Throwable) {
+      "unknown"
+    }
+  }
+
+  private fun classifyTransport(caps: NetworkCapabilities): String {
+    return when {
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+      else -> "other"
+    }
+  }
+
+  private fun emitNetworkChangedToJs(available: Boolean, transport: String, switched: Boolean) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putBoolean("available", available)
+            putString("transport", transport)
+            putBoolean("switched", switched)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onNativeNetworkChanged", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   fun isReactContextActive(): Boolean {
     val ctx = reactContextRef ?: return false
     return ctx.hasActiveReactInstance()
@@ -600,6 +658,14 @@ object CallPushBridge {
       }
       audioModeChangedListener = null
       audioRecordingCallback = null
+      try {
+        val cm = regCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        activeNetworkCallback?.let { cm?.unregisterNetworkCallback(it) }
+      } catch (_: Throwable) {
+      }
+      activeNetworkCallback = null
+      lastActiveNetworkHandle = -1L
+      lastNetworkTransport = "unknown"
       return
     }
 
@@ -648,7 +714,13 @@ object CallPushBridge {
               mode == AudioManager.MODE_CALL_SCREENING)
 
         var micSilencedByOtherApp = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val callElapsedMs = if (callActiveStartedAtMs > 0L) {
+          System.currentTimeMillis() - callActiveStartedAtMs
+        } else {
+          0L
+        }
+        // Ignore transient Android 14/15 AudioRecord startup silencing during the first 1.8s of a call
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && callElapsedMs >= 1800L) {
           try {
             val configs: List<AudioRecordingConfiguration> = am.activeRecordingConfigurations
             if (configs.isNotEmpty() && configs.any { it.isClientSilenced }) {
@@ -683,6 +755,55 @@ object CallPushBridge {
         am.registerAudioRecordingCallback(recCb, ringHandler)
       }
     } catch (_: Throwable) {
+    }
+
+    // 3. Proactive network-handoff monitor (Wi-Fi <-> 4G/5G): notifies JS in <20ms so CallEngine
+    // triggers instant ICE restart & adapts video bitrate instead of waiting 8s for ICE timeouts!
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      try {
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+          val initialNet = cm.activeNetwork
+          lastActiveNetworkHandle = initialNet?.networkHandle ?: -1L
+          lastNetworkTransport = initialNet?.let { cm.getNetworkCapabilities(it)?.let(::classifyTransport) } ?: "unknown"
+
+          val netCb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+              val handle = network.networkHandle
+              val caps = cm.getNetworkCapabilities(network)
+              val transport = caps?.let(::classifyTransport) ?: "unknown"
+              val switched = lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle
+              lastActiveNetworkHandle = handle
+              lastNetworkTransport = transport
+              if (switched) {
+                emitNetworkChangedToJs(available = true, transport = transport, switched = true)
+              }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+              val handle = network.networkHandle
+              val transport = classifyTransport(networkCapabilities)
+              val switched =
+                (lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle) ||
+                  (lastNetworkTransport != "unknown" && transport != lastNetworkTransport)
+              lastActiveNetworkHandle = handle
+              lastNetworkTransport = transport
+              if (switched) {
+                emitNetworkChangedToJs(available = true, transport = transport, switched = true)
+              }
+            }
+
+            override fun onLost(network: Network) {
+              if (network.networkHandle == lastActiveNetworkHandle) {
+                emitNetworkChangedToJs(available = false, transport = "none", switched = false)
+              }
+            }
+          }
+          activeNetworkCallback = netCb
+          cm.registerDefaultNetworkCallback(netCb)
+        }
+      } catch (_: Throwable) {
+      }
     }
   }
 
@@ -729,11 +850,15 @@ object CallPushBridge {
     isCameraOff: Boolean,
   ) {
     val normalizedType = if (callType == "voice" || callType == "audio") "voice" else "video"
+    val wasActive = isCallActiveForPip
     isCallActiveForPip = active
     activeCallType = normalizedType
     activeCallIsMicMuted = isMicMuted
     activeCallIsCameraOff = isCameraOff
-    if (!active) {
+    if (active && !wasActive) {
+      callActiveStartedAtMs = System.currentTimeMillis()
+    } else if (!active) {
+      callActiveStartedAtMs = 0L
       lastAcceptedCallId = null
     }
 

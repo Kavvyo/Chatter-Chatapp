@@ -12,6 +12,7 @@ import * as SystemUI from 'expo-system-ui';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import { useAuthStore } from '../store/useAuthStore';
 import { useThemeStore } from '../store/useThemeStore';
+import { callEngine } from '../lib/callEngine';
 import { useCallStore } from '../store/useCallStore';
 import { useChatStore } from '../store/useChatStore';
 import { useFriendsStore } from '../store/useFriendsStore';
@@ -34,6 +35,7 @@ import {
   subscribeNativeCallControls,
   subscribeNativeCallHold,
   subscribeNativeIncomingCalls,
+  subscribeNativeNetworkChanged,
   subscribeOpenChatFromNotification,
 } from '../lib/callPush';
 import { axiosInstance } from '../lib/axios';
@@ -377,6 +379,9 @@ export default function RootLayout() {
     const unsubHold = subscribeNativeCallHold((onHold) => {
       useCallStore.getState().setLocalCallHold(onHold);
     });
+    const unsubNetwork = subscribeNativeNetworkChanged((event) => {
+      callEngine.handleNetworkChange(event);
+    });
 
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
@@ -388,6 +393,7 @@ export default function RootLayout() {
       unsubIncoming();
       unsubControls();
       unsubHold();
+      unsubNetwork();
     };
   }, []);
 

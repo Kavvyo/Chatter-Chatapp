@@ -3,11 +3,14 @@ import { create } from 'zustand';
 import { Socket } from 'socket.io-client';
 import { useAuthStore } from './useAuthStore';
 import { useToastStore } from './useToastStore';
-import { playRingtone, playOutgoingRingback, playEndCallTone, stopCallSounds } from '../lib/sound';
+import { playRingtone, playOutgoingRingback, playEndCallTone, stopCallSounds, stopReconnectTone } from '../lib/sound';
+import { callEngine } from '../lib/callEngine';
 import { hasCallPermissions, requestCallPermissions, type CallPermissionResult } from '../lib/permissions';
 import { axiosInstance } from '../lib/axios';
 import { setProximityEnabled } from '../lib/callAudio';
 import {
+  cancelPendingStopLiveKitCallAudio,
+  scheduleStopLiveKitCallAudio,
   startLiveKitCallAudio,
   setLiveKitSpeakerphoneOn,
   stopLiveKitCallAudio,
@@ -232,6 +235,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
 
       case 'RECONNECTED': {
+        stopReconnectTone();
         if (get().callActive) {
           set({ isReconnecting: false });
         }
@@ -287,7 +291,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
       case 'ROOM_DISCONNECTED': {
         if (get().callActive) {
-          get().leaveCall(false);
+          get().leaveCall(true);
         }
         break;
       }
@@ -394,7 +398,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
 
       if (callActive && caller && caller.toString() !== data.from?.toString()) {
-        socket.emit('userBusy', { to: data.from });
+        socket.emit('userBusy', { to: data.from, roomName: data.roomName || '' });
         return;
       }
 
@@ -454,6 +458,10 @@ export const useCallStore = create<CallState>((set, get) => ({
         playRingtone();
       }
 
+      if (data.token && data.url && data.roomName) {
+        callEngine.prewarmIncoming(String(data.roomName), String(data.url), String(data.token));
+      }
+
       set({
         receivingCall: true,
         preConnectCall: null,
@@ -487,15 +495,18 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
     });
 
-    socket.on('callAccepted', () => {
-      stopCallSounds();
+    socket.on('callAccepted', (data?: any) => {
       const { callTimeoutId, roomName, preparedToken, preparedUrl, callStatus } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      stopCallSounds();
       if (callTimeoutId) clearTimeout(callTimeoutId);
       set({
         callAccepted: true,
         callStatus: callStatus === 'connected' ? 'connected' : 'connecting',
         callTimeoutId: null,
       });
+
+      callEngine.onCallerCallAccepted();
 
       if (roomName && (!preparedToken || !preparedUrl)) {
         get().resolveCallCredentials(roomName);
@@ -522,7 +533,10 @@ export const useCallStore = create<CallState>((set, get) => ({
       useToastStore.getState().showToast('Call ended', 'info');
     });
 
-    socket.on('callRejected', () => {
+    socket.on('callRejected', (data?: any) => {
+      const { callActive, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      if (!callActive) return;
       dismissIncomingCallNotifications();
       get().clearPreConnectCall();
       stopCallSounds();
@@ -530,21 +544,28 @@ export const useCallStore = create<CallState>((set, get) => ({
       useToastStore.getState().showToast('Call was declined', 'info');
     });
 
-    socket.on('userBusy', () => {
+    socket.on('userBusy', (data?: any) => {
+      const { callActive, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      if (!callActive) return;
       stopCallSounds();
       get().leaveCall(false);
       useToastStore.getState().showToast('User is busy on another call', 'error');
     });
 
-    socket.on('callFailed', (data: any) => {
+    socket.on('callFailed', (data?: any) => {
+      const { callActive, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      if (!callActive) return;
       stopCallSounds();
       get().leaveCall(false);
       useToastStore.getState().showToast(data?.message || 'User is unavailable', 'error');
     });
 
-    socket.on('callHandledElsewhere', () => {
+    socket.on('callHandledElsewhere', (data?: any) => {
+      const { receivingCall, callActive, callAccepted, preConnectCall, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
       dismissIncomingCallNotifications();
-      const { receivingCall, callActive, callAccepted, preConnectCall } = get();
       // Never cancel if THIS device is currently accepting or already in the call!
       if (callActive || callAccepted) return;
       if (preConnectCall) {
@@ -552,6 +573,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
       if (receivingCall) {
         stopCallSounds();
+        callEngine.teardown();
         set({
           receivingCall: false,
           preConnectCall: null,
@@ -642,6 +664,8 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (get().callActive && get().roomName === roomName) {
       set({ preparedToken: token, preparedUrl: url });
+      // Activate singleton CallEngine directly from store (0ms — never waits on React useEffect!)
+      callEngine.activateCall(roomName, url, token);
     }
 
     return { token, url };
@@ -651,7 +675,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     const authUser = useAuthStore.getState().authUser;
     const socket = useAuthStore.getState().socket;
 
-    if (!socket || !authUser) return;
+    if (!authUser) return;
 
     // 1. Fast-path cached permissions (0ms on repeat calls), else request system permissions
     if (!grantedCallPermCache[type]) {
@@ -666,6 +690,19 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (get().callActive) {
       get().leaveCall(false);
+    }
+
+    // Cancel any delayed AudioSession teardown from a previous call synchronously!
+    cancelPendingStopLiveKitCallAudio();
+
+    // If Socket.IO is disconnected or waking up from Doze, nudge reconnection in parallel
+    // while our dual-path HTTP fallback guarantees the callee STILL rings on the 1st try!
+    if (socket && !socket.connected) {
+      try {
+        socket.connect();
+      } catch {
+        // ignore
+      }
     }
 
     const roomName = `call_${authUser._id}_${userToCall._id}_${Date.now()}`;
@@ -721,53 +758,93 @@ export const useCallStore = create<CallState>((set, get) => ({
       localConnectionQuality: 'unknown',
     });
 
-    // 2. Emit callUser to backend and retrieve caller's LiveKit token
-    const socketAuthPromise = new Promise<{ token: string; url: string } | null>((resolve) => {
-      const fallbackTimer = setTimeout(() => resolve(null), 3000);
-      socket.emit(
-        'callUser',
-        {
-          userToCall: userToCall._id,
-          roomName,
-          from: authUser._id,
-          name: authUser.fullName,
-          avatar: authUser.profilePic,
-          callType: type,
-          receiverName: userToCall.fullName,
-        },
-        (ack: any) => {
-          clearTimeout(fallbackTimer);
-          if (typeof ack?.peerScreenshotPrivacy === 'boolean') {
-            try {
-              const { usePrivacyStore } = require('./usePrivacyStore');
-              usePrivacyStore
-                .getState()
-                .setPeerScreenshotPrivacy(String(userToCall._id), ack.peerScreenshotPrivacy);
-            } catch {
-              // ignore
-            }
-            if (get().callActive && get().roomName === roomName) {
-              set((s) => ({
-                targetUser: s.targetUser
-                  ? { ...s.targetUser, screenshotPrivacy: ack.peerScreenshotPrivacy }
-                  : s.targetUser,
-              }));
-            }
-          }
-          if (ack?.ok && ack?.token && ack?.url) {
-            resolve({ token: ack.token, url: ack.url });
-          } else {
-            resolve(null);
-          }
-        }
-      );
-    });
+    // FaceTime/WhatsApp-style instant t=0ms local camera preview while calling/ringing!
+    if (type === 'video') {
+      callEngine.startOutgoingLocalPreview('user');
+    }
 
-    socketAuthPromise.then((auth) => {
-      if (get().callActive && get().roomName === roomName) {
-        get().resolveCallCredentials(roomName, auth?.token, auth?.url);
+    const callPayload = {
+      userToCall: userToCall._id,
+      roomName,
+      from: authUser._id,
+      name: authUser.fullName,
+      avatar: authUser.profilePic,
+      callType: type,
+      receiverName: userToCall.fullName,
+    };
+
+    const applyPeerPrivacy = (peerPrivacy: unknown) => {
+      if (typeof peerPrivacy !== 'boolean') return;
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore
+          .getState()
+          .setPeerScreenshotPrivacy(String(userToCall._id), peerPrivacy);
+      } catch {
+        // ignore
       }
-    });
+      if (get().callActive && get().roomName === roomName) {
+        set((s) => ({
+          targetUser: s.targetUser
+            ? { ...s.targetUser, screenshotPrivacy: peerPrivacy }
+            : s.targetUser,
+        }));
+      }
+    };
+
+    // 2. Dual-path call initiation (fixes first-call stalls on half-open / Doze sockets!):
+    // Try Socket.IO first with a fast 1.4s ACK deadline; if disconnected or socket is zombie/half-open,
+    // immediately invoke idempotent POST /api/livekit/call over HTTPS so the callee ALWAYS rings!
+    const initiateOverSocket = (): Promise<any | null> =>
+      new Promise((resolve) => {
+        if (!socket?.connected) {
+          resolve(null);
+          return;
+        }
+        const timer = setTimeout(() => resolve(null), 1400);
+        socket.emit('callUser', callPayload, (ack: any) => {
+          clearTimeout(timer);
+          resolve(ack || null);
+        });
+      });
+
+    const initiateDualPath = async () => {
+      let result = await initiateOverSocket();
+
+      // Socket unavailable or half-open zombie -> use idempotent HTTPS call initiation immediately!
+      if (!result && get().callActive && get().roomName === roomName) {
+        try {
+          const res = await axiosInstance.post('/livekit/call', callPayload, { timeout: 8000 });
+          result = res?.data || null;
+        } catch (err: any) {
+          result = {
+            ok: false,
+            reason: 'network',
+            message: err?.response?.data?.message || 'Could not reach server to place call',
+          };
+        }
+      }
+
+      if (!get().callActive || get().roomName !== roomName) return;
+
+      applyPeerPrivacy(result?.peerScreenshotPrivacy);
+
+      if (result?.ok && result?.token && result?.url) {
+        get().resolveCallCredentials(roomName, result.token, result.url);
+      } else if (result?.ok) {
+        get().resolveCallCredentials(roomName, null, null);
+      } else {
+        const reasonMsg =
+          result?.reason === 'busy'
+            ? 'User is busy on another call'
+            : result?.message || 'Unable to connect call';
+        stopCallSounds();
+        get().leaveCall(false);
+        useToastStore.getState().showToast(reasonMsg, 'error');
+      }
+    };
+
+    initiateDualPath().catch(() => {});
 
     const timeoutId = setTimeout(() => {
       if (!get().callAccepted && get().callActive && get().roomName === roomName) {
@@ -800,6 +877,8 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
     }, 55_000);
 
+    callEngine.prewarmIncoming(targetRoom, String(data.url), String(data.token));
+
     set({
       preConnectCall: {
         roomName: targetRoom,
@@ -818,6 +897,9 @@ export const useCallStore = create<CallState>((set, get) => ({
       clearTimeout(preConnectExpiryTimer);
       preConnectExpiryTimer = null;
     }
+    if (!get().callActive) {
+      callEngine.teardown();
+    }
     set({ preConnectCall: null });
   },
 
@@ -833,6 +915,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     if (receivingCall && !callActive && !callAccepted) {
       if (!cancelledRoomName || !roomName || roomName === cancelledRoomName) {
         stopCallSounds();
+        callEngine.teardown();
         if (preConnectExpiryTimer) {
           clearTimeout(preConnectExpiryTimer);
           preConnectExpiryTimer = null;
@@ -932,6 +1015,9 @@ export const useCallStore = create<CallState>((set, get) => ({
     if (autoAccept) {
       await get().answerCall();
     } else {
+      if (data.token && data.url && data.roomName) {
+        callEngine.prewarmIncoming(String(data.roomName), String(data.url), String(data.token));
+      }
       const liveSocket = useAuthStore.getState().socket;
       if (liveSocket?.connected && data.from) {
         liveSocket.emit('callRinging', { to: data.from, roomName: data.roomName || '' });
@@ -1023,6 +1109,8 @@ export const useCallStore = create<CallState>((set, get) => ({
     const initialSpeaker = callType === 'video';
     const currentTargetName = get().targetUser?.fullName || get().callerName || 'Chatter Call';
 
+    cancelPendingStopLiveKitCallAudio();
+
     if (Platform.OS === 'android') {
       startNativeCallForegroundService({
         callerName: currentTargetName,
@@ -1044,15 +1132,39 @@ export const useCallStore = create<CallState>((set, get) => ({
     const prevTimeout = get().callTimeoutId;
     if (prevTimeout) clearTimeout(prevTimeout);
 
-    // Callee connect watchdog: if caller already hung up / never appears in the LiveKit room,
-    // never leave callee stuck on "Connecting..." forever.
-    const calleeConnectWatchdog = setTimeout(() => {
+    // Callee connect watchdog (22s): tolerates slow 4G cold starts, and double-checks authoritative
+    // server state before giving up so we never kill an active slow handshake.
+    const calleeConnectWatchdog = setTimeout(async () => {
       const live = get();
-      if (live.callActive && !live.isCaller && live.roomName === roomName && live.callStatus !== 'connected') {
-        useToastStore.getState().showToast('Call ended', 'info');
-        live.leaveCall(false);
+      if (!live.callActive || live.isCaller || live.roomName !== roomName || live.callStatus === 'connected') {
+        return;
       }
-    }, 10_000);
+      try {
+        const res = await axiosInstance.get('/livekit/call-state', {
+          params: { roomName },
+          timeout: 3000,
+        });
+        if (res?.data?.exists && res?.data?.active) {
+          // Call is still alive on server -> give 10s final grace for media ICE to finish
+          const finalWatchdog = setTimeout(() => {
+            const cur = get();
+            if (cur.callActive && !cur.isCaller && cur.roomName === roomName && cur.callStatus !== 'connected') {
+              useToastStore.getState().showToast('Call ended', 'info');
+              cur.leaveCall(false);
+            }
+          }, 10_000);
+          set({ callTimeoutId: finalWatchdog });
+          return;
+        }
+      } catch {
+        // Fall through to end
+      }
+      const after = get();
+      if (after.callActive && !after.isCaller && after.roomName === roomName && after.callStatus !== 'connected') {
+        useToastStore.getState().showToast('Call ended', 'info');
+        after.leaveCall(false);
+      }
+    }, 22_000);
 
     set({
       callAccepted: true,
@@ -1097,7 +1209,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (targetCaller) {
       if (socket?.connected) {
-        socket.emit('rejectCall', { to: targetCaller });
+        socket.emit('rejectCall', { to: targetCaller, ...(roomName ? { roomName } : {}) });
       } else {
         set({ pendingDeclineCallerId: targetCaller });
         axiosInstance
@@ -1120,6 +1232,8 @@ export const useCallStore = create<CallState>((set, get) => ({
       clearTimeout(preConnectExpiryTimer);
       preConnectExpiryTimer = null;
     }
+
+    callEngine.teardown();
 
     set({
       receivingCall: false,
@@ -1162,12 +1276,8 @@ export const useCallStore = create<CallState>((set, get) => ({
     }
     setProximityEnabled(false);
     if (shouldPlayEndTone) {
-      // Allow the brief 340ms end-call chime to finish playing cleanly before tearing down AudioSession
-      setTimeout(() => {
-        if (!get().callActive) {
-          stopLiveKitCallAudio().catch(() => {});
-        }
-      }, 420);
+      // Cancelable delayed stop lets the 340ms hangup chime play cleanly while never racing a rapid retry!
+      scheduleStopLiveKitCallAudio(420);
     } else {
       stopLiveKitCallAudio().catch(() => {});
     }
@@ -1183,6 +1293,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     if (callTimeoutId) clearTimeout(callTimeoutId);
     if (timerIntervalId) clearInterval(timerIntervalId);
 
+    callEngine.teardown();
     if (bridgeCommandHandler) {
       try {
         bridgeCommandHandler({ type: 'DISCONNECT' });
@@ -1264,6 +1375,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     }
 
     set({ isMicMuted: nextMuted });
+    callEngine.setMic(nextMuted);
     bridgeCommandHandler?.({ type: 'SET_MIC', muted: nextMuted });
   },
 
@@ -1309,6 +1421,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       callType: nextCallType,
       isSpeakerOn: nextSpeaker,
     });
+    callEngine.setCamera(!nextCameraOff);
     bridgeCommandHandler?.({ type: 'SET_CAMERA', enabled: !nextCameraOff });
   },
 
@@ -1382,8 +1495,10 @@ export const useCallStore = create<CallState>((set, get) => ({
         isMicMuted: true,
         isCameraOff: true,
       });
+      callEngine.setMic(true);
       bridgeCommandHandler?.({ type: 'SET_MIC', muted: true });
       if (!isCameraOff && callType === 'video') {
+        callEngine.setCamera(false);
         bridgeCommandHandler?.({ type: 'SET_CAMERA', enabled: false });
       }
       if (socket?.connected && caller) {
@@ -1395,15 +1510,18 @@ export const useCallStore = create<CallState>((set, get) => ({
         isMicMuted: preHoldMicMuted,
         isCameraOff: preHoldCameraOff,
       });
-      // Re-arm Android AudioSession & speaker routing (a finished GSM/VoIP call resets AudioManager to MODE_NORMAL)
+      // Force-restart Android AudioSession & speaker routing (a finished GSM/VoIP call resets AudioManager to MODE_NORMAL)
       startLiveKitCallAudio(
         isSpeakerOn,
-        callType === 'voice' && !isSpeakerOn && !isMinimized && !isSystemPip
+        callType === 'voice' && !isSpeakerOn && !isMinimized && !isSystemPip,
+        true
       )
         .then(() => setLiveKitSpeakerphoneOn(isSpeakerOn))
         .catch(() => {});
+      callEngine.setMic(preHoldMicMuted);
       bridgeCommandHandler?.({ type: 'SET_MIC', muted: preHoldMicMuted });
       if (!preHoldCameraOff && callType === 'video') {
+        callEngine.setCamera(true);
         bridgeCommandHandler?.({ type: 'SET_CAMERA', enabled: true });
       }
       if (socket?.connected && caller) {
@@ -1417,6 +1535,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     if (isCameraOff) return;
     const nextFacing = facingMode === 'user' ? 'environment' : 'user';
     set({ facingMode: nextFacing });
+    callEngine.switchCamera(nextFacing);
     bridgeCommandHandler?.({ type: 'SWITCH_CAMERA', facingMode: nextFacing });
   },
 }));

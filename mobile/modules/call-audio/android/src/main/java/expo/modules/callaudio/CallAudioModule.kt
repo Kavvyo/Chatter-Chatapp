@@ -60,6 +60,9 @@ class CallAudioModule : Module() {
   private var ringtonePlayer: MediaPlayer? = null
   private var fallbackRingtone: Ringtone? = null
   private var ringbackToneGen: ToneGenerator? = null
+  private var ringbackTrack: AudioTrack? = null
+  private var reconnectTrack: AudioTrack? = null
+  private var reconnectRunnable: Runnable? = null
   private var endToneGen: ToneGenerator? = null
   private var endToneTrack: AudioTrack? = null
   private var endToneCleanupRunnable: Runnable? = null
@@ -161,6 +164,16 @@ class CallAudioModule : Module() {
 
     Function("stopRinging") {
       stopRingingInternal()
+      return@Function true
+    }
+
+    Function("playReconnectTone") {
+      playReconnectToneInternal()
+      return@Function true
+    }
+
+    Function("stopReconnectTone") {
+      stopReconnectToneInternal()
       return@Function true
     }
 
@@ -848,16 +861,81 @@ class CallAudioModule : Module() {
     }
   }
 
+  private fun buildRingbackPcmSamples(sampleRate: Int = 16000): ShortArray {
+    // Soft dual-tone telephone ringback (440 Hz + 480 Hz, 1.0s burst) on SIGNALLING usage
+    // so it never collides with WebRTC's STREAM_VOICE_CALL / USAGE_VOICE_COMMUNICATION track.
+    val totalSamples = sampleRate // 1000ms
+    val fadeSamples = (sampleRate * 0.025).toInt()
+    val out = ShortArray(totalSamples)
+    for (i in 0 until totalSamples) {
+      val envIn = if (i < fadeSamples) i.toDouble() / fadeSamples else 1.0
+      val envOut = if (i > totalSamples - fadeSamples) (totalSamples - i).toDouble() / fadeSamples else 1.0
+      val env = min(envIn, envOut).coerceIn(0.0, 1.0)
+      val wave = 0.5 * (sin(2.0 * PI * 440.0 * i / sampleRate) + sin(2.0 * PI * 480.0 * i / sampleRate))
+      val sample = wave * env * 9500.0
+      out[i] = sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+    }
+    return out
+  }
+
   @Synchronized
   private fun playOutgoingRingbackInternal() {
     stopRingingInternal()
     try {
-      val gen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 72)
+      val sampleRate = 16000
+      val samples = buildRingbackPcmSamples(sampleRate)
+      val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+      val format = AudioFormat.Builder()
+        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .setSampleRate(sampleRate)
+        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+        .build()
+      val track = AudioTrack.Builder()
+        .setAudioAttributes(attrs)
+        .setAudioFormat(format)
+        .setBufferSizeInBytes(samples.size * 2)
+        .setTransferMode(AudioTrack.MODE_STATIC)
+        .build()
+      track.write(samples, 0, samples.size)
+      track.setVolume(0.75f)
+      ringbackTrack = track
+
+      val runnable = object : Runnable {
+        override fun run() {
+          try {
+            val activeTrack = ringbackTrack ?: return
+            if (activeTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
+              activeTrack.stop()
+            }
+            activeTrack.reloadStaticData()
+            activeTrack.play()
+          } catch (_: Exception) {
+          }
+          ringHandler.postDelayed(this, 3200L)
+        }
+      }
+      ringbackRunnable = runnable
+      ringHandler.post(runnable)
+      return
+    } catch (_: Exception) {
+      try {
+        ringbackTrack?.release()
+      } catch (_: Exception) {
+      }
+      ringbackTrack = null
+    }
+
+    // Fallback to ToneGenerator if static AudioTrack fails on a device
+    try {
+      val gen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 65)
       ringbackToneGen = gen
       val runnable = object : Runnable {
         override fun run() {
           try {
-            ringbackToneGen?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1200)
+            ringbackToneGen?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1000)
           } catch (_: Exception) {
           }
           ringHandler.postDelayed(this, 3200L)
@@ -1047,13 +1125,101 @@ class CallAudioModule : Module() {
     }
   }
 
+  private fun buildReconnectPcmSamples(sampleRate: Int = 16000): ShortArray {
+    // Gentle WhatsApp-style reconnect cue: 620 Hz soft 85ms pulse with smooth envelope
+    val totalSamples = (sampleRate * 0.085).toInt()
+    val fadeSamples = (sampleRate * 0.018).toInt()
+    val out = ShortArray(totalSamples)
+    for (i in 0 until totalSamples) {
+      val envIn = if (i < fadeSamples) i.toDouble() / fadeSamples else 1.0
+      val envOut = if (i > totalSamples - fadeSamples) (totalSamples - i).toDouble() / fadeSamples else 1.0
+      val env = min(envIn, envOut).coerceIn(0.0, 1.0)
+      val sample = sin(2.0 * PI * 620.0 * i / sampleRate) * env * 6200.0
+      out[i] = sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+    }
+    return out
+  }
+
+  @Synchronized
+  private fun playReconnectToneInternal() {
+    if (reconnectRunnable != null) return
+    try {
+      val sampleRate = 16000
+      val samples = buildReconnectPcmSamples(sampleRate)
+      val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+      val format = AudioFormat.Builder()
+        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .setSampleRate(sampleRate)
+        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+        .build()
+      val track = AudioTrack.Builder()
+        .setAudioAttributes(attrs)
+        .setAudioFormat(format)
+        .setBufferSizeInBytes(samples.size * 2)
+        .setTransferMode(AudioTrack.MODE_STATIC)
+        .build()
+      track.write(samples, 0, samples.size)
+      track.setVolume(0.55f)
+      reconnectTrack = track
+
+      val runnable = object : Runnable {
+        override fun run() {
+          try {
+            val activeTrack = reconnectTrack ?: return
+            if (activeTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
+              activeTrack.stop()
+            }
+            activeTrack.reloadStaticData()
+            activeTrack.play()
+          } catch (_: Exception) {
+          }
+          ringHandler.postDelayed(this, 3400L)
+        }
+      }
+      reconnectRunnable = runnable
+      ringHandler.postDelayed(runnable, 600L)
+    } catch (_: Exception) {
+      stopReconnectToneInternal()
+    }
+  }
+
+  @Synchronized
+  private fun stopReconnectToneInternal() {
+    try {
+      reconnectRunnable?.let { ringHandler.removeCallbacks(it) }
+    } catch (_: Exception) {
+    }
+    reconnectRunnable = null
+    try {
+      reconnectTrack?.apply {
+        if (playState == AudioTrack.PLAYSTATE_PLAYING) stop()
+        release()
+      }
+    } catch (_: Exception) {
+    }
+    reconnectTrack = null
+  }
+
   @Synchronized
   private fun stopRingingInternal() {
+    stopReconnectToneInternal()
     try {
       ringbackRunnable?.let { ringHandler.removeCallbacks(it) }
     } catch (_: Exception) {
     }
     ringbackRunnable = null
+
+    try {
+      ringbackTrack?.apply {
+        if (playState == AudioTrack.PLAYSTATE_PLAYING) stop()
+        release()
+      }
+    } catch (_: Exception) {
+    }
+    ringbackTrack = null
 
     try {
       ringbackToneGen?.stopTone()

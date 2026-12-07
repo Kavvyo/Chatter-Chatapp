@@ -334,6 +334,34 @@ export function stopNativeCallForegroundService(): void {
   }
 }
 
+export async function waitForCallForegroundServiceReady(timeoutMs = 350): Promise<boolean> {
+  if (Platform.OS !== 'android' || !nativeModule?.waitForCallForegroundServiceReady) {
+    return true;
+  }
+  try {
+    return Boolean(await nativeModule.waitForCallForegroundServiceReady(timeoutMs));
+  } catch {
+    return true;
+  }
+}
+
+export type NativeNetworkTransport = 'wifi' | 'cellular' | 'other' | 'none' | 'unknown';
+
+export async function getNativeNetworkTransport(): Promise<NativeNetworkTransport> {
+  if (Platform.OS !== 'android' || !nativeModule?.getCurrentNetworkTransport) {
+    return 'unknown';
+  }
+  try {
+    const t = await nativeModule.getCurrentNetworkTransport();
+    if (t === 'wifi' || t === 'cellular' || t === 'other' || t === 'none') {
+      return t;
+    }
+  } catch {
+    // ignore
+  }
+  return 'unknown';
+}
+
 export function updateNativeCallPipState(state: {
   active: boolean;
   callType: 'voice' | 'video';
@@ -413,6 +441,37 @@ export function subscribeNativeScreenState(
   if (!emitter) return () => {};
   const sub = emitter.addListener('onNativeScreenState', (payload: any) => {
     listener(Boolean(payload?.screenOff));
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export interface NativeNetworkChangeEvent {
+  available: boolean;
+  transport: NativeNetworkTransport;
+  switched: boolean;
+}
+
+export function subscribeNativeNetworkChanged(
+  listener: (event: NativeNetworkChangeEvent) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onNativeNetworkChanged', (payload: any) => {
+    const rawT = payload?.transport;
+    const transport: NativeNetworkTransport =
+      rawT === 'wifi' || rawT === 'cellular' || rawT === 'other' || rawT === 'none'
+        ? rawT
+        : 'unknown';
+    listener({
+      available: Boolean(payload?.available),
+      transport,
+      switched: Boolean(payload?.switched),
+    });
   });
   return () => {
     try {

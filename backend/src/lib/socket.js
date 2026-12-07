@@ -374,7 +374,7 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
             matched.session.ringTimeoutId = null;
         }
         io.to(cId).emit("callAccepted", { roomName: roomName || matched?.roomName || "" });
-        io.to(tId).emit("callHandledElsewhere");
+        io.to(tId).emit("callHandledElsewhere", { roomName: roomName || matched?.roomName || "" });
         return { ok: true, ended: false };
     }
     if (action === "decline") {
@@ -392,8 +392,8 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
                 session,
             });
         }
-        io.to(cId).emit("callRejected");
-        io.to(tId).emit("callHandledElsewhere");
+        io.to(cId).emit("callRejected", { roomName: resolvedRoom || "" });
+        io.to(tId).emit("callHandledElsewhere", { roomName: resolvedRoom || "" });
         return { ok: true, ended: false };
     }
     if (action === "busy") {
@@ -411,10 +411,243 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
                 session,
             });
         }
-        io.to(cId).emit("userBusy");
+        io.to(cId).emit("userBusy", { roomName: resolvedRoom || "" });
         return { ok: true, ended: false };
     }
     return { ok: false, ended: false };
+}
+
+export function getCallSessionState({ roomName, userId }) {
+    if (!roomName || !userId) {
+        return { exists: false, active: false, answered: false, ringing: false };
+    }
+    const session = activeCallSessions.get(roomName.toString());
+    const uid = userId.toString();
+    if (!session || (session.callerId !== uid && session.calleeId !== uid)) {
+        return { exists: false, active: false, answered: false, ringing: false };
+    }
+    return {
+        exists: true,
+        active: true,
+        answered: Boolean(session.answered),
+        ringing: Boolean(session.ringing),
+    };
+}
+
+/**
+ * Dual-path, idempotent call initiation shared by Socket.IO (`callUser`) and HTTP (`POST /api/livekit/call`).
+ * Calling twice with the same roomName (e.g. socket + HTTP fallback race) returns tokens cleanly without double-ringing.
+ */
+export async function initiateCallSession({
+    callerId,
+    targetId,
+    roomName,
+    name = "User",
+    avatar = "",
+    callType = "video",
+    receiverName = "User",
+    callerSocket = null,
+}) {
+    if (!callerId || !targetId || !roomName) {
+        return { ok: false, reason: "invalid", message: "Missing call parameters" };
+    }
+    const cId = callerId.toString();
+    const tId = targetId.toString();
+    const rName = roomName.toString();
+    const resolvedType = callType === "voice" || callType === "audio" ? "voice" : "video";
+
+    if (tId === cId) {
+        if (callerSocket) {
+            callerSocket.emit("callFailed", { roomName: rName, reason: "self", message: "You cannot call yourself" });
+        }
+        return { ok: false, reason: "self", message: "You cannot call yourself" };
+    }
+
+    // Idempotent fast-path: if this exact roomName was already initiated by this caller (e.g. socket + HTTP race),
+    // mint/return caller credentials without resetting the session or sending a duplicate push.
+    const existingSameRoom = activeCallSessions.get(rName);
+    if (existingSameRoom && existingSameRoom.callerId === cId && existingSameRoom.calleeId === tId) {
+        const [callerAuth, targetMeta] = await Promise.all([
+            generateCallToken(cId, name, rName),
+            getCallTargetMeta(tId),
+        ]);
+        const targetScreenshotPrivacy = targetMeta
+            ? targetMeta.screenshotPrivacy !== false
+            : (await getUserPrivacy(tId)).screenshotPrivacy !== false;
+        return {
+            ok: true,
+            roomName: rName,
+            token: callerAuth?.token || null,
+            url: callerAuth?.url || null,
+            peerScreenshotPrivacy: targetScreenshotPrivacy,
+        };
+    }
+
+    // Busy check if target is already in an active answered call with someone else
+    const targetExistingRoom = userActiveCallRoom.get(tId);
+    if (targetExistingRoom && targetExistingRoom !== rName) {
+        const targetSession = activeCallSessions.get(targetExistingRoom);
+        if (
+            targetSession &&
+            targetSession.answered &&
+            targetSession.callerId !== cId &&
+            targetSession.calleeId !== cId
+        ) {
+            if (callerSocket) {
+                callerSocket.emit("userBusy", { roomName: rName });
+            }
+            return { ok: false, reason: "busy", message: "User is busy on another call" };
+        }
+    }
+
+    // Run block check, cached push metadata lookup, privacy lookup, and both LiveKit JWTs in parallel (~1-3ms warm!)
+    const [blocked, targetMeta, callerAuth, receiverAuth, callerPrivacy] = await Promise.all([
+        isBlockedBetween(cId, tId),
+        getCallTargetMeta(tId),
+        generateCallToken(cId, name, rName),
+        generateCallToken(tId, receiverName || "User", rName),
+        getUserPrivacy(cId),
+    ]);
+
+    if (blocked) {
+        if (callerSocket) {
+            callerSocket.emit("callFailed", { roomName: rName, reason: "offline", message: "User is unavailable" });
+        }
+        return { ok: false, reason: "blocked", message: "User is unavailable" };
+    }
+
+    const isOnline = userSocketsMap.has(tId) && userSocketsMap.get(tId).size > 0;
+    const targetMuted = Boolean(targetMeta?.muteAllNotifications);
+    const targetPushToken = targetMuted ? "" : (targetMeta?.expoPushToken || "");
+    const targetFcmToken = targetMuted ? "" : (targetMeta?.fcmToken || "");
+    const targetScreenshotPrivacy = targetMeta
+        ? targetMeta.screenshotPrivacy !== false
+        : (await getUserPrivacy(tId)).screenshotPrivacy !== false;
+
+    if (!isOnline && !targetPushToken && !targetFcmToken) {
+        if (callerSocket) {
+            callerSocket.emit("callFailed", { roomName: rName, reason: "offline", message: "User is currently offline" });
+        }
+        return { ok: false, reason: "offline", message: "User is currently offline" };
+    }
+
+    const callerScreenshotPrivacy = callerPrivacy?.screenshotPrivacy !== false;
+    const signalToken = createCallSignalToken(cId, tId, rName);
+
+    const prevCallerRoom = userActiveCallRoom.get(cId);
+    if (prevCallerRoom && prevCallerRoom !== rName) {
+        clearCallSession(prevCallerRoom);
+    }
+
+    const ringTimeoutId = setTimeout(() => {
+        const live = activeCallSessions.get(rName);
+        if (!live || live.answered) return;
+        clearCallSession(rName);
+        const pushed = dismissPendingCallPush(cId, tId);
+        if (pushed) {
+            sendMissedCallPush(pushed);
+        } else if (targetPushToken || targetFcmToken) {
+            sendCallCancelledPush({
+                expoPushToken: targetPushToken,
+                fcmToken: targetFcmToken,
+                callerId: cId,
+                roomName: rName,
+            });
+            sendMissedCallPush({
+                expoPushToken: targetPushToken,
+                fcmToken: targetFcmToken,
+                callerId: cId,
+                callerName: name || "Incoming Caller",
+                callType: resolvedType,
+                roomName: rName,
+            });
+        }
+        io.to(tId).emit("callEnded", { roomName: rName });
+        recordCallLogOnce({
+            callerId: cId,
+            calleeId: tId,
+            callType: resolvedType,
+            status: "missed",
+            durationSec: 0,
+            roomName: rName,
+            session: live,
+        });
+    }, 48_000);
+    if (typeof ringTimeoutId.unref === "function") ringTimeoutId.unref();
+
+    activeCallSessions.set(rName, {
+        callerId: cId,
+        calleeId: tId,
+        callType: resolvedType,
+        answered: false,
+        answeredAt: null,
+        ringing: false,
+        logged: false,
+        callerName: name || "Incoming Caller",
+        targetPushToken,
+        targetFcmToken,
+        createdAt: Date.now(),
+        ringTimeoutId,
+    });
+    userActiveCallRoom.set(cId, rName);
+    if (!userActiveCallRoom.has(tId)) {
+        userActiveCallRoom.set(tId, rName);
+    }
+
+    // Notify any online devices/tabs immediately via Socket.IO
+    if (isOnline) {
+        const emitter = callerSocket ? callerSocket.to(tId) : io.to(tId);
+        emitter.emit("incomingCall", {
+            roomName: rName,
+            from: cId,
+            name,
+            avatar,
+            callType: resolvedType,
+            callerScreenshotPrivacy,
+            ...(signalToken ? { signalToken } : {}),
+            token: receiverAuth?.token || null,
+            url: receiverAuth?.url || null,
+        });
+    }
+
+    // Dispatch high-priority data-only FCM push in parallel when token exists and notifications are enabled
+    if (targetPushToken || targetFcmToken) {
+        const pushKey = `${cId}:${tId}`;
+        pendingPushedCalls.set(pushKey, {
+            expoPushToken: targetPushToken,
+            fcmToken: targetFcmToken,
+            callerId: cId,
+            callerName: name || "Incoming Caller",
+            callType: resolvedType,
+            roomName: rName,
+            wasOnline: isOnline,
+        });
+        const cleanupPushTimer = setTimeout(() => pendingPushedCalls.delete(pushKey), 52_000);
+        if (typeof cleanupPushTimer.unref === "function") cleanupPushTimer.unref();
+
+        sendIncomingCallPush({
+            expoPushToken: targetPushToken,
+            fcmToken: targetFcmToken,
+            roomName: rName,
+            callerId: cId,
+            callerName: name,
+            callerAvatar: avatar,
+            callType: resolvedType,
+            receiverToken: receiverAuth?.token || null,
+            livekitUrl: receiverAuth?.url || null,
+            callerScreenshotPrivacy,
+            signalToken,
+            onInvalidToken: () => invalidateCallTargetCache(tId),
+        });
+    }
+
+    return {
+        ok: true,
+        roomName: rName,
+        token: callerAuth?.token || null,
+        url: callerAuth?.url || null,
+        peerScreenshotPrivacy: targetScreenshotPrivacy,
+    };
 }
 
 export function getReciverSocketId(userId) {
@@ -1143,7 +1376,7 @@ io.on("connection", (socket) => {
                         userSocketsMap.delete(uid);
 
                         // If caller drops offline while still ringing an unanswered call,
-                        // cancel the callee's ring after a brief 2.5s flicker grace so it never rings for 55s.
+                        // wait 12s grace (survives Wi-Fi<->4G handoffs & permission popups) before cancelling.
                         const orphanRoom = userActiveCallRoom.get(uid);
                         if (orphanRoom) {
                             const sessionSnapshot = activeCallSessions.get(orphanRoom);
@@ -1182,20 +1415,21 @@ io.on("connection", (socket) => {
                                         roomName: orphanRoom,
                                         session: liveSession,
                                     });
-                                }, 2500);
+                                }, 12_000);
                             } else if (sessionSnapshot && sessionSnapshot.answered) {
-                                // Answered call where a party dropped offline abruptly without sending endCall:
-                                // after 4s grace (allows brief network handoff), record the completed call log.
+                                // NEVER kill a live answered LiveKit call on a brief Socket.IO disconnect!
+                                // Media (LiveKit SFU) owns active call liveness. Only reap & log if BOTH
+                                // participants stay completely offline on Socket.IO for 60s.
                                 setTimeout(() => {
-                                    if (isUserSocketOnline(uid)) return;
                                     const liveSession = activeCallSessions.get(orphanRoom);
                                     if (!liveSession || !liveSession.answered) return;
+                                    if (isUserSocketOnline(liveSession.callerId) || isUserSocketOnline(liveSession.calleeId)) {
+                                        return;
+                                    }
                                     clearCallSession(orphanRoom);
                                     const dur = liveSession.answeredAt
                                         ? Math.max(1, Math.round((Date.now() - liveSession.answeredAt) / 1000))
                                         : 1;
-                                    const peerId = liveSession.callerId === uid ? liveSession.calleeId : liveSession.callerId;
-                                    io.to(peerId).emit("callEnded", { roomName: orphanRoom });
                                     recordCallLogOnce({
                                         callerId: liveSession.callerId,
                                         calleeId: liveSession.calleeId,
@@ -1205,7 +1439,7 @@ io.on("connection", (socket) => {
                                         roomName: orphanRoom,
                                         session: liveSession,
                                     });
-                                }, 4000);
+                                }, 60_000);
                             }
                         }
                     }
@@ -1225,180 +1459,20 @@ io.on("connection", (socket) => {
     // LiveKit Call Signalling Events
     socket.on("callUser", async ({ userToCall, roomName, from, name, avatar, callType, receiverName } = {}, ack) => {
         try {
-        if (!userToCall || !roomName) return;
-        const targetId = userToCall.toString();
-        const callerId = (from || socket.userId || "").toString();
-        const resolvedType = callType === "voice" || callType === "audio" ? "voice" : "video";
-
-        // Prevent self-calling loop
-        if (targetId === socket.userId) {
-            socket.emit("callFailed", { reason: "self", message: "You cannot call yourself" });
-            if (typeof ack === "function") ack({ ok: false, reason: "self" });
-            return;
-        }
-
-        // Fast busy check if target is already in an active answered call with someone else
-        const targetExistingRoom = userActiveCallRoom.get(targetId);
-        if (targetExistingRoom && targetExistingRoom !== roomName) {
-            const targetSession = activeCallSessions.get(targetExistingRoom);
-            if (
-                targetSession &&
-                targetSession.answered &&
-                targetSession.callerId !== callerId &&
-                targetSession.calleeId !== callerId
-            ) {
-                socket.emit("userBusy");
-                if (typeof ack === "function") ack({ ok: false, reason: "busy" });
-                return;
-            }
-        }
-
-        // Run block check, cached push metadata lookup, privacy lookup, and both LiveKit JWTs in parallel (~1-3ms warm!)
-        const [blocked, targetMeta, callerAuth, receiverAuth, callerPrivacy] = await Promise.all([
-            isBlockedBetween(callerId, targetId),
-            getCallTargetMeta(targetId),
-            generateCallToken(callerId, name, roomName),
-            generateCallToken(targetId, receiverName || "User", roomName),
-            getUserPrivacy(callerId),
-        ]);
-
-        if (blocked) {
-            socket.emit("callFailed", { reason: "offline", message: "User is unavailable" });
-            if (typeof ack === "function") ack({ ok: false, reason: "blocked" });
-            return;
-        }
-
-        const isOnline = userSocketsMap.has(targetId) && userSocketsMap.get(targetId).size > 0;
-        const targetMuted = Boolean(targetMeta?.muteAllNotifications);
-        const targetPushToken = targetMuted ? "" : (targetMeta?.expoPushToken || "");
-        const targetFcmToken = targetMuted ? "" : (targetMeta?.fcmToken || "");
-        const targetScreenshotPrivacy = targetMeta
-            ? targetMeta.screenshotPrivacy !== false
-            : (await getUserPrivacy(targetId)).screenshotPrivacy !== false;
-
-        if (!isOnline && !targetPushToken && !targetFcmToken) {
-            socket.emit("callFailed", { reason: "offline", message: "User is currently offline" });
-            if (typeof ack === "function") ack({ ok: false, reason: "offline" });
-            return;
-        }
-
-        const callerScreenshotPrivacy = callerPrivacy?.screenshotPrivacy !== false;
-        const signalToken = createCallSignalToken(callerId, targetId, roomName);
-
-        // Register active ringing call session so disconnect/timeout/missed-call handling is deterministic
-        const prevCallerRoom = userActiveCallRoom.get(callerId);
-        if (prevCallerRoom && prevCallerRoom !== roomName) {
-            clearCallSession(prevCallerRoom);
-        }
-        const ringTimeoutId = setTimeout(() => {
-            const live = activeCallSessions.get(roomName);
-            if (!live || live.answered) return;
-            clearCallSession(roomName);
-            const pushed = dismissPendingCallPush(callerId, targetId);
-            if (pushed) {
-                sendMissedCallPush(pushed);
-            } else if (targetPushToken || targetFcmToken) {
-                sendCallCancelledPush({
-                    expoPushToken: targetPushToken,
-                    fcmToken: targetFcmToken,
-                    callerId,
-                    roomName,
-                });
-                sendMissedCallPush({
-                    expoPushToken: targetPushToken,
-                    fcmToken: targetFcmToken,
-                    callerId,
-                    callerName: name || "Incoming Caller",
-                    callType: resolvedType,
-                    roomName,
-                });
-            }
-            io.to(targetId).emit("callEnded", { roomName });
-            recordCallLogOnce({
-                callerId,
-                calleeId: targetId,
-                callType: resolvedType,
-                status: "missed",
-                durationSec: 0,
-                roomName,
-                session: live,
-            });
-        }, 48_000);
-        if (typeof ringTimeoutId.unref === "function") ringTimeoutId.unref();
-
-        activeCallSessions.set(roomName, {
-            callerId,
-            calleeId: targetId,
-            callType: resolvedType,
-            answered: false,
-            answeredAt: null,
-            ringing: false,
-            logged: false,
-            callerName: name || "Incoming Caller",
-            targetPushToken,
-            targetFcmToken,
-            createdAt: Date.now(),
-            ringTimeoutId,
-        });
-        userActiveCallRoom.set(callerId, roomName);
-        if (!userActiveCallRoom.has(targetId)) {
-            userActiveCallRoom.set(targetId, roomName);
-        }
-
-        // Notify any online devices/tabs immediately via Socket.IO
-        if (isOnline) {
-            socket.to(targetId).emit("incomingCall", {
-                roomName,
-                from: callerId,
+            if (!userToCall || !roomName) return;
+            const result = await initiateCallSession({
+                callerId: (from || socket.userId || "").toString(),
+                targetId: userToCall.toString(),
+                roomName: roomName.toString(),
                 name,
                 avatar,
-                callType: resolvedType,
-                callerScreenshotPrivacy,
-                ...(signalToken ? { signalToken } : {}),
-                token: receiverAuth?.token || null,
-                url: receiverAuth?.url || null,
+                callType,
+                receiverName,
+                callerSocket: socket,
             });
-        }
-
-        // Immediately return caller's token & peer privacy via ack callback (0ms wait on FCM HTTP!)
-        if (typeof ack === "function") {
-            ack({
-                ok: true,
-                token: callerAuth?.token || null,
-                url: callerAuth?.url || null,
-                peerScreenshotPrivacy: targetScreenshotPrivacy,
-            });
-        }
-
-        // Dispatch high-priority data-only FCM push in parallel when token exists and notifications are enabled
-        if (targetPushToken || targetFcmToken) {
-            const pushKey = `${callerId}:${targetId}`;
-            pendingPushedCalls.set(pushKey, {
-                expoPushToken: targetPushToken,
-                fcmToken: targetFcmToken,
-                callerId,
-                callerName: name || "Incoming Caller",
-                callType: resolvedType,
-                roomName,
-                wasOnline: isOnline,
-            });
-            const cleanupPushTimer = setTimeout(() => pendingPushedCalls.delete(pushKey), 52_000);
-            if (typeof cleanupPushTimer.unref === "function") cleanupPushTimer.unref();
-
-            sendIncomingCallPush({
-                expoPushToken: targetPushToken,
-                fcmToken: targetFcmToken,
-                roomName,
-                callerId,
-                callerName: name,
-                callerAvatar: avatar,
-                callType: resolvedType,
-                receiverToken: receiverAuth?.token || null,
-                livekitUrl: receiverAuth?.url || null,
-                callerScreenshotPrivacy,
-                signalToken,
-            });
-        }
+            if (typeof ack === "function") {
+                ack(result);
+            }
         } catch (err) {
             if (typeof ack === "function") {
                 ack({ ok: false, reason: "error", message: err?.message || "Call setup failed" });
@@ -1456,7 +1530,7 @@ io.on("connection", (socket) => {
         }
         // Dismiss ringing modal on any other open tabs/devices of the receiver
         if (calleeId) {
-            socket.to(calleeId).emit("callHandledElsewhere");
+            socket.to(calleeId).emit("callHandledElsewhere", { roomName: roomName || matched?.roomName || "" });
         }
     });
 
@@ -1467,6 +1541,7 @@ io.on("connection", (socket) => {
         const matched = roomName
             ? { roomName, session: activeCallSessions.get(roomName) }
             : findSessionBetween(callerId, calleeId);
+        const resolvedRoom = matched?.roomName || roomName || "";
         if (matched?.roomName) {
             clearCallSession(matched.roomName);
         }
@@ -1482,11 +1557,11 @@ io.on("connection", (socket) => {
             });
         }
         if (callerId) {
-            socket.to(callerId).emit("callRejected");
+            socket.to(callerId).emit("callRejected", { roomName: resolvedRoom });
         }
         // Dismiss ringing modal on any other open tabs/devices of the receiver
         if (calleeId) {
-            socket.to(calleeId).emit("callHandledElsewhere");
+            socket.to(calleeId).emit("callHandledElsewhere", { roomName: resolvedRoom });
         }
     });
 
@@ -1497,6 +1572,7 @@ io.on("connection", (socket) => {
         const matched = roomName
             ? { roomName, session: activeCallSessions.get(roomName) }
             : findSessionBetween(callerId, calleeId);
+        const resolvedRoom = matched?.roomName || roomName || "";
         if (matched?.roomName && !matched.session?.answered) {
             clearCallSession(matched.roomName);
             if (matched.session) {
@@ -1512,7 +1588,7 @@ io.on("connection", (socket) => {
             }
         }
         if (callerId) {
-            socket.to(callerId).emit("userBusy");
+            socket.to(callerId).emit("userBusy", { roomName: resolvedRoom });
         }
     });
 

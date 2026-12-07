@@ -1,9 +1,6 @@
 package com.kavindu.chatter
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.MediaRecorder
-import android.os.Build
 import com.facebook.proguard.annotations.DoNotStrip
 import io.livekit.reactnative.webrtc.EglUtils
 import io.livekit.reactnative.webrtc.WebRTCModuleOptions
@@ -13,15 +10,14 @@ import livekit.org.webrtc.VideoCodecInfo
 import livekit.org.webrtc.VideoEncoder
 import livekit.org.webrtc.VideoEncoderFactory
 import livekit.org.webrtc.VideoEncoderFallback
-import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
 /**
  * Overrides @livekit/react-native's default Android WebRTC options right after
- * LiveKitApplicationLifecycleListener.onCreate() so native WebRTC matches Chromium
- * WebView's WhatsApp-grade low-latency media pipeline:
+ * LiveKitApplicationLifecycleListener.onCreate() for low-latency, high-reliability calls:
  *
- * 1. Enables Android low-latency AudioTrack/AudioRecord (JavaAudioDeviceModule.setUseLowLatency(true))
- *    which defaults to FALSE in @livekit/react-native (cutting ~120-250ms of round-trip voice delay).
+ * 1. Keeps LiveKitReactNative's single canonical JavaAudioDeviceModule (NO orphaned duplicate ADM
+ *    and NO forced setUseLowLatency(true) FAST-mixer path that breaks audio on Honor/Xiaomi/MediaTek
+ *    HALs when paired with HW AEC/NS, while ensuring AudioSession.configureAudio() updates the real ADM).
  * 2. Removes the unused custom Kotlin AudioProcessingFactory wrapper so WebRTC runs its native
  *    C++ audio processing directly with zero extra JNI frame-copy overhead.
  * 3. Replaces CustomVideoEncoderFactory(null, true, true) — which passes a NULL EGL context
@@ -89,29 +85,12 @@ object LowLatencyWebRtcConfig {
   @JvmStatic
   fun apply(context: Context) {
     try {
-      val appCtx = context.applicationContext
       val options = WebRTCModuleOptions.getInstance()
-
-      val audioAttributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        .build()
-
-      val useHwAudioProcessing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-
-      // Build low-latency JavaAudioDeviceModule (uses AudioTrack PERFORMANCE_MODE_LOW_LATENCY on API 26+)
-      val lowLatencyAdm = JavaAudioDeviceModule.builder(appCtx)
-        .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-        .setUseHardwareAcousticEchoCanceler(useHwAudioProcessing)
-        .setUseHardwareNoiseSuppressor(useHwAudioProcessing)
-        .setAudioAttributes(audioAttributes)
-        .setUseLowLatency(true)
-        .createAudioDeviceModule()
-
-      options.audioDeviceModule = lowLatencyAdm
-      // Skip LiveKit's unused custom Kotlin audio processor bridge so C++ WebRTC APM runs directly
+      // Retain LiveKitReactNative's single JavaAudioDeviceModule so AudioSession.configureAudio()
+      // always configures the live ADM and OEM HALs never fail on FAST-mixer + HW AEC/NS.
+      // Skip LiveKit's unused custom Kotlin audio processor bridge so C++ WebRTC APM runs directly.
       options.audioProcessingFactoryFactory = null
-      // Use lazy GPU-backed zero-copy hardware encoder with Constrained Baseline H.264 (zero B-frame delay)
+      // Use lazy GPU-backed zero-copy hardware encoder with Constrained Baseline H.264 (zero B-frame delay).
       options.videoEncoderFactory = LazyLowLatencyVideoEncoderFactory()
     } catch (_: Throwable) {
       // Safe fallback: retain LiveKit defaults if an OEM device rejects custom setup

@@ -37,7 +37,7 @@ function createOptimizedRoom() {
     publishDefaults: {
       simulcast: true, // Smooth 180p/360p fallback protects cellular peers while keeping HD on Wi-Fi
       videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
-      dtx: true,
+      dtx: false,
       red: true,
       audioPreset: {
         maxBitrate: AudioPresets.speech.maxBitrate,
@@ -111,7 +111,7 @@ export const useCallStore = create((set, get) => ({
       }
 
       if (callActive && caller && caller.toString() !== data.from?.toString()) {
-        socket.emit("userBusy", { to: data.from });
+        socket.emit("userBusy", { to: data.from, roomName: data.roomName || "" });
         return;
       }
 
@@ -203,9 +203,10 @@ export const useCallStore = create((set, get) => ({
       }
     });
 
-    socket.on("callAccepted", () => {
+    socket.on("callAccepted", (data) => {
+      const { callTimeoutId, callStatus, room, roomName, callConnectedAtMs } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
       stopCallSounds();
-      const { callTimeoutId, callStatus, room, callConnectedAtMs } = get();
       if (callTimeoutId) {
         clearTimeout(callTimeoutId);
       }
@@ -233,26 +234,36 @@ export const useCallStore = create((set, get) => ({
       toast("Call ended", { icon: "📞" });
     });
 
-    socket.on("callRejected", () => {
+    socket.on("callRejected", (data) => {
+      const { callActive, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      if (!callActive) return;
       stopCallSounds();
       get().leaveCall(false);
       toast.error("Call was declined");
     });
 
-    socket.on("userBusy", () => {
+    socket.on("userBusy", (data) => {
+      const { callActive, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      if (!callActive) return;
       stopCallSounds();
       get().leaveCall(false);
       toast.error("User is busy on another call");
     });
 
     socket.on("callFailed", (data) => {
+      const { callActive, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
+      if (!callActive) return;
       stopCallSounds();
       get().leaveCall(false);
       toast.error(data?.message || "User is unavailable");
     });
 
-    socket.on("callHandledElsewhere", () => {
-      const { receivingCall, callActive, preparedCall } = get();
+    socket.on("callHandledElsewhere", (data) => {
+      const { receivingCall, callActive, preparedCall, roomName } = get();
+      if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
       if (receivingCall && !callActive) {
         stopCallSounds();
         preparedCall?.room?.disconnect?.(true)?.catch?.(() => {});
@@ -433,6 +444,9 @@ export const useCallStore = create((set, get) => ({
         set({ preparedCall: null });
       } else if (authPromise) {
         const ackAuth = await authPromise;
+        if (ackAuth?.aborted) {
+          return null;
+        }
         if (ackAuth?.token && ackAuth?.url) {
           token = ackAuth.token;
           url = ackAuth.url;
@@ -601,13 +615,31 @@ export const useCallStore = create((set, get) => ({
         await preConnectPromise.catch(() => null);
       }
       if (room.state !== "connected") {
-        await room.connect(url, token, {
-          autoSubscribe: true,
-          subscriberAllowPause: true,
-          rtcConfig: {
-            iceCandidatePoolSize: 6,
-          },
-        });
+        const retryDelays = [0, 700, 1800];
+        let lastConnectErr = null;
+        for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+          if (!get().callActive || get().roomName !== roomName) return null;
+          if (retryDelays[attempt] > 0) {
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            if (!get().callActive || get().roomName !== roomName) return null;
+          }
+          try {
+            await room.connect(url, token, {
+              autoSubscribe: true,
+              subscriberAllowPause: true,
+              rtcConfig: {
+                iceCandidatePoolSize: 6,
+              },
+            });
+            lastConnectErr = null;
+            break;
+          } catch (err) {
+            lastConnectErr = err;
+          }
+        }
+        if (lastConnectErr) {
+          throw lastConnectErr;
+        }
       }
 
       if (!get().callActive || get().roomName !== roomName) {
@@ -649,7 +681,7 @@ export const useCallStore = create((set, get) => ({
         .publishTrack(micTrack, {
           source: Track.Source.Microphone,
           simulcast: false,
-          dtx: true,
+          dtx: false,
           red: true,
           audioPreset: {
             maxBitrate: AudioPresets.speech.maxBitrate,
@@ -698,9 +730,17 @@ export const useCallStore = create((set, get) => ({
     const authUser = useAuthStore.getState().authUser;
     const socket = useAuthStore.getState().socket;
 
-    if (!socket || !socket.connected || !authUser) {
+    if (!authUser) {
       toast.error("Not connected to server");
       return;
+    }
+
+    if (socket && !socket.connected) {
+      try {
+        socket.connect();
+      } catch {
+        // ignore
+      }
     }
 
     if (get().callActive || get().room) {
@@ -730,42 +770,75 @@ export const useCallStore = create((set, get) => ({
       remoteAudioMuted: false,
     });
 
-    // Emit callUser immediately AND get caller's LiveKit token back in the same WebSocket frame (zero DB/HTTP!)
-    const socketAuthPromise = new Promise((resolve) => {
-      const fallbackTimer = setTimeout(() => resolve(null), 3000);
-      socket.emit(
-        "callUser",
-        {
-          userToCall: userToCall._id,
-          roomName,
-          from: authUser._id,
-          name: authUser.fullName,
-          avatar: authUser.profilePic,
-          callType: type,
-          receiverName: userToCall.fullName,
-        },
-        (ack) => {
-          clearTimeout(fallbackTimer);
-          if (typeof ack?.peerScreenshotPrivacy === "boolean") {
-            usePrivacyStore
-              .getState()
-              .setPeerScreenshotPrivacy(String(userToCall._id), ack.peerScreenshotPrivacy);
-            if (get().callActive && get().roomName === roomName) {
-              set((s) => ({
-                targetUser: s.targetUser
-                  ? { ...s.targetUser, screenshotPrivacy: ack.peerScreenshotPrivacy }
-                  : s.targetUser,
-              }));
-            }
-          }
-          if (ack && ack.ok && ack.token && ack.url) {
-            resolve({ token: ack.token, url: ack.url });
-          } else {
-            resolve(null);
-          }
+    const callPayload = {
+      userToCall: userToCall._id,
+      roomName,
+      from: authUser._id,
+      name: authUser.fullName,
+      avatar: authUser.profilePic,
+      callType: type,
+      receiverName: userToCall.fullName,
+    };
+
+    const applyPeerPrivacy = (peerPrivacy) => {
+      if (typeof peerPrivacy !== "boolean") return;
+      usePrivacyStore
+        .getState()
+        .setPeerScreenshotPrivacy(String(userToCall._id), peerPrivacy);
+      if (get().callActive && get().roomName === roomName) {
+        set((s) => ({
+          targetUser: s.targetUser
+            ? { ...s.targetUser, screenshotPrivacy: peerPrivacy }
+            : s.targetUser,
+        }));
+      }
+    };
+
+    // Dual-path call initiation: try Socket.IO ACK (1.4s deadline), else fall back to idempotent POST /livekit/call
+    const socketAuthPromise = (async () => {
+      let ack = await new Promise((resolve) => {
+        if (!socket?.connected) {
+          resolve(null);
+          return;
         }
-      );
-    });
+        const fallbackTimer = setTimeout(() => resolve(null), 1400);
+        socket.emit("callUser", callPayload, (resp) => {
+          clearTimeout(fallbackTimer);
+          resolve(resp || null);
+        });
+      });
+
+      if (!ack && get().callActive && get().roomName === roomName) {
+        try {
+          const res = await axiosInstanace.post("/livekit/call", callPayload);
+          ack = res?.data || null;
+        } catch (err) {
+          ack = {
+            ok: false,
+            reason: "network",
+            message: err?.response?.data?.message || "Failed to reach server",
+          };
+        }
+      }
+
+      applyPeerPrivacy(ack?.peerScreenshotPrivacy);
+
+      if (ack?.ok && ack?.token && ack?.url) {
+        return { token: ack.token, url: ack.url };
+      }
+      if (ack && ack.ok === false) {
+        if (get().callActive && get().roomName === roomName) {
+          const msg =
+            ack.reason === "busy"
+              ? "User is busy on another call"
+              : ack.message || "User is unavailable";
+          toast.error(msg);
+          get().leaveCall(false);
+        }
+        return { aborted: true };
+      }
+      return null;
+    })();
 
     const timeoutId = setTimeout(() => {
       if (!get().callAccepted && get().callActive && get().roomName === roomName) {
@@ -803,7 +876,7 @@ export const useCallStore = create((set, get) => ({
         toast("Call ended", { icon: "📞" });
         live.leaveCall(false);
       }
-    }, 10000);
+    }, 22000);
 
     set({
       callAccepted: true,
@@ -833,13 +906,13 @@ export const useCallStore = create((set, get) => ({
 
   rejectCall: () => {
     stopCallSounds();
-    const { caller, preparedCall } = get();
+    const { caller, roomName, preparedCall } = get();
     const socket = useAuthStore.getState().socket;
 
     preparedCall?.room?.disconnect?.(true)?.catch?.(() => {});
 
     if (socket && caller) {
-      socket.emit("rejectCall", { to: caller });
+      socket.emit("rejectCall", { to: caller, ...(roomName ? { roomName } : {}) });
     }
 
     set({

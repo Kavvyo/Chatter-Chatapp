@@ -11,6 +11,8 @@ interface NativeCallAudioModule {
   playOutgoingRingback(): boolean;
   playEndCallTone(): boolean;
   stopRinging(): boolean;
+  playReconnectTone(): boolean;
+  stopReconnectTone(): boolean;
   setScreenshotProtection(enabled: boolean): boolean;
   canAuthenticateBiometrics(): boolean;
   authenticateBiometricsAsync(title: string, subtitle: string): Promise<boolean>;
@@ -155,6 +157,22 @@ export function playNativeEndCallTone() {
 export function stopNativeRinging() {
   try {
     CallAudioNative?.stopRinging?.();
+  } catch {
+    // Safe fallback
+  }
+}
+
+export function playNativeReconnectTone() {
+  try {
+    CallAudioNative?.playReconnectTone?.();
+  } catch {
+    // Safe fallback
+  }
+}
+
+export function stopNativeReconnectTone() {
+  try {
+    CallAudioNative?.stopReconnectTone?.();
   } catch {
     // Safe fallback
   }
