@@ -11,15 +11,15 @@ import {
   TouchableOpacity,
   Modal,
   Pressable,
-  Vibration,
   TextInput,
   type NativeSyntheticEvent,
   type NativeScrollEvent,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurTargetView } from 'expo-blur';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Clock, Trash2, UserMinus, Check, EyeOff, Eye, Lock, ChevronDown } from 'lucide-react-native';
+import { triggerHaptic } from '../../lib/callAudio';
 import { useChatStore, type Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -34,6 +34,11 @@ import { MessageInput } from '../../components/chat/MessageInput';
 import { TypingIndicator } from '../../components/chat/TypingIndicator';
 import { useVoicePlayerStore } from '../../lib/voiceMessages';
 import Avatar from '../../components/ui/Avatar';
+import {
+  LiquidGlassView,
+  LiquidSkeletonRow,
+  SpringPressable,
+} from '../../components/ui/LiquidPrimitives';
 
 const CHAT_BG_TILE = require('../../../assets/images/chat-bg-tile.png');
 
@@ -69,6 +74,7 @@ function formatDateDivider(d: Date, nowYear: number, startOfTodayMs: number): st
 export default function ChatConversationScreen() {
   const { id, unreadCount: paramUnreadCount } = useLocalSearchParams<{ id: string; unreadCount?: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const theme = useThemeStore((s) => s.theme);
   const authUser = useAuthStore((s) => s.authUser);
   const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
@@ -363,9 +369,9 @@ export default function ChatConversationScreen() {
     await loadOlderMessages(id);
   }, [id, isLoadingOlder, hasMoreOlder, loadOlderMessages]);
 
-  const handleMenuPress = () => {
+  const handleMenuPress = useCallback(() => {
     setMenuVisible(true);
-  };
+  }, []);
 
   const handleConfirmClearChat = () => {
     setMenuVisible(false);
@@ -457,7 +463,7 @@ export default function ChatConversationScreen() {
     (message: Message, isSender: boolean, anchor?: MessageAnchorRect) => {
       if (Platform.OS === 'android') {
         try {
-          Vibration.vibrate(14);
+          triggerHaptic('medium');
         } catch {
           // ignore
         }
@@ -551,16 +557,22 @@ export default function ChatConversationScreen() {
     []
   );
 
+  const selectedUserRef = useRef(selectedUser);
+  selectedUserRef.current = selectedUser;
+  const blockedPeerIdsRef = useRef(blockedPeerIds);
+  blockedPeerIdsRef.current = blockedPeerIds;
+
   const handlePressCallLog = useCallback(
     (callType: 'voice' | 'video') => {
-      if (!selectedUser) return;
-      if (blockedPeerIds.includes(String(selectedUser._id))) {
+      const target = selectedUserRef.current;
+      if (!target) return;
+      if (blockedPeerIdsRef.current.includes(String(target._id))) {
         showToast('Unblock this user to start a call', 'error');
         return;
       }
-      useCallStore.getState().callUser(selectedUser, callType);
+      useCallStore.getState().callUser(target, callType);
     },
-    [selectedUser, blockedPeerIds, showToast]
+    [showToast]
   );
 
   const renderItem = useCallback(
@@ -681,113 +693,124 @@ export default function ChatConversationScreen() {
   return (
     <View style={[styles.container, { backgroundColor: theme.base100 }]}>
       <BlurTargetView ref={chatBlurTargetRef} style={styles.container}>
-        <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
-          {/* Chat Header */}
+        <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['left', 'right']}>
+          {/* Status bar top fill matching ChatHeader surface color seamlessly */}
+          <View style={{ height: insets.top, backgroundColor: theme.cardSurface }} />
+          {/* Chat Header in normal flow so KeyboardAvoidingView aligns directly below header */}
           <ChatHeader onMenuPress={handleMenuPress} />
 
-      <KeyboardAvoidingView
-        style={styles.keyboardAvoid}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
-      >
-        {/* Subtle tiled chat wallpaper */}
-        <Image
-          source={CHAT_BG_TILE}
-          resizeMode="repeat"
-          pointerEvents="none"
-          style={[
-            styles.chatBgPattern,
-            {
-              opacity: theme.isDark ? 0.065 : 0.075,
-              tintColor: theme.isDark ? '#ffffff' : theme.baseContent,
-            },
-          ]}
-        />
-
-        {/* Messages List (inverted renders recent messages at bottom in 0ms without scroll jump) */}
-        <View style={styles.listArea}>
-          {isMessagesLoading ? (
-            <View style={styles.loadingContainer}>
-              <ActivityIndicator size="large" color={theme.primary} />
-            </View>
-          ) : reversedRows.length === 0 ? (
-            <View style={styles.emptyWrapper}>
-              <View style={styles.emptyContainer}>
-                <Avatar
-                  uri={selectedUser?.profilePic}
-                  size={68}
-                  showOnline={false}
-                />
-                <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
-                  {selectedUser ? selectedUser.fullName : 'Start chatting'}
-                </Text>
-                <Text style={[styles.emptyText, { color: theme.baseContentMuted }]}>
-                  {selectedUser
-                    ? `Say hello to ${selectedUser.fullName.split(' ')[0]}`
-                    : 'Send a message to start the conversation.'}
-                </Text>
-              </View>
-              <TypingIndicator
-                visible={isTyping}
-                activity={typingActivity}
-                avatarUri={selectedUser?.profilePic}
-              />
-            </View>
-          ) : (
-            <FlatList
-              ref={flatListRef}
-              inverted={true}
-              data={reversedRows}
-              keyExtractor={keyExtractor}
-              renderItem={renderItem}
-              initialNumToRender={12}
-              maxToRenderPerBatch={8}
-              updateCellsBatchingPeriod={25}
-              windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
-              keyboardShouldPersistTaps="handled"
-              contentContainerStyle={styles.listContent}
-              onScroll={handleListScroll}
-              scrollEventThrottle={100}
-              onScrollToIndexFailed={handleScrollToIndexFailed}
-              onEndReachedThreshold={0.25}
-              onEndReached={handleLoadOlder}
-              ListHeaderComponent={listHeader}
-              ListFooterComponent={listFooter}
-            />
-          )}
-
-          {showScrollToBottom && reversedRows.length > 0 && (
-            <TouchableOpacity
-              onPress={handleScrollToBottomPress}
-              activeOpacity={0.85}
-              accessibilityRole="button"
-              accessibilityLabel="Scroll to newest messages"
+          <KeyboardAvoidingView
+            style={[styles.keyboardAvoid, { backgroundColor: theme.base100 }]}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
+          >
+            {/* Subtle tiled chat wallpaper */}
+            <Image
+              source={CHAT_BG_TILE}
+              resizeMode="repeat"
+              pointerEvents="none"
               style={[
-                styles.scrollBottomFab,
+                styles.chatBgPattern,
                 {
-                  backgroundColor: theme.isDark ? theme.neutral : theme.base100,
-                  borderColor: theme.isDark
-                    ? 'rgba(255,255,255,0.12)'
-                    : 'rgba(15,23,42,0.10)',
+                  opacity: theme.isDark ? 0.055 : 0.065,
+                  tintColor: theme.isDark ? '#ffffff' : theme.baseContent,
                 },
               ]}
-            >
-              {scrolledUnreadCount > 0 && (
-                <View style={[styles.scrollBottomBadge, { backgroundColor: theme.primary }]}>
-                  <Text style={[styles.scrollBottomBadgeText, { color: theme.primaryContent }]}>
-                    {scrolledUnreadCount > 99 ? '99+' : scrolledUnreadCount}
-                  </Text>
-                </View>
-              )}
-              <ChevronDown size={21} color={theme.baseContent} strokeWidth={2.2} />
-            </TouchableOpacity>
-          )}
-        </View>
+            />
 
-        {/* Bottom Input Field */}
-        <MessageInput />
-      </KeyboardAvoidingView>
+            {/* Messages List (inverted renders recent messages at bottom in 0ms without scroll jump) */}
+            <View style={styles.listArea}>
+              {isMessagesLoading ? (
+                <View style={styles.loadingContainer}>
+                  {[0, 1, 2, 3, 4].map((idx) => (
+                    <LiquidSkeletonRow key={idx} index={idx} />
+                  ))}
+                </View>
+              ) : reversedRows.length === 0 ? (
+                <View style={styles.emptyWrapper}>
+                  <View style={styles.emptyContainer}>
+                    <Avatar
+                      uri={selectedUser?.profilePic}
+                      size={72}
+                      showOnline={false}
+                    />
+                    <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
+                      {selectedUser ? selectedUser.fullName : 'Start chatting'}
+                    </Text>
+                    <Text style={[styles.emptyText, { color: theme.baseContentMuted }]}>
+                      {selectedUser
+                        ? `Say hello to ${selectedUser.fullName.split(' ')[0]}`
+                        : 'Send a message to start the conversation.'}
+                    </Text>
+                  </View>
+                  <TypingIndicator
+                    visible={isTyping}
+                    activity={typingActivity}
+                    avatarUri={selectedUser?.profilePic}
+                  />
+                </View>
+              ) : (
+                <FlatList
+                  ref={flatListRef}
+                  inverted={true}
+                  data={reversedRows}
+                  keyExtractor={keyExtractor}
+                  renderItem={renderItem}
+                  initialNumToRender={14}
+                  maxToRenderPerBatch={10}
+                  updateCellsBatchingPeriod={16}
+                  windowSize={9}
+                  removeClippedSubviews={Platform.OS === 'android'}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+                  contentContainerStyle={styles.listContent}
+                  onScroll={handleListScroll}
+                  scrollEventThrottle={100}
+                  onScrollToIndexFailed={handleScrollToIndexFailed}
+                  onEndReachedThreshold={0.25}
+                  onEndReached={handleLoadOlder}
+                  ListHeaderComponent={listHeader}
+                  ListFooterComponent={listFooter}
+                />
+              )}
+
+              {showScrollToBottom && reversedRows.length > 0 && (
+                <SpringPressable
+                  onPress={() => {
+                    triggerHaptic('selection');
+                    handleScrollToBottomPress();
+                  }}
+                  scaleTo={0.9}
+                  haptic={false}
+                  accessibilityRole="button"
+                  accessibilityLabel="Scroll to newest messages"
+                  style={styles.scrollBottomFabWrap}
+                >
+                  <View
+                    style={[
+                      styles.scrollBottomFab,
+                      {
+                        backgroundColor: theme.surfaceRaised,
+                        boxShadow: theme.shadowLevel1,
+                      },
+                    ]}
+                  >
+                    <ChevronDown size={21} color={theme.baseContent} strokeWidth={2.3} />
+                  </View>
+                  {scrolledUnreadCount > 0 && (
+                    <View style={[styles.scrollBottomBadge, { backgroundColor: theme.primary }]}>
+                      <Text style={[styles.scrollBottomBadgeText, { color: theme.primaryContent }]}>
+                        {scrolledUnreadCount > 99 ? '99+' : scrolledUnreadCount}
+                      </Text>
+                    </View>
+                  )}
+                </SpringPressable>
+              )}
+            </View>
+
+            {/* Bottom Liquid Glass Input Field */}
+            <MessageInput />
+          </KeyboardAvoidingView>
         </SafeAreaView>
       </BlurTargetView>
 
@@ -808,13 +831,14 @@ export default function ChatConversationScreen() {
         onRequestClose={() => setMenuVisible(false)}
       >
         <Pressable style={styles.menuOverlay} onPress={() => setMenuVisible(false)}>
-          <Pressable
-            style={[
-              styles.menuSheet,
-              { backgroundColor: theme.base200, borderColor: theme.base300 },
-            ]}
-            onPress={() => {}}
-          >
+          <Pressable onPress={() => {}}>
+            <LiquidGlassView
+              blurTarget={chatBlurTargetRef}
+              strong
+              borderRadius={26}
+              contentStyle={styles.menuSheet}
+              tintOverlayColor={theme.glassStrongBg}
+            >
             <View style={styles.menuSectionHeader}>
               <Clock size={16} color={theme.primary} />
               <Text style={[styles.menuSectionTitle, { color: theme.baseContent }]}>
@@ -916,6 +940,7 @@ export default function ChatConversationScreen() {
                 Unfriend
               </Text>
             </TouchableOpacity>
+            </LiquidGlassView>
           </Pressable>
         </Pressable>
       </Modal>
@@ -1043,7 +1068,6 @@ const styles = StyleSheet.create({
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',
-    alignItems: 'center',
   },
   emptyWrapper: {
     flex: 1,
@@ -1073,21 +1097,17 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.1,
   },
-  scrollBottomFab: {
+  scrollBottomFabWrap: {
     position: 'absolute',
     right: 14,
     bottom: 12,
+  },
+  scrollBottomFab: {
     width: 42,
     height: 42,
     borderRadius: 21,
-    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: 'center',
     alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.18,
-    shadowRadius: 5,
-    elevation: 4,
   },
   scrollBottomBadge: {
     position: 'absolute',
@@ -1161,8 +1181,6 @@ const styles = StyleSheet.create({
     padding: 16,
   },
   menuSheet: {
-    borderRadius: 20,
-    borderWidth: 1,
     padding: 18,
     gap: 10,
   },

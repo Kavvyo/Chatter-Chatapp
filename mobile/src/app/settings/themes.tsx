@@ -1,139 +1,206 @@
 import React from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import { Check, Send } from 'lucide-react-native';
-import { THEMES, ThemeColors } from '../../constants/themes';
+import { THEMES, THEME_KEYS, ThemeColors } from '../../constants/themes';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
+import { triggerHaptic } from '../../lib/callAudio';
+import { SpringPressable } from '../../components/ui/LiquidPrimitives';
 import { SettingsScreenShell } from '../../components/settings/SettingsComponents';
 
 export default function ThemesSettingsScreen() {
   const { theme, themeName, setTheme } = useThemeStore();
   const { showToast } = useToastStore();
-  const themeKeys = Object.keys(THEMES);
+  const manualThemeKeys = THEME_KEYS.filter((k) => k !== 'auto');
 
   const handleSelectTheme = (key: string) => {
-    setTheme(key as any);
-    showToast(`Theme changed to ${key.charAt(0).toUpperCase() + key.slice(1)}`, 'info');
+    triggerHaptic('selection');
+    setTheme(key);
+    const label = key === 'auto' ? 'System Auto' : THEMES[key]?.name || key;
+    showToast(`Theme switched to ${label}`, 'info');
   };
 
+  const isAuto = themeName === 'auto';
+
   return (
-    <SettingsScreenShell title="Themes" subtitle="Customize your chat appearance">
-      {/* Live Chat Preview */}
+    <SettingsScreenShell title="Themes" subtitle="Liquid Glass & surface palette">
+      {/* Live Liquid Chat Preview */}
       <View style={styles.sectionBlock}>
-        <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>PREVIEW</Text>
+        <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>LIVE PREVIEW</Text>
         <View
           style={[
-            styles.previewContainer,
-            { backgroundColor: theme.base200, borderColor: theme.base300 },
+            styles.previewOuter,
+            {
+              backgroundColor: theme.cardSurface,
+              boxShadow: theme.shadowLevel1,
+            },
           ]}
         >
-          <View
-            style={[
-              styles.mockChat,
-              { backgroundColor: theme.base100, borderColor: theme.base300 },
-            ]}
-          >
-            <View
-              style={[
-                styles.mockHeader,
-                { borderBottomColor: theme.base300, backgroundColor: theme.base100 },
-              ]}
-            >
+          <View style={[styles.mockChat, { backgroundColor: theme.base100 }]}>
+            <View style={[styles.mockHeader, { backgroundColor: theme.cardSurface }]}>
               <View style={[styles.mockAvatar, { backgroundColor: theme.primary }]}>
-                <Text style={[styles.mockAvatarText, { color: theme.primaryContent }]}>J</Text>
+                <Text style={[styles.mockAvatarText, { color: theme.primaryContent }]}>L</Text>
               </View>
-              <View>
-                <Text style={[styles.mockName, { color: theme.baseContent }]}>John Doe</Text>
-                <Text style={[styles.mockStatus, { color: '#10b981' }]}>Online</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.mockName, { color: theme.baseContent }]}>Liam Rivera</Text>
+                <Text style={[styles.mockStatus, { color: theme.accent }]}>Online</Text>
               </View>
             </View>
 
             <View style={styles.mockMessages}>
               <View style={styles.incomingRow}>
-                <View style={[styles.mockBubble, { backgroundColor: theme.base300 }]}>
-                  <Text style={[styles.bubbleText, { color: theme.baseContent }]}>
-                    Hey! How's it going?
+                <View
+                  style={[
+                    styles.mockBubbleIncoming,
+                    {
+                      backgroundColor: theme.bubbleIncoming,
+                      boxShadow: theme.shadowLevel1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.bubbleText, { color: theme.bubbleIncomingText }]}>
+                    Still on for coffee at 4?
                   </Text>
-                  <Text style={[styles.timeText, { color: theme.baseContentMuted }]}>12:00 PM</Text>
+                  <Text style={[styles.timeText, { color: theme.baseContentMuted }]}>11:42 AM</Text>
                 </View>
               </View>
 
               <View style={styles.outgoingRow}>
-                <View style={[styles.mockBubble, { backgroundColor: theme.primary }]}>
-                  <Text style={[styles.bubbleText, { color: theme.primaryContent }]}>
-                    I'm doing great! Checking out the new chat theme.
+                <View
+                  style={[
+                    styles.mockBubbleOutgoing,
+                    { backgroundColor: theme.bubbleOutgoing, boxShadow: theme.shadowLevel1 },
+                  ]}
+                >
+                  <Text style={[styles.bubbleText, { color: theme.bubbleOutgoingText }]}>
+                    Yes! Love how clean this Level 1 depth look feels.
                   </Text>
-                  <Text style={[styles.timeText, { color: theme.primaryContent + '90' }]}>
-                    12:01 PM
+                  <Text style={[styles.timeText, { color: theme.bubbleOutgoingText + 'B0' }]}>
+                    11:43 AM
                   </Text>
                 </View>
               </View>
             </View>
 
-            <View
-              style={[
-                styles.mockInputBar,
-                { borderTopColor: theme.base300, backgroundColor: theme.base100 },
-              ]}
-            >
-              <TextInput
-                value="This is a preview"
-                editable={false}
+            <View style={styles.mockInputWrap}>
+              <View
                 style={[
-                  styles.mockInput,
+                  styles.mockComposerPill,
                   {
-                    backgroundColor: theme.base200,
-                    color: theme.baseContentMuted,
-                    borderColor: theme.base300,
+                    backgroundColor: theme.surfaceRaised,
+                    boxShadow: theme.shadowLevel1,
                   },
                 ]}
-              />
-              <View style={[styles.mockSendBtn, { backgroundColor: theme.primary }]}>
-                <Send size={15} color={theme.primaryContent} />
+              >
+                <Text style={[styles.mockComposerPlaceholder, { color: theme.baseContentMuted }]}>
+                  Message
+                </Text>
+                <View
+                  style={[
+                    styles.mockSendBtn,
+                    { backgroundColor: theme.primary, boxShadow: theme.shadowLevel1 },
+                  ]}
+                >
+                  <Send size={13} color={theme.primaryContent} />
+                </View>
               </View>
             </View>
           </View>
         </View>
       </View>
 
-      {/* Theme Selection Grid */}
+      {/* Adaptive System Auto Card */}
       <View style={styles.sectionBlock}>
-        <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>
-          AVAILABLE THEMES
-        </Text>
+        <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>ADAPTIVE</Text>
+        <SpringPressable
+          onPress={() => handleSelectTheme('auto')}
+          scaleTo={0.98}
+          style={[
+            styles.autoCard,
+            {
+              backgroundColor: theme.surfaceRaised,
+              boxShadow: theme.shadowLevel1,
+              borderColor: isAuto ? theme.primary : 'transparent',
+              borderWidth: isAuto ? 2 : 0,
+            },
+          ]}
+        >
+          <View style={styles.autoLeft}>
+            <View style={{ flex: 1 }}>
+              <View style={styles.autoTitleRow}>
+                <Text style={[styles.autoTitle, { color: theme.baseContent }]}>
+                  System Auto
+                </Text>
+                <View style={[styles.recommendedPill, { backgroundColor: theme.primary + '1A' }]}>
+                  <Text style={[styles.recommendedText, { color: theme.primary }]}>
+                    Recommended
+                  </Text>
+                </View>
+              </View>
+              <Text style={[styles.autoDesc, { color: theme.baseContentMuted }]}>
+                Follows your device appearance: Alabaster Light & Obsidian Dark
+              </Text>
+            </View>
+          </View>
+          {isAuto ? (
+            <View style={[styles.checkCircle, { backgroundColor: theme.primary }]}>
+              <Check size={14} color={theme.primaryContent} strokeWidth={2.8} />
+            </View>
+          ) : null}
+        </SpringPressable>
+      </View>
+
+      {/* Curated Theme Selection Grid */}
+      <View style={styles.sectionBlock}>
+        <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>PALETTES</Text>
         <View style={styles.grid}>
-          {themeKeys.map((key) => {
+          {manualThemeKeys.map((key) => {
             const t: ThemeColors = THEMES[key];
             const isSelected = themeName === key;
 
             return (
-              <TouchableOpacity
-                key={key}
-                onPress={() => handleSelectTheme(key)}
-                style={[
-                  styles.themeCard,
-                  {
-                    backgroundColor: t.base200,
-                    borderColor: isSelected ? theme.primary : t.base300,
-                    borderWidth: isSelected ? 2 : 1,
-                  },
-                ]}
-                activeOpacity={0.8}
-              >
-                <View style={[styles.swatchContainer, { backgroundColor: t.base100 }]}>
-                  <View style={[styles.swatch, { backgroundColor: t.primary }]} />
-                  <View style={[styles.swatch, { backgroundColor: t.secondary }]} />
-                  <View style={[styles.swatch, { backgroundColor: t.accent }]} />
-                  <View style={[styles.swatch, { backgroundColor: t.neutral }]} />
-                </View>
+              <View key={key} style={styles.themeCell}>
+                <SpringPressable
+                  onPress={() => handleSelectTheme(key)}
+                  scaleTo={0.96}
+                  style={[
+                    styles.themeCard,
+                    {
+                      backgroundColor: t.surfaceRaised,
+                      boxShadow: t.shadowLevel1,
+                      borderColor: isSelected ? theme.primary : 'transparent',
+                      borderWidth: isSelected ? 2 : 0,
+                    },
+                  ]}
+                >
+                  {/* Mini Realistic Bubble Swatch */}
+                  <View style={[styles.swatchStage, { backgroundColor: t.base100 }]}>
+                    <View
+                      style={[
+                        styles.miniBubbleIn,
+                        { backgroundColor: t.bubbleIncoming, boxShadow: t.shadowLevel1 },
+                      ]}
+                    />
+                    <View
+                      style={[
+                        styles.miniBubbleOut,
+                        { backgroundColor: t.bubbleOutgoing, boxShadow: t.shadowLevel1 },
+                      ]}
+                    />
+                  </View>
 
-                <View style={styles.themeNameRow}>
-                  <Text style={[styles.themeName, { color: t.baseContent }]}>
-                    {key.charAt(0).toUpperCase() + key.slice(1)}
-                  </Text>
-                  {isSelected && <Check size={14} color={theme.primary} />}
-                </View>
-              </TouchableOpacity>
+                  <View style={styles.themeNameRow}>
+                    <Text style={[styles.themeName, { color: t.baseContent }]} numberOfLines={1}>
+                      {t.name}
+                    </Text>
+                    {isSelected ? (
+                      <View style={[styles.miniCheck, { backgroundColor: theme.primary }]}>
+                        <Check size={11} color={theme.primaryContent} strokeWidth={3} />
+                      </View>
+                    ) : null}
+                  </View>
+                </SpringPressable>
+              </View>
             );
           })}
         </View>
@@ -147,32 +214,30 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   sectionLabel: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '700',
-    letterSpacing: 0.4,
-    paddingHorizontal: 4,
+    letterSpacing: 0.7,
+    paddingHorizontal: 6,
   },
-  previewContainer: {
-    borderRadius: 16,
-    borderWidth: 1,
-    padding: 12,
+  previewOuter: {
+    borderRadius: 24,
+    padding: 10,
   },
   mockChat: {
-    borderRadius: 12,
-    borderWidth: 1,
+    borderRadius: 18,
     overflow: 'hidden',
   },
   mockHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     gap: 10,
-    borderBottomWidth: 1,
   },
   mockAvatar: {
     width: 34,
     height: 34,
-    borderRadius: 17,
+    borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -190,24 +255,30 @@ const styles = StyleSheet.create({
   },
   mockMessages: {
     padding: 12,
-    gap: 10,
+    gap: 8,
   },
   incomingRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-start',
+    alignItems: 'flex-start',
   },
   outgoingRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
+    alignItems: 'flex-end',
   },
-  mockBubble: {
+  mockBubbleIncoming: {
     maxWidth: '80%',
-    borderRadius: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
+    borderRadius: 18,
+    borderBottomLeftRadius: 5,
+  },
+  mockBubbleOutgoing: {
+    maxWidth: '82%',
+    paddingHorizontal: 13,
+    paddingVertical: 9,
+    borderRadius: 18,
+    borderBottomRightRadius: 5,
   },
   bubbleText: {
-    fontSize: 13.5,
+    fontSize: 13,
     lineHeight: 18,
   },
   timeText: {
@@ -215,25 +286,70 @@ const styles = StyleSheet.create({
     marginTop: 4,
     alignSelf: 'flex-end',
   },
-  mockInputBar: {
+  mockInputWrap: {
+    paddingHorizontal: 10,
+    paddingBottom: 10,
+    paddingTop: 2,
+  },
+  mockComposerPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 8,
-    gap: 8,
-    borderTopWidth: 1,
+    justifyContent: 'space-between',
+    height: 40,
+    borderRadius: 20,
+    paddingLeft: 14,
+    paddingRight: 5,
   },
-  mockInput: {
-    flex: 1,
-    height: 36,
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    fontSize: 13,
+  mockComposerPlaceholder: {
+    fontSize: 12.5,
   },
   mockSendBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  autoCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderRadius: 20,
+    padding: 16,
+    gap: 12,
+  },
+  autoLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  autoTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 4,
+  },
+  autoTitle: {
+    fontSize: 15.5,
+    fontWeight: '700',
+  },
+  recommendedPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 8,
+  },
+  recommendedText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  autoDesc: {
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+  checkCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -241,25 +357,36 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    gap: 10,
+    rowGap: 10,
+  },
+  themeCell: {
+    width: '48.4%',
   },
   themeCard: {
-    width: '48.3%',
+    width: '100%',
+    borderRadius: 20,
+    padding: 10,
+    gap: 10,
+  },
+  swatchStage: {
     borderRadius: 14,
     padding: 10,
-    gap: 8,
+    gap: 6,
+    height: 64,
+    justifyContent: 'center',
   },
-  swatchContainer: {
-    flexDirection: 'row',
-    height: 28,
+  miniBubbleIn: {
+    width: '62%',
+    height: 16,
     borderRadius: 8,
-    overflow: 'hidden',
-    padding: 2,
-    gap: 2,
+    borderBottomLeftRadius: 3,
   },
-  swatch: {
-    flex: 1,
-    borderRadius: 5,
+  miniBubbleOut: {
+    width: '68%',
+    height: 16,
+    borderRadius: 8,
+    borderBottomRightRadius: 3,
+    alignSelf: 'flex-end',
   },
   themeNameRow: {
     flexDirection: 'row',
@@ -268,7 +395,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   themeName: {
-    fontSize: 13,
-    fontWeight: '600',
+    fontSize: 13.5,
+    fontWeight: '700',
+    flex: 1,
+    marginRight: 6,
+  },
+  miniCheck: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 });

@@ -1,18 +1,17 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
-  Platform,
+  View,
+  Text,
   ScrollView,
   StyleSheet,
-  Switch,
-  Text,
-  TouchableOpacity,
-  View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BlurTargetView } from 'expo-blur';
 import { useRouter } from 'expo-router';
 import { ArrowLeft, ChevronRight } from 'lucide-react-native';
-import { ThemeColors } from '../../constants/themes';
 import { useThemeStore } from '../../store/useThemeStore';
+import { ThemeColors } from '../../constants/themes';
+import { LiquidGlassView, LiquidSwitch, SpringPressable } from '../ui/LiquidPrimitives';
 
 interface SettingsScreenShellProps {
   title: string;
@@ -21,57 +20,80 @@ interface SettingsScreenShellProps {
   rightElement?: React.ReactNode;
 }
 
-export const SettingsScreenShell: React.FC<SettingsScreenShellProps> = ({
+export const SettingsScreenShell: React.FC<SettingsScreenShellProps> = React.memo(({
   title,
   subtitle,
   children,
   rightElement,
 }) => {
-  const { theme } = useThemeStore();
+  const theme = useThemeStore((s) => s.theme);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const scrollTargetRef = useRef<React.ComponentRef<typeof View> | null>(null);
 
   return (
-    <SafeAreaView
-      style={[styles.shellContainer, { backgroundColor: theme.base100 }]}
-      edges={['top', 'left', 'right', 'bottom']}
-    >
-      <View
-        style={[
-          styles.topBar,
-          { backgroundColor: theme.base100, borderBottomColor: theme.base300 },
-        ]}
-      >
-        <TouchableOpacity
-          onPress={() => router.back()}
-          style={[styles.backBtn, { backgroundColor: theme.base200 }]}
-          activeOpacity={0.75}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+    <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['left', 'right']}>
+      <BlurTargetView ref={scrollTargetRef} style={styles.container}>
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollContent,
+            {
+              paddingTop: insets.top + 76,
+              paddingBottom: Math.max(insets.bottom, 16) + 28,
+            },
+          ]}
+          showsVerticalScrollIndicator={false}
         >
-          <ArrowLeft size={20} color={theme.baseContent} />
-        </TouchableOpacity>
-        <View style={styles.topTitleWrap}>
-          <Text style={[styles.topTitle, { color: theme.baseContent }]} numberOfLines={1}>
+          {children}
+        </ScrollView>
+      </BlurTargetView>
+
+      {/* Floating Frosted Top Header sitting cleanly below Android/iOS status bar */}
+      <LiquidGlassView
+        blurTarget={scrollTargetRef}
+        strong
+        borderRadius={0}
+        showHighlight={false}
+        style={[
+          styles.headerOverlay,
+          {
+            borderBottomColor: theme.hairline,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+          },
+        ]}
+        contentStyle={[styles.header, { paddingTop: insets.top + 10 }]}
+      >
+        <SpringPressable
+          onPress={() => router.back()}
+          scaleTo={0.92}
+          haptic="light"
+          style={[
+            styles.backButton,
+            {
+              backgroundColor: theme.surfaceRaised,
+              boxShadow: theme.shadowLevel1,
+            },
+          ]}
+        >
+          <ArrowLeft size={19} color={theme.baseContent} strokeWidth={2.2} />
+        </SpringPressable>
+
+        <View style={styles.headerTitleWrap}>
+          <Text style={[styles.headerTitle, { color: theme.baseContent }]} numberOfLines={1}>
             {title}
           </Text>
           {subtitle ? (
-            <Text style={[styles.topSubtitle, { color: theme.baseContentMuted }]} numberOfLines={1}>
+            <Text style={[styles.headerSubtitle, { color: theme.baseContentMuted }]} numberOfLines={1}>
               {subtitle}
             </Text>
           ) : null}
         </View>
-        {rightElement || <View style={styles.topBarSpacer} />}
-      </View>
 
-      <ScrollView
-        contentContainerStyle={styles.scrollBody}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
-        {children}
-      </ScrollView>
+        {rightElement ? rightElement : <View style={styles.headerSpacer} />}
+      </LiquidGlassView>
     </SafeAreaView>
   );
-};
+});
 
 interface SettingsSectionProps {
   label?: string;
@@ -79,7 +101,7 @@ interface SettingsSectionProps {
   children: React.ReactNode;
 }
 
-export const SettingsSection: React.FC<SettingsSectionProps> = ({ label, theme, children }) => (
+export const SettingsSection: React.FC<SettingsSectionProps> = React.memo(({ label, theme, children }) => (
   <View style={styles.sectionBlock}>
     {label ? (
       <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>{label}</Text>
@@ -87,16 +109,19 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({ label, theme, 
     <View
       style={[
         styles.sectionCard,
-        { backgroundColor: theme.base200, borderColor: theme.base300 },
+        {
+          backgroundColor: theme.cardSurface,
+          boxShadow: theme.shadowLevel1,
+        },
       ]}
     >
       {children}
     </View>
   </View>
-);
+));
 
 interface SettingsActionRowProps {
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   iconBg?: string;
   title: string;
   subtitle?: string;
@@ -109,9 +134,7 @@ interface SettingsActionRowProps {
   theme: ThemeColors;
 }
 
-export const SettingsActionRow: React.FC<SettingsActionRowProps> = ({
-  icon,
-  iconBg,
+export const SettingsActionRow: React.FC<SettingsActionRowProps> = React.memo(({
   title,
   subtitle,
   titleColor,
@@ -122,48 +145,48 @@ export const SettingsActionRow: React.FC<SettingsActionRowProps> = ({
   disabled = false,
   theme,
 }) => {
-  const Container: React.ComponentType<any> = onPress ? TouchableOpacity : View;
-  return (
-    <Container
-      {...(onPress ? { onPress, activeOpacity: 0.7, disabled } : {})}
-      style={[
-        styles.rowContainer,
-        showDivider && {
-          borderTopWidth: StyleSheet.hairlineWidth,
-          borderTopColor: theme.base300,
-        },
-      ]}
-    >
-      <View style={[styles.iconWrap, { backgroundColor: iconBg || theme.primary + '1a' }]}>
-        {icon}
-      </View>
-      <View style={styles.rowTextWrap}>
-        <Text
-          style={[styles.rowTitle, { color: titleColor || theme.baseContent }]}
-          numberOfLines={1}
-        >
-          {title}
-        </Text>
-        {subtitle ? (
-          <Text
-            style={[styles.rowSubtitle, { color: theme.baseContentMuted }]}
-            numberOfLines={2}
-          >
-            {subtitle}
-          </Text>
-        ) : null}
-      </View>
-      {rightElement ? (
-        rightElement
-      ) : showChevron && onPress ? (
-        <ChevronRight size={18} color={theme.baseContentMuted} />
+  const rowBody = (
+    <View>
+      {showDivider ? (
+        <View style={[styles.insetDivider, { backgroundColor: theme.hairline }]} />
       ) : null}
-    </Container>
+      <View style={[styles.rowContainer, disabled && styles.rowDisabled]}>
+        <View style={styles.rowTextWrap}>
+          <Text
+            style={[styles.rowTitle, { color: titleColor || theme.baseContent }]}
+            numberOfLines={1}
+          >
+            {title}
+          </Text>
+          {subtitle ? (
+            <Text style={[styles.rowSubtitle, { color: theme.baseContentMuted }]} numberOfLines={2}>
+              {subtitle}
+            </Text>
+          ) : null}
+        </View>
+
+        {rightElement}
+        {showChevron && onPress ? <ChevronRight size={17} color={theme.baseContentMuted} /> : null}
+      </View>
+    </View>
   );
-};
+
+  if (!onPress) return rowBody;
+
+  return (
+    <SpringPressable
+      onPress={onPress}
+      disabled={disabled}
+      scaleTo={0.985}
+      haptic="light"
+    >
+      {rowBody}
+    </SpringPressable>
+  );
+});
 
 interface SettingToggleRowProps {
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   iconBg?: string;
   title: string;
   description: string;
@@ -173,9 +196,7 @@ interface SettingToggleRowProps {
   showDivider?: boolean;
 }
 
-export const SettingToggleRow: React.FC<SettingToggleRowProps> = ({
-  icon,
-  iconBg,
+export const SettingToggleRow: React.FC<SettingToggleRowProps> = React.memo(({
   title,
   description,
   value,
@@ -183,116 +204,102 @@ export const SettingToggleRow: React.FC<SettingToggleRowProps> = ({
   theme,
   showDivider = false,
 }) => (
-  <View
-    style={[
-      styles.rowContainer,
-      showDivider && {
-        borderTopWidth: StyleSheet.hairlineWidth,
-        borderTopColor: theme.base300,
-      },
-    ]}
-  >
-    <View style={[styles.iconWrap, { backgroundColor: iconBg || theme.primary + '1a' }]}>
-      {icon}
+  <View>
+    {showDivider ? (
+      <View style={[styles.insetDivider, { backgroundColor: theme.hairline }]} />
+    ) : null}
+    <View style={styles.rowContainer}>
+      <View style={styles.rowTextWrap}>
+        <Text style={[styles.rowTitle, { color: theme.baseContent }]}>{title}</Text>
+        <Text style={[styles.rowSubtitle, { color: theme.baseContentMuted }]}>{description}</Text>
+      </View>
+
+      <LiquidSwitch value={value} onValueChange={onValueChange} />
     </View>
-    <View style={styles.rowTextWrap}>
-      <Text style={[styles.rowTitle, { color: theme.baseContent }]}>{title}</Text>
-      <Text style={[styles.rowSubtitle, { color: theme.baseContentMuted }]}>{description}</Text>
-    </View>
-    <Switch
-      value={value}
-      onValueChange={onValueChange}
-      trackColor={{
-        false: theme.base300,
-        true: theme.primary + '88',
-      }}
-      thumbColor={value ? theme.primary : Platform.OS === 'android' ? '#f4f4f5' : undefined}
-    />
   </View>
-);
+));
 
 const styles = StyleSheet.create({
-  shellContainer: {
+  container: {
     flex: 1,
   },
-  topBar: {
+  headerOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+  },
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    paddingHorizontal: 16,
+    paddingBottom: 12,
     gap: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  backBtn: {
+  backButton: {
     width: 38,
     height: 38,
-    borderRadius: 19,
+    borderRadius: 13,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  topTitleWrap: {
+  headerTitleWrap: {
     flex: 1,
-    minWidth: 0,
   },
-  topTitle: {
-    fontSize: 19,
-    fontWeight: '700',
-    letterSpacing: -0.2,
+  headerTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    letterSpacing: -0.3,
   },
-  topSubtitle: {
+  headerSubtitle: {
     fontSize: 12,
     marginTop: 1,
   },
-  topBarSpacer: {
+  headerSpacer: {
     width: 38,
   },
-  scrollBody: {
-    padding: 16,
-    paddingBottom: 36,
+  scrollContent: {
+    paddingHorizontal: 16,
     gap: 18,
   },
   sectionBlock: {
     gap: 8,
   },
   sectionLabel: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '700',
-    letterSpacing: 0.4,
-    paddingHorizontal: 4,
     textTransform: 'uppercase',
+    letterSpacing: 0.7,
+    paddingHorizontal: 6,
   },
   sectionCard: {
-    borderRadius: 16,
-    borderWidth: 1,
-    overflow: 'hidden',
+    borderRadius: 22,
   },
   rowContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
     gap: 12,
-    minHeight: 58,
   },
-  iconWrap: {
-    width: 38,
-    height: 38,
-    borderRadius: 11,
-    justifyContent: 'center',
-    alignItems: 'center',
-    flexShrink: 0,
+  insetDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 16,
+  },
+  rowDisabled: {
+    opacity: 0.5,
   },
   rowTextWrap: {
     flex: 1,
-    minWidth: 0,
+    gap: 2,
   },
   rowTitle: {
-    fontSize: 15,
+    fontSize: 15.5,
     fontWeight: '600',
+    letterSpacing: -0.15,
   },
   rowSubtitle: {
     fontSize: 12.5,
-    marginTop: 2,
     lineHeight: 17,
   },
 });

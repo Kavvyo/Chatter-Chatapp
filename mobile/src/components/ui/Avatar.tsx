@@ -1,88 +1,101 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, StyleSheet, StyleProp, ViewStyle, ImageStyle } from 'react-native';
 import { Image } from 'expo-image';
+import { useThemeStore } from '../../store/useThemeStore';
 
 const DEFAULT_AVATAR = require('../../../assets/images/avatar.png');
 
 interface AvatarProps {
   uri?: string | null;
   size?: number;
-  showOnline?: boolean;
   isOnline?: boolean;
+  showOnline?: boolean;
+  shape?: 'squircle' | 'circle';
   style?: StyleProp<ViewStyle>;
   imageStyle?: StyleProp<ImageStyle>;
 }
 
-export const Avatar = React.memo<AvatarProps>(
-  ({
-    uri,
-    size = 44,
-    showOnline = false,
-    isOnline = false,
-    style,
-    imageStyle,
-  }) => {
-    const [hasError, setHasError] = useState(false);
+export const Avatar = React.memo(function Avatar({
+  uri,
+  size = 48,
+  isOnline = false,
+  showOnline = false,
+  shape = 'squircle',
+  style,
+  imageStyle,
+}: AvatarProps) {
+  const theme = useThemeStore((s) => s.theme);
+  const [hasError, setHasError] = useState(false);
 
-    const isValidUri = Boolean(uri && typeof uri === 'string' && uri.trim().length > 0 && !hasError);
-    const badgeSize = Math.max(10, Math.round(size * 0.28));
+  useEffect(() => {
+    setHasError(false);
+  }, [uri]);
 
-    return (
-      <View style={[styles.container, { width: size, height: size }, style]}>
-        <Image
-          source={isValidUri ? { uri: uri!.trim() } : DEFAULT_AVATAR}
-          onError={() => setHasError(true)}
+  const radius = shape === 'circle' ? size / 2 : Math.round(size * 0.34);
+  const dotSize = Math.max(10, Math.round(size * 0.24));
+  const resolvedSource = !hasError && uri ? { uri } : DEFAULT_AVATAR;
+
+  return (
+    <View
+      style={[
+        styles.container,
+        {
+          width: size,
+          height: size,
+          borderRadius: radius,
+        },
+        style,
+      ]}
+    >
+      <Image
+        source={resolvedSource}
+        onError={() => setHasError(true)}
+        style={[
+          styles.image,
+          {
+            width: size,
+            height: size,
+            borderRadius: radius,
+            backgroundColor: theme.neutral,
+            borderColor: theme.hairline,
+            borderWidth: StyleSheet.hairlineWidth,
+          },
+          imageStyle,
+        ]}
+        contentFit="cover"
+        transition={0}
+        cachePolicy="memory-disk"
+      />
+      {showOnline && isOnline ? (
+        <View
           style={[
-            styles.image,
+            styles.onlineDot,
             {
-              width: size,
-              height: size,
-              borderRadius: size / 2,
+              width: dotSize,
+              height: dotSize,
+              borderRadius: dotSize / 2,
+              backgroundColor: theme.accent || '#10B981',
+              borderColor: theme.base100,
+              borderWidth: Math.max(2, Math.round(dotSize * 0.18)),
+              bottom: shape === 'circle' ? 0 : -1,
+              right: shape === 'circle' ? 0 : -1,
             },
-            imageStyle,
           ]}
-          contentFit="cover"
-          transition={150}
-          cachePolicy="memory-disk"
         />
-        {showOnline && isOnline && (
-          <View
-            style={[
-              styles.onlineBadge,
-              {
-                width: badgeSize,
-                height: badgeSize,
-                borderRadius: badgeSize / 2,
-                borderWidth: Math.max(1.5, Math.round(badgeSize * 0.2)),
-              },
-            ]}
-          />
-        )}
-      </View>
-    );
-  },
-  (prev, next) =>
-    prev.uri === next.uri &&
-    prev.size === next.size &&
-    prev.showOnline === next.showOnline &&
-    prev.isOnline === next.isOnline
-);
+      ) : null}
+    </View>
+  );
+});
 
 const styles = StyleSheet.create({
   container: {
     position: 'relative',
-    justifyContent: 'center',
-    alignItems: 'center',
   },
   image: {
-    backgroundColor: '#27272a',
+    overflow: 'hidden',
   },
-  onlineBadge: {
+  onlineDot: {
     position: 'absolute',
-    bottom: 0,
-    right: 0,
-    backgroundColor: '#10b981',
-    borderColor: '#ffffff',
   },
 });
 

@@ -10,10 +10,10 @@ import {
   Modal,
   Pressable,
   Platform,
-  Vibration,
   AppState,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BlurTargetView } from 'expo-blur';
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   AlertCircle,
@@ -23,25 +23,33 @@ import {
   Clock,
   Image as ImageIcon,
   Lock,
-  MessageSquarePlus,
   Mic,
   Phone,
   PhoneMissed,
   Search,
+  SquarePen,
   Sticker as StickerIcon,
   Users,
   Video,
   X,
 } from 'lucide-react-native';
 import { formatVoiceDuration } from '../../lib/voiceMessages';
-import { setScreenshotProtection } from '../../lib/callAudio';
+import { setScreenshotProtection, triggerHaptic } from '../../lib/callAudio';
 import { useChatStore, ChatUser, Message } from '../../store/useChatStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
+import type { ThemeColors } from '../../constants/themes';
 import { useToastStore } from '../../store/useToastStore';
 import Avatar from '../../components/ui/Avatar';
+import {
+  LiquidGlassView,
+  LiquidSkeletonRow,
+  SlidingSegmentedControl,
+  SpringPressable,
+  useTabBlurTarget,
+} from '../../components/ui/LiquidPrimitives';
 
 type FilterType = 'all' | 'online' | 'unread';
 
@@ -108,6 +116,234 @@ function getPreviewSummary(
   return { kind: 'text', label: cleanText || 'Message' };
 }
 
+function renderOutgoingTick(msg: Message, theme: ThemeColors) {
+  if (
+    msg.status === 'failed' ||
+    msg.stickerStatus === 'failed' ||
+    msg.voiceStatus === 'failed' ||
+    msg.voiceStatus === 'expired'
+  ) {
+    return <AlertCircle size={13} color={theme.error} style={styles.inlineIcon} />;
+  }
+  if (
+    msg.status === 'queued' ||
+    msg.status === 'sending' ||
+    msg._id.startsWith('temp_') ||
+    msg.stickerStatus === 'queued' ||
+    msg.voiceStatus === 'queued'
+  ) {
+    return <Clock size={13} color={theme.baseContentMuted} style={styles.inlineIcon} />;
+  }
+  if (msg.stickerStatus === 'uploading' || msg.voiceStatus === 'uploading') {
+    return <ArrowUp size={13} color={theme.primary} style={styles.inlineIcon} />;
+  }
+  if (msg.read) {
+    return <CheckCheck size={14} strokeWidth={2.5} color={theme.readReceipt} style={styles.inlineIcon} />;
+  }
+  if (msg.delivered) {
+    return <CheckCheck size={14} color={theme.baseContentMuted} style={styles.inlineIcon} />;
+  }
+  return <Check size={14} color={theme.baseContentMuted} style={styles.inlineIcon} />;
+}
+
+interface ConversationRowProps {
+  user: ChatUser;
+  lastMessage?: Message;
+  unreadCount: number;
+  isOnline: boolean;
+  peerTyping: boolean;
+  peerActivity?: 'typing' | 'recording' | false;
+  isHidden: boolean;
+  myId?: string;
+  theme: ThemeColors;
+  onSelect: (user: ChatUser) => void;
+  onLongPress: (user: ChatUser) => void;
+}
+
+const ConversationRow = React.memo(function ConversationRow({
+  user,
+  lastMessage,
+  unreadCount,
+  isOnline,
+  peerTyping,
+  peerActivity,
+  isHidden,
+  myId,
+  theme,
+  onSelect,
+  onLongPress,
+}: ConversationRowProps) {
+  const isMine = Boolean(lastMessage && lastMessage.senderId === myId);
+  const hasUnreadHighlight = unreadCount > 0 && !isMine;
+  const previewColor = hasUnreadHighlight ? theme.baseContent : theme.baseContentMuted;
+  const preview = lastMessage ? getPreviewSummary(lastMessage, myId) : null;
+  const timeLabel = lastMessage ? formatConversationTime(lastMessage.createdAt) : '';
+
+  const handlePress = useCallback(() => onSelect(user), [onSelect, user]);
+  const handleHold = useCallback(() => onLongPress(user), [onLongPress, user]);
+
+  return (
+    <SpringPressable
+      onPress={handlePress}
+      onLongPress={handleHold}
+      delayLongPress={380}
+      scaleTo={0.985}
+      haptic={false}
+      style={[styles.chatItemWrap, { backgroundColor: theme.base100 }]}
+    >
+      <View style={styles.chatItem}>
+        <Avatar
+          uri={user.profilePic}
+          size={52}
+          showOnline={true}
+          isOnline={isOnline}
+          style={styles.avatarMargin}
+        />
+
+        <View style={styles.chatDetails}>
+          <View style={styles.topRow}>
+            <View style={styles.nameBadgeRow}>
+              <Text
+                style={[styles.userName, styles.userNameFlex, { color: theme.baseContent }]}
+                numberOfLines={1}
+              >
+                {user.fullName}
+              </Text>
+              {isHidden && <Lock size={13} color={theme.primary} />}
+            </View>
+            {Boolean(timeLabel) && (
+              <Text
+                style={[
+                  styles.timeText,
+                  {
+                    color: unreadCount > 0 ? theme.primary : theme.baseContentMuted,
+                    fontWeight: unreadCount > 0 ? '700' : '500',
+                  },
+                ]}
+              >
+                {timeLabel}
+              </Text>
+            )}
+          </View>
+
+          <View style={styles.bottomRow}>
+            <View style={styles.previewRow}>
+              {peerTyping ? (
+                <Text
+                  style={[styles.previewText, { color: theme.accent || '#10b981', fontStyle: 'italic', fontWeight: '600' }]}
+                  numberOfLines={1}
+                >
+                  {peerActivity === 'recording' ? 'recording audio...' : 'typing...'}
+                </Text>
+              ) : preview ? (
+                <>
+                  {isMine && lastMessage && !(lastMessage.callLog?.callType && lastMessage.callLog?.status) && renderOutgoingTick(lastMessage, theme)}
+                  {preview.kind === 'photo' && (
+                    <ImageIcon size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'sticker' && (
+                    <StickerIcon size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'voice' && (
+                    <Mic size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'call_voice' && (
+                    <Phone size={13} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'call_video' && (
+                    <Video size={14} color={previewColor} style={styles.inlineIcon} />
+                  )}
+                  {preview.kind === 'call_missed' && (
+                    <PhoneMissed size={13} color={theme.error || '#ef4444'} style={styles.inlineIcon} />
+                  )}
+                  <Text
+                    style={[
+                      styles.previewText,
+                      {
+                        color: previewColor,
+                        fontWeight: hasUnreadHighlight ? '600' : '400',
+                      },
+                    ]}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                  >
+                    {preview.label}
+                  </Text>
+                </>
+              ) : lastMessage ? (
+                <Text
+                  style={[styles.previewText, { color: theme.baseContent, fontWeight: '600' }]}
+                  numberOfLines={1}
+                >
+                  New message
+                </Text>
+              ) : (
+                <Text
+                  style={[styles.previewText, { color: theme.baseContentMuted }]}
+                  numberOfLines={1}
+                >
+                  {unreadCount > 0 ? 'New message' : 'Hidden chat'}
+                </Text>
+              )}
+            </View>
+
+            {unreadCount > 0 && (
+              <View style={[styles.unreadBadge, { backgroundColor: theme.primary }]}>
+                <Text style={[styles.unreadBadgeText, { color: theme.primaryContent }]}>
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
+      </View>
+      <View style={[styles.rowHairline, { backgroundColor: theme.hairline }]} />
+    </SpringPressable>
+  );
+});
+
+const PickerFriendRow = React.memo(function PickerFriendRow({
+  item,
+  isOnline,
+  theme,
+  onPick,
+}: {
+  item: ChatUser;
+  isOnline: boolean;
+  theme: ThemeColors;
+  onPick: (friend: ChatUser) => void;
+}) {
+  const handlePress = useCallback(() => onPick(item), [onPick, item]);
+  return (
+    <SpringPressable
+      onPress={handlePress}
+      scaleTo={0.985}
+      style={styles.pickerRow}
+    >
+      <Avatar
+        uri={item.profilePic}
+        size={44}
+        showOnline={true}
+        isOnline={isOnline}
+        style={styles.avatarMargin}
+      />
+      <View style={styles.chatDetails}>
+        <Text style={[styles.pickerName, { color: theme.baseContent }]} numberOfLines={1}>
+          {item.fullName}
+        </Text>
+        <Text
+          style={[
+            styles.pickerSubtext,
+            { color: isOnline ? theme.accent || '#10b981' : theme.baseContentMuted },
+          ]}
+        >
+          {isOnline ? 'Online' : 'Tap to message'}
+        </Text>
+      </View>
+    </SpringPressable>
+  );
+});
+
 export default function ChatsTab() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -118,6 +354,8 @@ export default function ChatsTab() {
   const lastMessageByUser = useChatStore((s) => s.lastMessageByUser);
   const conversationPeers = useChatStore((s) => s.conversationPeers);
   const users = useChatStore((s) => s.users);
+  const isUsersLoading = useChatStore((s) => s.isUsersLoading);
+  const tabBlurTarget = useTabBlurTarget('index');
   const typingUsers = useChatStore((s) => s.typingUsers);
   const typingActivityByUser = useChatStore((s) => s.typingActivityByUser);
   const deleteAllMessages = useChatStore((s) => s.deleteAllMessages);
@@ -126,6 +364,7 @@ export default function ChatsTab() {
   const getFriends = useFriendsStore((s) => s.getFriends);
   const authUser = useAuthStore((s) => s.authUser);
   const onlineUsers = useAuthStore((s) => s.onlineUsers);
+  const onlineSet = useMemo(() => new Set(onlineUsers), [onlineUsers]);
   const isSocketConnected = useAuthStore((s) => s.isSocketConnected);
   const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
   const blockedSet = useMemo(() => new Set(blockedPeerIds), [blockedPeerIds]);
@@ -273,7 +512,7 @@ export default function ChatsTab() {
     }
     const query = searchQuery.toLowerCase().trim();
     return conversations.filter(({ user, lastMessage, unreadCount }) => {
-      const isOnline = onlineUsers.includes(user._id);
+      const isOnline = onlineSet.has(user._id);
       if (activeFilter === 'online' && !isOnline) return false;
       if (activeFilter === 'unread' && unreadCount <= 0) return false;
 
@@ -288,14 +527,14 @@ export default function ChatsTab() {
     isPinSearchMatch,
     matchedHiddenConversations,
     conversations,
-    onlineUsers,
+    onlineSet,
     activeFilter,
     searchQuery,
   ]);
 
   const onlineChatsCount = useMemo(
-    () => conversations.filter((c) => onlineUsers.includes(c.user._id)).length,
-    [conversations, onlineUsers]
+    () => conversations.filter((c) => onlineSet.has(c.user._id)).length,
+    [conversations, onlineSet]
   );
 
   const unreadChatsCount = useMemo(
@@ -314,405 +553,246 @@ export default function ChatsTab() {
     return [...list].sort((a, b) => a.fullName.localeCompare(b.fullName));
   }, [friends, friendSearchQuery, blockedSet, hiddenChats]);
 
-  const handleSelectChat = (user: ChatUser) => {
-    const unreadCount = unreadCounts[user._id] || 0;
-    if (isPinSearchMatch) {
-      // Clear PIN immediately so pressing Back returns to the normal chat list with chat concealed
-      setSearchQuery('');
-    }
-    setSelectedUser(user);
-    router.push({
-      pathname: '/chat/[id]' as any,
-      params: { id: user._id, unreadCount: String(unreadCount) },
-    });
-  };
-
-  const handleLongPressChat = (user: ChatUser) => {
-    if (Platform.OS === 'android') {
-      try {
-        Vibration.vibrate(18);
-      } catch {
-        // Ignore vibration failures
+  const handleSelectChat = useCallback(
+    (user: ChatUser) => {
+      const unreadCount = useChatStore.getState().unreadCounts[user._id] || 0;
+      if (isPinSearchMatch) {
+        // Clear PIN immediately so pressing Back returns to the normal chat list with chat concealed
+        setSearchQuery('');
       }
-    }
+      setSelectedUser(user);
+      router.push({
+        pathname: '/chat/[id]' as any,
+        params: { id: user._id, unreadCount: String(unreadCount) },
+      });
+    },
+    [isPinSearchMatch, setSelectedUser, router]
+  );
 
-    showAlert(
-      'Delete Chat',
-      `Delete all messages and stickers in your chat with ${user.fullName}? They will remain in your friends list.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete Chat',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteAllMessages(user._id);
-            showToast(`Deleted chat with ${user.fullName}`, 'info');
+  const handleLongPressChat = useCallback(
+    (user: ChatUser) => {
+      triggerHaptic('medium');
+
+      showAlert(
+        'Delete Chat',
+        `Delete all messages and stickers in your chat with ${user.fullName}? They will remain in your friends list.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Delete Chat',
+            style: 'destructive',
+            onPress: async () => {
+              await deleteAllMessages(user._id);
+              showToast(`Deleted chat with ${user.fullName}`, 'info');
+            },
           },
-        },
-      ]
-    );
-  };
+        ]
+      );
+    },
+    [showAlert, deleteAllMessages, showToast]
+  );
 
-  const handleOpenNewChatPicker = () => {
+  const handleOpenNewChatPicker = useCallback(() => {
     setFriendSearchQuery('');
     getFriends(true);
     setNewChatModalVisible(true);
-  };
+  }, [getFriends]);
 
-  const handlePickFriendForChat = (friend: ChatUser) => {
-    setNewChatModalVisible(false);
-    handleSelectChat(friend);
-  };
+  const handlePickFriendForChat = useCallback(
+    (friend: ChatUser) => {
+      setNewChatModalVisible(false);
+      handleSelectChat(friend);
+    },
+    [handleSelectChat]
+  );
 
-  const renderOutgoingTick = (msg: Message) => {
-    if (
-      msg.status === 'failed' ||
-      msg.stickerStatus === 'failed' ||
-      msg.voiceStatus === 'failed' ||
-      msg.voiceStatus === 'expired'
-    ) {
-      return <AlertCircle size={13} color={theme.error} style={styles.inlineIcon} />;
-    }
-    if (
-      msg.status === 'queued' ||
-      msg.status === 'sending' ||
-      msg._id.startsWith('temp_') ||
-      msg.stickerStatus === 'queued' ||
-      msg.voiceStatus === 'queued'
-    ) {
-      return <Clock size={13} color={theme.baseContentMuted} style={styles.inlineIcon} />;
-    }
-    if (msg.stickerStatus === 'uploading' || msg.voiceStatus === 'uploading') {
-      return <ArrowUp size={13} color={theme.primary} style={styles.inlineIcon} />;
-    }
-    if (msg.read) {
-      return <CheckCheck size={14} color="#38bdf8" style={styles.inlineIcon} />;
-    }
-    if (msg.delivered) {
-      return <CheckCheck size={14} color={theme.baseContentMuted} style={styles.inlineIcon} />;
-    }
-    return <Check size={14} color={theme.baseContentMuted} style={styles.inlineIcon} />;
-  };
+  const conversationKeyExtractor = useCallback((item: ConversationItem) => item.user._id, []);
 
-  const renderConversationItem = ({ item }: { item: ConversationItem }) => {
-    const { user, lastMessage, unreadCount } = item;
-    const isOnline = isSocketConnected && onlineUsers.includes(user._id);
-    const peerTyping = Boolean(typingUsers[user._id]);
-    const peerActivity = typingActivityByUser[user._id];
-    const isMine = Boolean(lastMessage && lastMessage.senderId === authUser?._id);
-    const hasUnreadHighlight = unreadCount > 0 && !isMine;
-    const previewColor = hasUnreadHighlight ? theme.baseContent : theme.baseContentMuted;
-    const preview = lastMessage ? getPreviewSummary(lastMessage, authUser?._id) : null;
-    const timeLabel = lastMessage ? formatConversationTime(lastMessage.createdAt) : '';
+  const pickerKeyExtractor = useCallback((item: ChatUser) => item._id, []);
 
-    return (
-      <TouchableOpacity
-        onPress={() => handleSelectChat(user)}
-        onLongPress={() => handleLongPressChat(user)}
-        delayLongPress={380}
-        style={[
-          styles.chatItem,
-          {
-            backgroundColor: theme.base100,
-            borderBottomColor: theme.base300 + '50',
-          },
-        ]}
-        activeOpacity={0.7}
-      >
-        <Avatar
-          uri={user.profilePic}
-          size={52}
-          showOnline={true}
-          isOnline={isOnline}
-          style={styles.avatarMargin}
-        />
+  const renderConversationItem = useCallback(
+    ({ item }: { item: ConversationItem }) => (
+      <ConversationRow
+        user={item.user}
+        lastMessage={item.lastMessage}
+        unreadCount={item.unreadCount}
+        isOnline={isSocketConnected && onlineSet.has(item.user._id)}
+        peerTyping={Boolean(typingUsers[item.user._id])}
+        peerActivity={typingActivityByUser[item.user._id]}
+        isHidden={Boolean(hiddenChats[item.user._id])}
+        myId={authUser?._id}
+        theme={theme}
+        onSelect={handleSelectChat}
+        onLongPress={handleLongPressChat}
+      />
+    ),
+    [
+      isSocketConnected,
+      onlineSet,
+      typingUsers,
+      typingActivityByUser,
+      hiddenChats,
+      authUser?._id,
+      theme,
+      handleSelectChat,
+      handleLongPressChat,
+    ]
+  );
 
-        <View style={styles.chatDetails}>
-          <View style={styles.topRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8, gap: 6 }}>
-              <Text style={[styles.userName, { color: theme.baseContent, flex: undefined, flexShrink: 1, marginRight: 0 }]} numberOfLines={1}>
-                {user.fullName}
-              </Text>
-              {Boolean(hiddenChats[user._id]) && (
-                <Lock size={13} color={theme.primary} />
-              )}
-            </View>
-            {Boolean(timeLabel) && (
-              <Text
+  const renderPickerFriendItem = useCallback(
+    ({ item }: { item: ChatUser }) => (
+      <PickerFriendRow
+        item={item}
+        isOnline={onlineSet.has(item._id)}
+        theme={theme}
+        onPick={handlePickFriendForChat}
+      />
+    ),
+    [onlineSet, theme, handlePickFriendForChat]
+  );
+
+  return (
+    <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
+      <BlurTargetView ref={tabBlurTarget} style={styles.container}>
+        {/* Top Editorial Header with Inline Compose Glass Pill */}
+        <View style={styles.header}>
+          <View style={styles.headerTitleGroup}>
+            <Text style={[styles.appTitle, { color: theme.baseContent }]}>Chats</Text>
+            {showConnectingPill && !isSocketConnected && (
+              <View
                 style={[
-                  styles.timeText,
-                  {
-                    color: unreadCount > 0 ? theme.primary : theme.baseContentMuted,
-                    fontWeight: unreadCount > 0 ? '700' : '500',
-                  },
+                  styles.connectingPill,
+                  { backgroundColor: theme.surfaceRaised, boxShadow: theme.shadowLevel1 },
                 ]}
               >
-                {timeLabel}
-              </Text>
-            )}
-          </View>
-
-          <View style={styles.bottomRow}>
-            <View style={styles.previewRow}>
-              {peerTyping ? (
-                <Text
-                  style={[styles.previewText, { color: '#10b981', fontStyle: 'italic', fontWeight: '600' }]}
-                  numberOfLines={1}
-                >
-                  {peerActivity === 'recording' ? 'recording audio...' : 'typing...'}
-                </Text>
-              ) : preview ? (
-                <>
-                  {isMine && lastMessage && !(lastMessage.callLog?.callType && lastMessage.callLog?.status) && renderOutgoingTick(lastMessage)}
-                  {preview.kind === 'photo' && (
-                    <ImageIcon size={14} color={previewColor} style={styles.inlineIcon} />
-                  )}
-                  {preview.kind === 'sticker' && (
-                    <StickerIcon size={14} color={previewColor} style={styles.inlineIcon} />
-                  )}
-                  {preview.kind === 'voice' && (
-                    <Mic size={14} color={previewColor} style={styles.inlineIcon} />
-                  )}
-                  {preview.kind === 'call_voice' && (
-                    <Phone size={13} color={previewColor} style={styles.inlineIcon} />
-                  )}
-                  {preview.kind === 'call_video' && (
-                    <Video size={14} color={previewColor} style={styles.inlineIcon} />
-                  )}
-                  {preview.kind === 'call_missed' && (
-                    <PhoneMissed size={13} color="#ef4444" style={styles.inlineIcon} />
-                  )}
-                  <Text
-                    style={[
-                      styles.previewText,
-                      {
-                        color: previewColor,
-                        fontWeight: hasUnreadHighlight ? '600' : '400',
-                      },
-                    ]}
-                    numberOfLines={1}
-                    ellipsizeMode="tail"
-                  >
-                    {preview.label}
-                  </Text>
-                </>
-              ) : lastMessage ? (
-                <Text
-                  style={[styles.previewText, { color: theme.baseContent, fontWeight: '600' }]}
-                  numberOfLines={1}
-                >
-                  New message
-                </Text>
-              ) : (
-                <Text
-                  style={[styles.previewText, { color: theme.baseContentMuted }]}
-                  numberOfLines={1}
-                >
-                  {unreadCount > 0 ? 'New message' : 'Hidden chat'}
-                </Text>
-              )}
-            </View>
-
-            {unreadCount > 0 && (
-              <View style={[styles.unreadBadge, { backgroundColor: theme.primary }]}>
-                <Text style={[styles.unreadBadgeText, { color: theme.primaryContent }]}>
-                  {unreadCount > 99 ? '99+' : unreadCount}
+                <View style={[styles.connectingDot, { backgroundColor: theme.warning }]} />
+                <Text style={[styles.connectingText, { color: theme.baseContentMuted }]}>
+                  Connecting
                 </Text>
               </View>
             )}
           </View>
+
+          <SpringPressable
+            onPress={handleOpenNewChatPicker}
+            scaleTo={0.92}
+            haptic="selection"
+            accessibilityRole="button"
+            accessibilityLabel="New Chat"
+            style={[
+              styles.composeGlassBtn,
+              {
+                backgroundColor: theme.surfaceRaised,
+                boxShadow: theme.shadowLevel1,
+              },
+            ]}
+          >
+            <SquarePen size={19} color={theme.baseContent} strokeWidth={2.2} />
+          </SpringPressable>
         </View>
-      </TouchableOpacity>
-    );
-  };
 
-  return (
-    <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
-      {/* Top Header */}
-      <View style={[styles.header, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}>
-        <Text style={[styles.appTitle, { color: theme.baseContent }]}>Chats</Text>
-        {showConnectingPill && !isSocketConnected && (
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 12,
-              backgroundColor: theme.base200,
-              borderWidth: 0.5,
-              borderColor: theme.base300,
-            }}
-          >
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: '#f59e0b',
-              }}
-            />
-            <Text style={{ fontSize: 11.5, fontWeight: '600', color: theme.baseContentMuted }}>
-              Connecting...
-            </Text>
-          </View>
-        )}
-      </View>
-
-      {/* Category Filter Pills (All / Online / Unread) */}
-      <View style={styles.filterSection}>
-        <TouchableOpacity
-          onPress={() => setActiveFilter('all')}
-          style={[
-            styles.filterPill,
-            {
-              backgroundColor: activeFilter === 'all' ? theme.primary : theme.base200,
-              borderColor: activeFilter === 'all' ? theme.primary : theme.base300,
-            },
-          ]}
-          activeOpacity={0.7}
-        >
-          <Text
-            style={[
-              styles.filterPillText,
-              { color: activeFilter === 'all' ? theme.primaryContent : theme.baseContentMuted },
-            ]}
-          >
-            All
-          </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          onPress={() => setActiveFilter('online')}
-          style={[
-            styles.filterPill,
-            {
-              backgroundColor: activeFilter === 'online' ? theme.primary : theme.base200,
-              borderColor: activeFilter === 'online' ? theme.primary : theme.base300,
-            },
-          ]}
-          activeOpacity={0.7}
-        >
-          <Text
-            style={[
-              styles.filterPillText,
-              { color: activeFilter === 'online' ? theme.primaryContent : theme.baseContentMuted },
-            ]}
-          >
-            Online ({onlineChatsCount})
-          </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          onPress={() => setActiveFilter('unread')}
-          style={[
-            styles.filterPill,
-            {
-              backgroundColor: activeFilter === 'unread' ? theme.primary : theme.base200,
-              borderColor: activeFilter === 'unread' ? theme.primary : theme.base300,
-            },
-          ]}
-          activeOpacity={0.7}
-        >
-          <Text
-            style={[
-              styles.filterPillText,
-              { color: activeFilter === 'unread' ? theme.primaryContent : theme.baseContentMuted },
-            ]}
-          >
-            {unreadChatsCount > 0 ? `Unread (${unreadChatsCount})` : 'Unread'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Search Bar */}
-      <View style={[styles.searchBox, { backgroundColor: theme.base200, borderColor: theme.base300 }]}>
-        <Search size={18} color={theme.baseContentMuted} />
-        <TextInput
-          value={searchQuery}
-          onChangeText={setSearchQuery}
-          placeholder="Search chats..."
-          placeholderTextColor={theme.baseContentMuted}
-          style={[styles.searchInput, { color: theme.baseContent }]}
-        />
-        {Boolean(searchQuery) && (
-          <TouchableOpacity onPress={() => setSearchQuery('')} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-            <X size={16} color={theme.baseContentMuted} />
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {/* Active Conversations List */}
-      <FlatList
-        data={filteredConversations}
-        keyExtractor={(item) => item.user._id}
-        renderItem={renderConversationItem}
-        contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            colors={[theme.primary]}
-            tintColor={theme.primary}
+        {/* Tonal Search Well */}
+        <View style={[styles.searchBox, { backgroundColor: theme.subtleSurface }]}>
+          <Search size={17} color={theme.baseContentMuted} />
+          <TextInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="Search messages or people..."
+            placeholderTextColor={theme.baseContentMuted}
+            style={[styles.searchInput, { color: theme.baseContent }]}
           />
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyContainer}>
-            <Users size={48} color={theme.baseContentMuted} />
-            <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
-              {searchQuery.trim()
-                ? 'No matching chats'
-                : activeFilter === 'online'
-                ? 'No active chats online'
-                : activeFilter === 'unread'
-                ? 'No unread messages'
-                : 'No chats yet'}
-            </Text>
-            <Text style={[styles.emptySubtitle, { color: theme.baseContentMuted }]}>
-              {searchQuery.trim()
-                ? 'Try a different name or message keyword.'
-                : activeFilter !== 'all'
-                ? 'Switch to All to see your conversations.'
-                : friends.length > 0
-                ? 'Start messaging a friend to see your conversations here.'
-                : 'Head over to the Friends tab to find and add people.'}
-            </Text>
-            {!searchQuery.trim() && activeFilter === 'all' && (
-              <TouchableOpacity
-                onPress={
-                  friends.length > 0
-                    ? handleOpenNewChatPicker
-                    : () => router.push('/(tabs)/friends' as any)
-                }
-                style={[styles.emptyCtaBtn, { backgroundColor: theme.primary }]}
-                activeOpacity={0.8}
-              >
-                <Text style={[styles.emptyCtaText, { color: theme.primaryContent }]}>
-                  {friends.length > 0 ? 'Start a New Chat' : 'Find Friends'}
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        }
-      />
+          {Boolean(searchQuery) && (
+            <TouchableOpacity onPress={() => setSearchQuery('')} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <X size={16} color={theme.baseContentMuted} />
+            </TouchableOpacity>
+          )}
+        </View>
 
-      {/* Floating Bottom-Right New Chat Button (WhatsApp-style FAB) */}
-      <TouchableOpacity
-        onPress={handleOpenNewChatPicker}
-        activeOpacity={0.85}
-        accessibilityRole="button"
-        accessibilityLabel="New Chat"
-        style={[
-          styles.newChatFab,
-          {
-            backgroundColor: theme.primary,
-            bottom: (insets.bottom > 0 ? insets.bottom + 6 : 14) + 64 + 16,
-          },
-        ]}
-      >
-        <MessageSquarePlus size={24} color={theme.primaryContent} />
-      </TouchableOpacity>
+        {/* Liquid Sliding Filter Bar (All / Online / Unread) */}
+        <View style={styles.filterSection}>
+          <SlidingSegmentedControl
+            selectedKey={activeFilter}
+            onSelect={(key) => setActiveFilter(key as 'all' | 'online' | 'unread')}
+            options={[
+              { key: 'all', label: 'All' },
+              { key: 'online', label: 'Online', badge: onlineChatsCount },
+              { key: 'unread', label: 'Unread', badge: unreadChatsCount },
+            ]}
+          />
+        </View>
+
+        {/* Active Conversations List */}
+        {isUsersLoading && filteredConversations.length === 0 ? (
+          <View style={styles.skeletonList}>
+            {[0, 1, 2, 3, 4, 5].map((idx) => (
+              <LiquidSkeletonRow key={idx} index={idx} />
+            ))}
+          </View>
+        ) : (
+          <FlatList
+            data={filteredConversations}
+            keyExtractor={conversationKeyExtractor}
+            renderItem={renderConversationItem}
+            initialNumToRender={12}
+            maxToRenderPerBatch={10}
+            updateCellsBatchingPeriod={16}
+            windowSize={7}
+            removeClippedSubviews={Platform.OS === 'android'}
+            contentContainerStyle={[
+              styles.listContent,
+              { paddingBottom: Math.max(insets.bottom, 12) + 96 },
+            ]}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={onRefresh}
+                colors={[theme.primary]}
+                tintColor={theme.primary}
+              />
+            }
+            ListEmptyComponent={
+              <View style={styles.emptyContainer}>
+                <View style={[styles.emptyIconCircle, { backgroundColor: theme.subtleSurface }]}>
+                  <Users size={30} color={theme.baseContentMuted} />
+                </View>
+                <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
+                  {searchQuery.trim()
+                    ? 'No matching chats'
+                    : activeFilter === 'online'
+                      ? 'No active chats online'
+                      : activeFilter === 'unread'
+                        ? 'All caught up'
+                        : 'No conversations yet'}
+                </Text>
+                <Text style={[styles.emptySubtitle, { color: theme.baseContentMuted }]}>
+                  {searchQuery.trim()
+                    ? 'Try a different name or message keyword.'
+                    : activeFilter !== 'all'
+                      ? 'Switch to All to see your conversations.'
+                      : friends.length > 0
+                        ? 'Start a conversation with a friend to see it here.'
+                        : 'Head over to Friends to find and connect with people.'}
+                </Text>
+                {!searchQuery.trim() && activeFilter === 'all' && (
+                  <SpringPressable
+                    onPress={
+                      friends.length > 0
+                        ? handleOpenNewChatPicker
+                        : () => router.push('/(tabs)/friends' as any)
+                    }
+                    style={[styles.emptyCtaBtn, { backgroundColor: theme.ink }]}
+                  >
+                    <Text style={[styles.emptyCtaText, { color: theme.inkContent }]}>
+                      {friends.length > 0 ? 'Start a New Chat' : 'Find Friends'}
+                    </Text>
+                  </SpringPressable>
+                )}
+              </View>
+            }
+          />
+        )}
+      </BlurTargetView>
 
       {/* New Chat Friend Picker Modal */}
       <Modal
@@ -723,106 +803,83 @@ export default function ChatsTab() {
         onRequestClose={() => setNewChatModalVisible(false)}
       >
         <Pressable style={styles.modalOverlay} onPress={() => setNewChatModalVisible(false)}>
-          <Pressable
-            style={[
-              styles.modalSheet,
-              { backgroundColor: theme.base100, borderColor: theme.base300 },
-            ]}
-            onPress={() => {}}
-          >
-            <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, { color: theme.baseContent }]}>New Chat</Text>
-              <TouchableOpacity
-                onPress={() => setNewChatModalVisible(false)}
-                style={[styles.modalCloseBtn, { backgroundColor: theme.base200 }]}
-              >
-                <X size={18} color={theme.baseContent} />
-              </TouchableOpacity>
-            </View>
-
-            <View
-              style={[
-                styles.modalSearchBox,
-                { backgroundColor: theme.base200, borderColor: theme.base300 },
-              ]}
+          <Pressable style={styles.modalSheetWrap} onPress={() => { }}>
+            <LiquidGlassView
+              blurTarget={tabBlurTarget}
+              strong
+              borderRadius={28}
+              style={styles.modalSheet}
+              tintOverlayColor={theme.glassStrongBg}
             >
-              <Search size={17} color={theme.baseContentMuted} />
-              <TextInput
-                value={friendSearchQuery}
-                onChangeText={setFriendSearchQuery}
-                placeholder="Search friends..."
-                placeholderTextColor={theme.baseContentMuted}
-                style={[styles.searchInput, { color: theme.baseContent }]}
-              />
-              {Boolean(friendSearchQuery) && (
-                <TouchableOpacity onPress={() => setFriendSearchQuery('')}>
-                  <X size={15} color={theme.baseContentMuted} />
-                </TouchableOpacity>
-              )}
-            </View>
+              <View style={[styles.sheetGrabber, { backgroundColor: theme.hairline }]} />
+              <View style={styles.modalHeader}>
+                <Text style={[styles.modalTitle, { color: theme.baseContent }]}>New Chat</Text>
+                <SpringPressable
+                  onPress={() => setNewChatModalVisible(false)}
+                  style={[styles.modalCloseBtn, { backgroundColor: theme.subtleSurface }]}
+                >
+                  <X size={18} color={theme.baseContent} />
+                </SpringPressable>
+              </View>
 
-            <FlatList
-              data={pickerFriends}
-              keyExtractor={(item) => item._id}
-              style={styles.modalList}
-              keyboardShouldPersistTaps="handled"
-              renderItem={({ item }) => {
-                const isOnline = onlineUsers.includes(item._id);
-                return (
-                  <TouchableOpacity
-                    onPress={() => handlePickFriendForChat(item)}
-                    style={[styles.pickerRow, { borderBottomColor: theme.base300 + '50' }]}
-                    activeOpacity={0.7}
-                  >
-                    <Avatar
-                      uri={item.profilePic}
-                      size={44}
-                      showOnline={true}
-                      isOnline={isOnline}
-                      style={styles.avatarMargin}
-                    />
-                    <View style={styles.chatDetails}>
-                      <Text style={[styles.pickerName, { color: theme.baseContent }]} numberOfLines={1}>
-                        {item.fullName}
-                      </Text>
-                      <Text
-                        style={[
-                          styles.pickerSubtext,
-                          { color: isOnline ? '#10b981' : theme.baseContentMuted },
-                        ]}
-                      >
-                        {isOnline ? 'Online' : 'Tap to message'}
-                      </Text>
-                    </View>
+              <View
+                style={[
+                  styles.modalSearchBox,
+                  { backgroundColor: theme.subtleSurface },
+                ]}
+              >
+                <Search size={17} color={theme.baseContentMuted} />
+                <TextInput
+                  value={friendSearchQuery}
+                  onChangeText={setFriendSearchQuery}
+                  placeholder="Search friends..."
+                  placeholderTextColor={theme.baseContentMuted}
+                  style={[styles.searchInput, { color: theme.baseContent }]}
+                />
+                {Boolean(friendSearchQuery) && (
+                  <TouchableOpacity onPress={() => setFriendSearchQuery('')}>
+                    <X size={15} color={theme.baseContentMuted} />
                   </TouchableOpacity>
-                );
-              }}
-              ListEmptyComponent={
-                <View style={styles.pickerEmpty}>
-                  <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
-                    {friends.length === 0 ? 'No friends yet' : 'No matching friends'}
-                  </Text>
-                  <Text style={[styles.emptySubtitle, { color: theme.baseContentMuted }]}>
-                    {friends.length === 0
-                      ? 'Add friends in the Friends tab to start chatting.'
-                      : 'Try another search term.'}
-                  </Text>
-                  {friends.length === 0 && (
-                    <TouchableOpacity
-                      onPress={() => {
-                        setNewChatModalVisible(false);
-                        router.push('/(tabs)/friends' as any);
-                      }}
-                      style={[styles.emptyCtaBtn, { backgroundColor: theme.primary }]}
-                    >
-                      <Text style={[styles.emptyCtaText, { color: theme.primaryContent }]}>
-                        Go to Friends
-                      </Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              }
-            />
+                )}
+              </View>
+
+              <FlatList
+                data={pickerFriends}
+                keyExtractor={pickerKeyExtractor}
+                style={styles.modalList}
+                keyboardShouldPersistTaps="handled"
+                initialNumToRender={12}
+                maxToRenderPerBatch={10}
+                windowSize={7}
+                removeClippedSubviews={Platform.OS === 'android'}
+                renderItem={renderPickerFriendItem}
+                ListEmptyComponent={
+                  <View style={styles.pickerEmpty}>
+                    <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
+                      {friends.length === 0 ? 'No friends yet' : 'No matching friends'}
+                    </Text>
+                    <Text style={[styles.emptySubtitle, { color: theme.baseContentMuted }]}>
+                      {friends.length === 0
+                        ? 'Add friends in the Friends tab to start chatting.'
+                        : 'Try another search term.'}
+                    </Text>
+                    {friends.length === 0 && (
+                      <TouchableOpacity
+                        onPress={() => {
+                          setNewChatModalVisible(false);
+                          router.push('/(tabs)/friends' as any);
+                        }}
+                        style={[styles.emptyCtaBtn, { backgroundColor: theme.primary }]}
+                      >
+                        <Text style={[styles.emptyCtaText, { color: theme.primaryContent }]}>
+                          Go to Friends
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                }
+              />
+            </LiquidGlassView>
           </Pressable>
         </Pressable>
       </Modal>
@@ -838,72 +895,84 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    paddingTop: 12,
-    paddingBottom: 8,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 10,
   },
-  appTitle: {
-    fontSize: 28,
-    fontWeight: '800',
-    letterSpacing: -0.5,
-  },
-  newChatFab: {
-    position: 'absolute',
-    right: 20,
-    width: 56,
-    height: 56,
-    borderRadius: 16,
-    justifyContent: 'center',
-    alignItems: 'center',
-    elevation: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.28,
-    shadowRadius: 8,
-  },
-  filterSection: {
+  headerTitleGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
+    gap: 10,
+  },
+  appTitle: {
+    fontSize: 30,
+    fontWeight: '800',
+    letterSpacing: -0.7,
+  },
+  connectingPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  connectingDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  connectingText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  composeGlassBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  filterSection: {
+    paddingHorizontal: 18,
     paddingBottom: 10,
-    gap: 8,
-  },
-  filterPill: {
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 18,
-    borderWidth: 1,
-  },
-  filterPillText: {
-    fontSize: 12,
-    fontWeight: '700',
   },
   searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginHorizontal: 16,
+    marginHorizontal: 18,
     marginBottom: 10,
     paddingHorizontal: 14,
-    height: 44,
-    borderRadius: 22,
-    borderWidth: 1,
-    gap: 8,
+    height: 42,
+    borderRadius: 16,
+    gap: 9,
   },
   searchInput: {
     flex: 1,
-    fontSize: 14,
+    fontSize: 14.5,
     height: '100%',
+  },
+  skeletonList: {
+    paddingTop: 6,
   },
   listContent: {
     flexGrow: 1,
-    paddingBottom: 156,
+  },
+  chatItemWrap: {
+    position: 'relative',
   },
   chatItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
+    paddingHorizontal: 18,
     paddingVertical: 13,
-    borderBottomWidth: 1,
+  },
+  rowHairline: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 84,
+    marginRight: 18,
   },
   avatarMargin: {
     marginRight: 14,
@@ -917,9 +986,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  nameBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: 8,
+    gap: 6,
+  },
+  userNameFlex: {
+    flex: undefined,
+    flexShrink: 1,
+    marginRight: 0,
+  },
   userName: {
     fontSize: 16,
     fontWeight: '700',
+    letterSpacing: -0.2,
     flex: 1,
     marginRight: 8,
   },
@@ -941,13 +1023,13 @@ const styles = StyleSheet.create({
     marginRight: 5,
   },
   previewText: {
-    fontSize: 13,
+    fontSize: 13.5,
     flexShrink: 1,
   },
   unreadBadge: {
-    minWidth: 20,
-    height: 20,
-    borderRadius: 10,
+    minWidth: 22,
+    height: 22,
+    borderRadius: 11,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 6,
@@ -961,40 +1043,57 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 32,
-    paddingVertical: 80,
+    paddingVertical: 76,
     gap: 12,
   },
+  emptyIconCircle: {
+    width: 64,
+    height: 64,
+    borderRadius: 22,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
   emptyTitle: {
-    fontSize: 18,
+    fontSize: 19,
     fontWeight: '700',
+    letterSpacing: -0.3,
   },
   emptySubtitle: {
-    fontSize: 13,
+    fontSize: 13.5,
     textAlign: 'center',
-    lineHeight: 18,
+    lineHeight: 19,
   },
   emptyCtaBtn: {
-    marginTop: 6,
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: 20,
+    marginTop: 8,
+    paddingHorizontal: 22,
+    paddingVertical: 12,
+    borderRadius: 24,
   },
   emptyCtaText: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '700',
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: 'rgba(0,0,0,0.45)',
     justifyContent: 'flex-end',
+    paddingHorizontal: 10,
+    paddingBottom: 10,
+  },
+  modalSheetWrap: {
+    maxHeight: '78%',
   },
   modalSheet: {
-    maxHeight: '78%',
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    borderTopWidth: 1,
-    paddingTop: 16,
-    paddingBottom: 24,
+    paddingTop: 10,
+    paddingBottom: 18,
+  },
+  sheetGrabber: {
+    width: 38,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 10,
   },
   modalHeader: {
     flexDirection: 'row',
@@ -1004,8 +1103,9 @@ const styles = StyleSheet.create({
     paddingBottom: 12,
   },
   modalTitle: {
-    fontSize: 19,
+    fontSize: 20,
     fontWeight: '800',
+    letterSpacing: -0.3,
   },
   modalCloseBtn: {
     width: 34,
@@ -1022,7 +1122,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     height: 42,
     borderRadius: 16,
-    borderWidth: 1,
     gap: 8,
   },
   modalList: {
@@ -1033,7 +1132,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 18,
     paddingVertical: 11,
-    borderBottomWidth: 1,
   },
   pickerName: {
     fontSize: 15,

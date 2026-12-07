@@ -77,7 +77,7 @@ function PrivacyToggleRow({ icon, title, badgeText, checked, description, onChan
 }
 
 const SettingsPage = () => {
-  const { theme, setTheme } = useThemeStore();
+  const { theme, resolvedTheme, setTheme } = useThemeStore();
   const {
     protectScreenshots,
     setProtectScreenshots,
@@ -247,12 +247,15 @@ const SettingsPage = () => {
             <button
               key={t}
               className={`
-                group flex flex-col items-center gap-1.5 p-2 rounded-lg transition-colors
-                ${theme === t ? "bg-base-200" : "hover:bg-base-200/50"}
+                group flex flex-col items-center gap-1.5 p-2 rounded-xl transition-all liquid-press
+                ${theme === t ? "bg-base-200 ring-2 ring-primary" : "hover:bg-base-200/60"}
               `}
               onClick={() => setTheme(t)}
             >
-              <div className="relative h-8 w-full rounded-md overflow-hidden" data-theme={t}>
+              <div
+                className="relative h-8 w-full rounded-lg overflow-hidden border border-base-content/10"
+                data-theme={t === "auto" ? resolvedTheme || "dark" : t}
+              >
                 <div className="absolute inset-0 grid grid-cols-4 gap-px p-1">
                   <div className="rounded bg-primary"></div>
                   <div className="rounded bg-secondary"></div>
@@ -261,7 +264,7 @@ const SettingsPage = () => {
                 </div>
               </div>
               <span className="text-[11px] font-medium truncate w-full text-center">
-                {t.charAt(0).toUpperCase() + t.slice(1)}
+                {t === "auto" ? "Auto" : t === "light" ? "Alabaster" : t === "dark" ? "Obsidian" : t.charAt(0).toUpperCase() + t.slice(1)}
               </span>
             </button>
           ))}

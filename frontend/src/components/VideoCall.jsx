@@ -173,28 +173,28 @@ function VideoCall() {
             draggable={!protectScreenshots}
             className="absolute inset-0 w-full h-full object-cover"
           />
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-[1px]" />
+          <div className="absolute inset-0 bg-[#0B0D12]/55 backdrop-blur-[2px]" />
         </>
       )}
 
-      {/* Top Centered Overlay + Top-Right Flip Camera (in Video Mode) */}
-      <div className="relative z-30 flex items-start justify-between px-5 sm:px-8 pt-10 sm:pt-12">
+      {/* Top Centered Frosted Liquid Glass Status Pill + Flip Camera */}
+      <div className="relative z-30 flex items-start justify-between px-5 sm:px-8 pt-8 sm:pt-10">
         <div className="w-10" />
 
         <div className="flex flex-col items-center text-center min-w-0">
-          <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-medium text-white/80 tracking-wide">
+          <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#101319]/65 backdrop-blur-xl border border-white/15 text-xs sm:text-sm font-semibold text-white/90 tracking-wide shadow-lg tabular-nums">
             <SignalBars quality={localConnectionQuality} />
             <span>
-              {isVoice ? "Chatter Audio" : "Chatter Video"} • {statusText}
+              {isVoice ? "Audio" : "Video"} • {statusText}
             </span>
           </span>
-          <h2 className="text-2xl sm:text-3xl font-bold tracking-tight mt-1 truncate max-w-[70vw] drop-shadow-md">
+          <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight mt-2.5 truncate max-w-[70vw] drop-shadow-md">
             {participantName}
           </h2>
           {isConnected && remoteAudioMuted && (
-            <span className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-black/60 text-red-300 text-xs font-medium">
+            <span className="mt-2 inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-red-500/25 border border-red-400/35 text-red-200 text-xs font-semibold">
               <MicOff className="size-3" />
-              Muted
+              Microphone muted
             </span>
           )}
         </div>
@@ -204,7 +204,7 @@ function VideoCall() {
             <button
               type="button"
               onClick={switchCamera}
-              className="size-10 rounded-full bg-black/45 hover:bg-black/65 text-white flex items-center justify-center backdrop-blur-md transition-colors"
+              className="size-10 rounded-full bg-[#101319]/60 hover:bg-[#101319]/80 border border-white/15 text-white flex items-center justify-center backdrop-blur-xl shadow-lg active:scale-90 transition-all"
               title="Flip camera"
               aria-label="Flip camera"
             >
@@ -269,20 +269,20 @@ function VideoCall() {
         </button>
       )}
 
-      {/* Bottom Controls */}
-      <div className="absolute bottom-8 sm:bottom-10 inset-x-0 z-30 flex justify-center px-4">
+      {/* Bottom Obsidian Liquid Glass Controls */}
+      <div className="absolute bottom-7 sm:bottom-10 inset-x-0 z-30 flex justify-center px-4">
         {isVoice ? (
-          /* Voice Mode: Darkened rounded control box only */
-          <div className="bg-black/70 backdrop-blur-xl rounded-[32px] px-7 py-6 shadow-2xl flex flex-col items-center gap-6">
+          /* Voice Mode: Frosted Obsidian Glass Dock */
+          <div className="bg-[#101319]/75 backdrop-blur-2xl border border-white/15 rounded-[34px] px-7 py-6 shadow-[0_12px_36px_rgba(0,0,0,0.45)] flex flex-col items-center gap-6">
             <div className="flex items-center justify-center gap-7 sm:gap-9">
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleSpeakerPress}
-                  className={`size-14 rounded-full flex items-center justify-center transition-colors ${
+                  className={`size-14 rounded-full border flex items-center justify-center active:scale-90 transition-all ${
                     !isSpeakerMuted && !audioBlocked
-                      ? "bg-white text-zinc-950"
-                      : "bg-white/20 text-white hover:bg-white/30"
+                      ? "bg-white border-white text-[#0B0D12]"
+                      : "bg-white/15 border-white/15 text-white hover:bg-white/25"
                   }`}
                   aria-label="Toggle speaker"
                 >
@@ -292,29 +292,29 @@ function VideoCall() {
                     <Volume2 className="size-6" />
                   )}
                 </button>
-                <span className="text-xs text-white/85">Speaker</span>
+                <span className="text-xs font-semibold text-white/90">Speaker</span>
               </div>
 
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleCamera}
-                  className="size-14 rounded-full bg-white/20 hover:bg-white/30 text-white flex items-center justify-center transition-colors"
+                  className="size-14 rounded-full bg-white/15 hover:bg-white/25 border border-white/15 text-white flex items-center justify-center active:scale-90 transition-all"
                   aria-label="Switch to video"
                 >
                   <Video className="size-6" />
                 </button>
-                <span className="text-xs text-white/85">Video</span>
+                <span className="text-xs font-semibold text-white/90">Video</span>
               </div>
 
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleMic}
-                  className={`size-14 rounded-full flex items-center justify-center transition-colors ${
+                  className={`size-14 rounded-full border flex items-center justify-center active:scale-90 transition-all ${
                     isMicMuted
-                      ? "bg-white text-zinc-950"
-                      : "bg-white/20 text-white hover:bg-white/30"
+                      ? "bg-white border-white text-[#0B0D12]"
+                      : "bg-white/15 border-white/15 text-white hover:bg-white/25"
                   }`}
                   aria-label={isMicMuted ? "Unmute microphone" : "Mute microphone"}
                 >
@@ -324,7 +324,7 @@ function VideoCall() {
                     <Mic className="size-6" />
                   )}
                 </button>
-                <span className="text-xs text-white/85">
+                <span className="text-xs font-semibold text-white/90">
                   {isMicMuted ? "Unmute" : "Mute"}
                 </span>
               </div>
@@ -333,22 +333,22 @@ function VideoCall() {
             <button
               type="button"
               onClick={() => leaveCall(true)}
-              className="size-16 rounded-full bg-[#ef1c43] hover:brightness-110 active:scale-95 text-white flex items-center justify-center shadow-lg transition-transform"
+              className="size-16 rounded-full bg-[#FF3B30] hover:brightness-110 active:scale-90 border border-white/20 text-white flex items-center justify-center shadow-xl transition-transform"
               aria-label="End call"
             >
               <PhoneOff className="size-7" />
             </button>
           </div>
         ) : (
-          /* Video Mode: Spacious Horizontal Pill Bar (Camera, Speaker, Mic, End) */
-          <div className="bg-[#161618] rounded-full px-3.5 py-2.5 flex items-center gap-5 sm:gap-6 shadow-2xl border border-white/10">
+          /* Video Mode: Obsidian Liquid Glass Pill Dock */
+          <div className="bg-[#101319]/75 backdrop-blur-2xl rounded-full px-3.5 py-2.5 flex items-center gap-4 sm:gap-5 shadow-[0_12px_36px_rgba(0,0,0,0.45)] border border-white/15">
             <button
               type="button"
               onClick={toggleCamera}
-              className={`size-12 sm:size-14 rounded-full flex items-center justify-center transition-colors ${
+              className={`size-12 sm:size-14 rounded-full border flex items-center justify-center active:scale-90 transition-all ${
                 isCameraOff
-                  ? "bg-white text-zinc-950"
-                  : "bg-[#3c3c3e] text-white hover:bg-[#4e4e52]"
+                  ? "bg-white border-white text-[#0B0D12]"
+                  : "bg-white/15 border-white/15 text-white hover:bg-white/25"
               }`}
               title={isCameraOff ? "Turn on camera" : "Turn off camera"}
               aria-label={isCameraOff ? "Turn on camera" : "Turn off camera"}
@@ -363,10 +363,10 @@ function VideoCall() {
             <button
               type="button"
               onClick={handleSpeakerPress}
-              className={`size-12 sm:size-14 rounded-full flex items-center justify-center transition-colors ${
+              className={`size-12 sm:size-14 rounded-full border flex items-center justify-center active:scale-90 transition-all ${
                 !isSpeakerMuted && !audioBlocked
-                  ? "bg-white text-zinc-950"
-                  : "bg-[#3c3c3e] text-white hover:bg-[#4e4e52]"
+                  ? "bg-white border-white text-[#0B0D12]"
+                  : "bg-white/15 border-white/15 text-white hover:bg-white/25"
               }`}
               title="Toggle speaker"
               aria-label="Toggle speaker"
@@ -381,10 +381,10 @@ function VideoCall() {
             <button
               type="button"
               onClick={toggleMic}
-              className={`size-12 sm:size-14 rounded-full flex items-center justify-center transition-colors ${
+              className={`size-12 sm:size-14 rounded-full border flex items-center justify-center active:scale-90 transition-all ${
                 isMicMuted
-                  ? "bg-white text-zinc-950"
-                  : "bg-[#3c3c3e] text-white hover:bg-[#4e4e52]"
+                  ? "bg-white border-white text-[#0B0D12]"
+                  : "bg-white/15 border-white/15 text-white hover:bg-white/25"
               }`}
               title={isMicMuted ? "Unmute microphone" : "Mute microphone"}
               aria-label={isMicMuted ? "Unmute microphone" : "Mute microphone"}
@@ -399,7 +399,7 @@ function VideoCall() {
             <button
               type="button"
               onClick={() => leaveCall(true)}
-              className="size-12 sm:size-14 rounded-full bg-[#ef1c43] hover:brightness-110 active:scale-95 text-white flex items-center justify-center transition-transform"
+              className="size-12 sm:size-14 rounded-full bg-[#FF3B30] hover:brightness-110 active:scale-90 border border-white/20 text-white flex items-center justify-center transition-transform"
               title="End call"
               aria-label="End call"
             >

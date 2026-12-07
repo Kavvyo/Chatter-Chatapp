@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, Animated, Easing, StyleSheet } from 'react-native';
 import { Mic } from 'lucide-react-native';
 import { useThemeStore } from '../../store/useThemeStore';
-import Avatar from '../ui/Avatar';
 
 interface TypingIndicatorProps {
   visible: boolean;
@@ -115,13 +114,11 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
           },
         ]}
       >
-        <Avatar uri={avatarUri} size={30} style={styles.avatar} />
-
         <View
           style={[
             styles.bubble,
             isRecording && styles.recordingBubble,
-            { backgroundColor: theme.isDark ? theme.neutral : theme.base200 },
+            { backgroundColor: theme.bubbleIncoming, boxShadow: theme.shadowLevel1 },
           ]}
         >
           {isRecording ? (
@@ -136,15 +133,15 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
               {dotAnims.map((anim, index) => {
                 const translateY = anim.interpolate({
                   inputRange: [0, 1],
-                  outputRange: [0, -5],
+                  outputRange: [0, -3.5],
                 });
                 const opacity = anim.interpolate({
                   inputRange: [0, 1],
-                  outputRange: [0.4, 1],
+                  outputRange: [0.42, 1],
                 });
                 const scale = anim.interpolate({
                   inputRange: [0, 1],
-                  outputRange: [0.88, 1.16],
+                  outputRange: [0.88, 1.1],
                 });
 
                 return (
@@ -182,34 +179,34 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   bubble: {
-    borderRadius: 20,
-    borderBottomLeftRadius: 6,
-    paddingHorizontal: 16,
-    paddingVertical: 13,
+    borderRadius: 18,
+    borderBottomLeftRadius: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
   },
   recordingBubble: {
-    paddingHorizontal: 13,
-    paddingVertical: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
   },
   recordingRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
   },
   recordingText: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontStyle: 'italic',
     fontWeight: '500',
   },
   dotsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    height: 12,
+    gap: 4,
+    height: 10,
   },
   dot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
+    width: 5.5,
+    height: 5.5,
+    borderRadius: 3,
   },
 });

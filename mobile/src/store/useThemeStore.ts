@@ -1,7 +1,9 @@
 import { create } from 'zustand';
+import { Appearance } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Platform } from 'react-native';
-import { THEMES, DEFAULT_THEME, ThemeColors } from '../constants/themes';
+import { THEMES, ThemeColors, DEFAULT_THEME, resolveTheme } from '../constants/themes';
+
+const isNodeSSR = typeof window === 'undefined';
 
 interface ThemeState {
   themeName: string;
@@ -10,33 +12,44 @@ interface ThemeState {
   loadTheme: () => Promise<void>;
 }
 
-const isNodeSSR = Platform.OS === 'web' && typeof window === 'undefined';
+const getSystemScheme = () => (isNodeSSR ? 'dark' : Appearance.getColorScheme());
 
-export const useThemeStore = create<ThemeState>((set) => ({
-  themeName: DEFAULT_THEME,
-  theme: THEMES[DEFAULT_THEME],
+export const useThemeStore = create<ThemeState>((set, get) => {
+  if (!isNodeSSR) {
+    Appearance.addChangeListener(({ colorScheme }) => {
+      if (get().themeName === 'auto') {
+        set({ theme: resolveTheme('auto', colorScheme) });
+      }
+    });
+  }
 
-  setTheme: async (themeName: string) => {
-    const selected = THEMES[themeName] || THEMES[DEFAULT_THEME];
-    if (!isNodeSSR) {
+  return {
+    themeName: DEFAULT_THEME,
+    theme: resolveTheme(DEFAULT_THEME, getSystemScheme()),
+
+    setTheme: async (themeName: string) => {
+      const validName = themeName === 'auto' || THEMES[themeName] ? themeName : DEFAULT_THEME;
+      const selected = resolveTheme(validName, getSystemScheme());
+      if (!isNodeSSR) {
+        try {
+          await AsyncStorage.setItem('chat-theme', validName);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      set({ themeName: validName, theme: selected });
+    },
+
+    loadTheme: async () => {
+      if (isNodeSSR) return;
       try {
-        await AsyncStorage.setItem('chat-theme', themeName);
+        const saved = await AsyncStorage.getItem('chat-theme');
+        if (saved && (saved === 'auto' || THEMES[saved])) {
+          set({ themeName: saved, theme: resolveTheme(saved, getSystemScheme()) });
+        }
       } catch {
-        // ignore
+        // ignore storage errors
       }
-    }
-    set({ themeName, theme: selected });
-  },
-
-  loadTheme: async () => {
-    if (isNodeSSR) return;
-    try {
-      const saved = await AsyncStorage.getItem('chat-theme');
-      if (saved && THEMES[saved]) {
-        set({ themeName: saved, theme: THEMES[saved] });
-      }
-    } catch {
-      // ignore
-    }
-  },
-}));
+    },
+  };
+});

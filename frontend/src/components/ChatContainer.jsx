@@ -65,6 +65,23 @@ function StickerTransferRing({ mode }) {
   );
 }
 
+const EMOJI_CLUSTER_RE =
+  /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?))*)/gu;
+
+function getEmojiOnlyCount(raw) {
+  if (!raw) return 0;
+  const compact = raw.replace(/\s+/g, "");
+  if (!compact || compact.length > 48) return 0;
+  try {
+    const leftover = compact.replace(EMOJI_CLUSTER_RE, "");
+    if (leftover.length > 0) return 0;
+    const matches = compact.match(EMOJI_CLUSTER_RE);
+    return matches ? matches.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
 // Shared active HTMLAudioElement controller so playing one voice note pauses any previous one
 let activeWebVoiceAudio = null;
 let activeWebVoicePauseCb = null;
@@ -672,11 +689,22 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
               </div>
             )}
 
-            {message.text && (
-              <p className="whitespace-pre-wrap break-words leading-relaxed">
-                {message.text}
-              </p>
-            )}
+            {message.text && (() => {
+              const emojiCount = !message.image ? getEmojiOnlyCount(message.text) : 0;
+              const sizeClass =
+                emojiCount === 1
+                  ? "text-[42px] leading-[50px]"
+                  : emojiCount >= 2 && emojiCount <= 3
+                  ? "text-[34px] leading-[42px]"
+                  : emojiCount >= 4 && emojiCount <= 6
+                  ? "text-[26px] leading-[34px]"
+                  : "leading-relaxed";
+              return (
+                <p className={`whitespace-pre-wrap break-words ${sizeClass}`}>
+                  {message.text}
+                </p>
+              );
+            })()}
 
             <div
               className={`flex items-center gap-1 mt-1 text-[10px] ${

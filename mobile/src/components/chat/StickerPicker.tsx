@@ -19,19 +19,18 @@ interface StickerPickerProps {
   onSelectSticker: (sticker: StickerItem) => void;
 }
 
-export const StickerPicker: React.FC<StickerPickerProps> = ({ onSelectSticker }) => {
-  const { theme } = useThemeStore();
-  const { showToast, showAlert } = useToastStore();
-  const {
-    packs,
-    recentStickers,
-    isImporting,
-    hydrateStickers,
-    importPackArchive,
-    importStickerImages,
-    importWhatsAppFolder,
-    deletePack,
-  } = useStickerStore();
+export const StickerPicker: React.FC<StickerPickerProps> = React.memo(({ onSelectSticker }) => {
+  const theme = useThemeStore((s) => s.theme);
+  const showToast = useToastStore((s) => s.showToast);
+  const showAlert = useToastStore((s) => s.showAlert);
+  const packs = useStickerStore((s) => s.packs);
+  const recentStickers = useStickerStore((s) => s.recentStickers);
+  const isImporting = useStickerStore((s) => s.isImporting);
+  const hydrateStickers = useStickerStore((s) => s.hydrateStickers);
+  const importPackArchive = useStickerStore((s) => s.importPackArchive);
+  const importStickerImages = useStickerStore((s) => s.importStickerImages);
+  const importWhatsAppFolder = useStickerStore((s) => s.importWhatsAppFolder);
+  const deletePack = useStickerStore((s) => s.deletePack);
 
   const [selectedTab, setSelectedTab] = useState<string>('recent');
   const [showImportMenu, setShowImportMenu] = useState(false);
@@ -266,6 +265,10 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({ onSelectSticker })
             data={visibleStickers}
             keyExtractor={(item) => item.id}
             numColumns={4}
+            initialNumToRender={16}
+            maxToRenderPerBatch={12}
+            windowSize={5}
+            removeClippedSubviews
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.gridContent}
             columnWrapperStyle={styles.gridColumn}
@@ -288,7 +291,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({ onSelectSticker })
       )}
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {

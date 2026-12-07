@@ -55,17 +55,17 @@ function Navbar({setMenuOpen}) {
 
 
   return (
-    <header className="bg-base-100 border-b border-base-300 fixed w-full top-0 z-40 backdrop-blur-lg bg-base-100/80">
+    <header className="glass-bar fixed w-full top-0 z-40">
       <div className="container mx-auto px-5 h-14 flex items-center justify-between lg:px-0">
     
         {/* Left: Logo */}
-        <Link to="/" className="flex items-center gap-2.5 hover:opacity-80 transition-all">
-          <div className="size-9 rounded-lg bg-primary/10 items-center justify-center flex">
+        <Link to="/" className="flex items-center gap-2.5 liquid-press">
+          <div className="size-9 rounded-[12px] bg-primary/12 items-center justify-center flex">
             {/* <MessageSquare className="w-5 h-5 text-primary " /> */}
 
             <Logo />
           </div>
-          <h1 className="text-lg font-bold ">Chatter</h1>
+          <h1 className="text-lg font-bold tracking-tight">Chatter</h1>
         </Link>
 
         <div className="flex items-center gap-2">

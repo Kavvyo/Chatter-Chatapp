@@ -8,27 +8,24 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BlurTargetView } from 'expo-blur';
 import { useRouter } from 'expo-router';
 import {
-  Bell,
-  BellOff,
   ChevronRight,
-  DownloadCloud,
-  FileText,
-  Lock,
-  LogOut,
-  Palette,
   RefreshCw,
-  Smartphone,
-  User,
 } from 'lucide-react-native';
+import { THEMES } from '../../constants/themes';
 import { useAuthStore } from '../../store/useAuthStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { useUpdateStore } from '../../store/useUpdateStore';
 import Avatar from '../../components/ui/Avatar';
+import {
+  SpringPressable,
+  useTabBlurTarget,
+} from '../../components/ui/LiquidPrimitives';
 import {
   SettingsActionRow,
   SettingsSection,
@@ -43,26 +40,26 @@ const PRESET_LABELS: Record<string, string> = {
 
 export default function SettingsTab() {
   const router = useRouter();
-  const { theme, themeName } = useThemeStore();
-  const { authUser, logOut } = useAuthStore();
-  const { showAlert } = useToastStore();
-  const {
-    biometricsEnabled,
-    protectScreenshots,
-    hideActiveStatus,
-    muteAllNotifications,
-    fullScreenCallsEnabled,
-    appPreset,
-    lockToNotesDisguise,
-  } = usePrivacyStore();
-  const {
-    installedInfo,
-    updateAvailable,
-    latestRelease,
-    checking: checkingUpdates,
-    checkForUpdates,
-    loadInstalledInfo,
-  } = useUpdateStore();
+  const insets = useSafeAreaInsets();
+  const tabBlurTarget = useTabBlurTarget('settings');
+  const theme = useThemeStore((s) => s.theme);
+  const themeName = useThemeStore((s) => s.themeName);
+  const authUser = useAuthStore((s) => s.authUser);
+  const logOut = useAuthStore((s) => s.logOut);
+  const showAlert = useToastStore((s) => s.showAlert);
+  const biometricsEnabled = usePrivacyStore((s) => s.biometricsEnabled);
+  const protectScreenshots = usePrivacyStore((s) => s.protectScreenshots);
+  const hideActiveStatus = usePrivacyStore((s) => s.hideActiveStatus);
+  const muteAllNotifications = usePrivacyStore((s) => s.muteAllNotifications);
+  const fullScreenCallsEnabled = usePrivacyStore((s) => s.fullScreenCallsEnabled);
+  const appPreset = usePrivacyStore((s) => s.appPreset);
+  const lockToNotesDisguise = usePrivacyStore((s) => s.lockToNotesDisguise);
+  const installedInfo = useUpdateStore((s) => s.installedInfo);
+  const updateAvailable = useUpdateStore((s) => s.updateAvailable);
+  const latestRelease = useUpdateStore((s) => s.latestRelease);
+  const checkingUpdates = useUpdateStore((s) => s.checking);
+  const checkForUpdates = useUpdateStore((s) => s.checkForUpdates);
+  const loadInstalledInfo = useUpdateStore((s) => s.loadInstalledInfo);
 
   useEffect(() => {
     loadInstalledInfo();
@@ -83,7 +80,10 @@ export default function SettingsTab() {
     ? 'Alerts on • Full-screen incoming calls'
     : 'Message & incoming call alerts';
 
-  const formattedThemeName = themeName.charAt(0).toUpperCase() + themeName.slice(1);
+  const formattedThemeName =
+    themeName === 'auto'
+      ? `System Auto (${theme.name})`
+      : THEMES[themeName]?.name || themeName.charAt(0).toUpperCase() + themeName.slice(1);
   const presetLabel = PRESET_LABELS[appPreset] || 'Chatter';
 
   const handleLogoutPress = () => {
@@ -102,155 +102,159 @@ export default function SettingsTab() {
       style={[styles.container, { backgroundColor: theme.base100 }]}
       edges={['top', 'left', 'right']}
     >
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        <View style={styles.header}>
-          <Text style={[styles.title, { color: theme.baseContent }]}>Settings</Text>
-        </View>
-
-        {/* WhatsApp-Style Top Profile Summary Card */}
-        <TouchableOpacity
-          activeOpacity={0.75}
-          onPress={() => router.push('/settings/profile' as any)}
-          style={[
-            styles.profileCard,
-            { backgroundColor: theme.base200, borderColor: theme.base300 },
+      <BlurTargetView ref={tabBlurTarget} style={styles.container}>
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollContent,
+            { paddingBottom: Math.max(insets.bottom, 12) + 96 },
           ]}
+          showsVerticalScrollIndicator={false}
         >
-          <Avatar uri={authUser?.profilePic} size={58} showOnline isOnline />
-          <View style={styles.profileInfo}>
-            <Text style={[styles.profileName, { color: theme.baseContent }]} numberOfLines={1}>
-              {authUser?.fullName || 'User'}
-            </Text>
-            <Text
-              style={[styles.profileSubtitle, { color: theme.baseContentMuted }]}
-              numberOfLines={1}
-            >
-              {authUser?.email || 'Manage photo, name & account info'}
-            </Text>
+          <View style={styles.header}>
+            <Text style={[styles.title, { color: theme.baseContent }]}>Settings</Text>
           </View>
-          <View style={[styles.profileChevronWrap, { backgroundColor: theme.base100 }]}>
-            <ChevronRight size={18} color={theme.baseContentMuted} />
-          </View>
-        </TouchableOpacity>
 
-        {/* Account, Privacy & Notifications */}
-        <SettingsSection label="Account & Privacy" theme={theme}>
-          <SettingsActionRow
-            icon={<User size={19} color={theme.primary} />}
-            title="Profile"
-            subtitle="Photo, display name, email & stats"
+          {/* Elevated Profile Card */}
+          <SpringPressable
+            scaleTo={0.98}
+            haptic="light"
             onPress={() => router.push('/settings/profile' as any)}
-            theme={theme}
-          />
-          <SettingsActionRow
-            icon={<Lock size={19} color={theme.primary} />}
-            title="Privacy"
-            subtitle={privacySubtitle}
-            onPress={() => router.push('/settings/privacy' as any)}
-            showDivider
-            theme={theme}
-          />
-          <SettingsActionRow
-            icon={
-              muteAllNotifications ? (
-                <BellOff size={19} color={theme.error} />
-              ) : (
-                <Bell size={19} color={theme.primary} />
-              )
-            }
-            iconBg={muteAllNotifications ? theme.error + '1f' : undefined}
-            title="Notifications & Calls"
-            subtitle={notificationsSubtitle}
-            onPress={() => router.push('/settings/notifications' as any)}
-            showDivider
-            theme={theme}
-          />
-        </SettingsSection>
+            style={[
+              styles.profileCard,
+              {
+                backgroundColor: theme.surfaceRaised,
+                boxShadow: theme.shadowLevel1,
+              },
+            ]}
+          >
+            <Avatar uri={authUser?.profilePic} size={60} showOnline isOnline />
+            <View style={styles.profileInfo}>
+              <Text style={[styles.profileName, { color: theme.baseContent }]} numberOfLines={1}>
+                {authUser?.fullName || 'User'}
+              </Text>
+              <Text
+                style={[styles.profileSubtitle, { color: theme.baseContentMuted }]}
+                numberOfLines={1}
+              >
+                {authUser?.email || 'Manage photo, name & account info'}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.profileChevronWrap,
+                { backgroundColor: theme.cardSurface, boxShadow: theme.shadowLevel1 },
+              ]}
+            >
+              <ChevronRight size={18} color={theme.baseContentMuted} />
+            </View>
+          </SpringPressable>
 
-        {/* Appearance & Disguise */}
-        <SettingsSection label="Appearance" theme={theme}>
-          <SettingsActionRow
-            icon={<Palette size={19} color={theme.primary} />}
-            title="Themes"
-            subtitle={`${formattedThemeName} • Colors & live chat preview`}
-            onPress={() => router.push('/settings/themes' as any)}
-            theme={theme}
-          />
-          {Platform.OS === 'android' && (
+          {/* Account, Privacy & Notifications */}
+          <SettingsSection label="Account & Privacy" theme={theme}>
             <SettingsActionRow
-              icon={<Smartphone size={19} color={theme.primary} />}
-              title="App Name & Icon"
-              subtitle={`Launcher icon: ${presetLabel}`}
-              onPress={() => router.push('/settings/app-icon' as any)}
+              title="Profile"
+              subtitle="Photo, display name, email & stats"
+              onPress={() => router.push('/settings/profile' as any)}
+              theme={theme}
+            />
+            <SettingsActionRow
+              title="Privacy"
+              subtitle={privacySubtitle}
+              onPress={() => router.push('/settings/privacy' as any)}
               showDivider
               theme={theme}
             />
-          )}
-          {Platform.OS === 'android' && appPreset === 'notes' && (
             <SettingsActionRow
-              icon={<FileText size={19} color="#f59e0b" />}
-              iconBg="#f59e0b1f"
-              title="Switch Back to Notes Screen"
-              subtitle="Lock Chatter behind Notes disguise now"
-              onPress={lockToNotesDisguise}
+              title="Notifications & Calls"
+              subtitle={notificationsSubtitle}
+              onPress={() => router.push('/settings/notifications' as any)}
               showDivider
               theme={theme}
             />
-          )}
-        </SettingsSection>
+          </SettingsSection>
 
-        {/* App Updates & Account Session */}
-        <SettingsSection label="App & Session" theme={theme}>
-          {Platform.OS === 'android' && (
+          {/* Appearance & Disguise */}
+          <SettingsSection label="Appearance" theme={theme}>
             <SettingsActionRow
-              icon={<DownloadCloud size={19} color={theme.primary} />}
-              title="App Updates"
-              subtitle={
-                updateAvailable && latestRelease?.versionName
-                  ? `Installed v${installedInfo?.versionName || '1.0.0'} • v${latestRelease.versionName} ready`
-                  : `Installed v${installedInfo?.versionName || '1.0.0'} (Build ${installedInfo?.versionCode || 1})`
-              }
-              onPress={() => checkForUpdates({ manual: true })}
-              rightElement={
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  disabled={checkingUpdates}
-                  onPress={() => checkForUpdates({ manual: true })}
-                  style={[
-                    styles.updateCheckBtn,
-                    { backgroundColor: theme.primary, opacity: checkingUpdates ? 0.7 : 1 },
-                  ]}
-                >
-                  {checkingUpdates ? (
-                    <ActivityIndicator size="small" color={theme.primaryContent} />
-                  ) : (
-                    <RefreshCw size={13} color={theme.primaryContent} />
-                  )}
-                  <Text style={[styles.updateCheckText, { color: theme.primaryContent }]}>
-                    {checkingUpdates ? 'Checking' : 'Check'}
-                  </Text>
-                </TouchableOpacity>
-              }
+              title="Themes"
+              subtitle={`${formattedThemeName} • Liquid Glass preview`}
+              onPress={() => router.push('/settings/themes' as any)}
               theme={theme}
             />
-          )}
-          <SettingsActionRow
-            icon={<LogOut size={19} color={theme.error} />}
-            iconBg={theme.error + '18'}
-            title="Log Out"
-            titleColor={theme.error}
-            subtitle="Sign out of this device"
-            onPress={handleLogoutPress}
-            showDivider={Platform.OS === 'android'}
-            showChevron={false}
-            theme={theme}
-          />
-        </SettingsSection>
+            {Platform.OS === 'android' && (
+              <SettingsActionRow
+                title="App Name & Icon"
+                subtitle={`Launcher icon: ${presetLabel}`}
+                onPress={() => router.push('/settings/app-icon' as any)}
+                showDivider
+                theme={theme}
+              />
+            )}
+            {Platform.OS === 'android' && appPreset === 'notes' && (
+              <SettingsActionRow
+                title="Switch Back to Notes Screen"
+                subtitle="Lock Chatter behind Notes disguise now"
+                onPress={lockToNotesDisguise}
+                showDivider
+                theme={theme}
+              />
+            )}
+          </SettingsSection>
 
-        <Text style={[styles.footerVersion, { color: theme.baseContentMuted }]}>
-          Chatter {installedInfo?.versionName ? `v${installedInfo.versionName}` : ''}
-        </Text>
-      </ScrollView>
+          {/* App Updates & Account Session */}
+          <SettingsSection label="App & Session" theme={theme}>
+            {Platform.OS === 'android' && (
+              <SettingsActionRow
+                title="App Updates"
+                subtitle={
+                  updateAvailable && latestRelease?.versionName
+                    ? `Installed v${installedInfo?.versionName || '1.0.0'} • v${latestRelease.versionName} ready`
+                    : `Installed v${installedInfo?.versionName || '1.0.0'} (Build ${installedInfo?.versionCode || 1})`
+                }
+                onPress={() => checkForUpdates({ manual: true })}
+                rightElement={
+                  <SpringPressable
+                    scaleTo={0.94}
+                    disabled={checkingUpdates}
+                    onPress={() => checkForUpdates({ manual: true })}
+                    style={[
+                      styles.updateCheckBtn,
+                      {
+                        backgroundColor: theme.ink,
+                        boxShadow: theme.shadowLevel1,
+                        opacity: checkingUpdates ? 0.7 : 1,
+                      },
+                    ]}
+                  >
+                    {checkingUpdates ? (
+                      <ActivityIndicator size="small" color={theme.inkContent} />
+                    ) : (
+                      <RefreshCw size={13} color={theme.inkContent} />
+                    )}
+                    <Text style={[styles.updateCheckText, { color: theme.inkContent }]}>
+                      {checkingUpdates ? 'Checking' : 'Check'}
+                    </Text>
+                  </SpringPressable>
+                }
+                theme={theme}
+              />
+            )}
+            <SettingsActionRow
+              title="Log Out"
+              titleColor={theme.error}
+              subtitle="Sign out of this device"
+              onPress={handleLogoutPress}
+              showDivider={Platform.OS === 'android'}
+              showChevron={false}
+              theme={theme}
+            />
+          </SettingsSection>
+
+          <Text style={[styles.footerVersion, { color: theme.baseContentMuted }]}>
+            Chatter {installedInfo?.versionName ? `v${installedInfo.versionName}` : ''}
+          </Text>
+        </ScrollView>
+      </BlurTargetView>
     </SafeAreaView>
   );
 }
@@ -270,17 +274,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   title: {
-    fontSize: 28,
+    fontSize: 30,
     fontWeight: '800',
-    letterSpacing: -0.5,
+    letterSpacing: -0.7,
   },
   profileCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 18,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 14,
+    borderRadius: 24,
+    paddingHorizontal: 15,
+    paddingVertical: 15,
     gap: 14,
   },
   profileInfo: {
@@ -288,17 +291,18 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   profileName: {
-    fontSize: 17.5,
+    fontSize: 18,
     fontWeight: '700',
+    letterSpacing: -0.2,
   },
   profileSubtitle: {
     fontSize: 13,
     marginTop: 3,
   },
   profileChevronWrap: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 34,
+    height: 34,
+    borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -306,9 +310,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 12,
+    paddingHorizontal: 13,
     paddingVertical: 7,
-    borderRadius: 10,
+    borderRadius: 16,
   },
   updateCheckText: {
     fontSize: 12.5,

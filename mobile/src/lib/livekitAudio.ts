@@ -1,15 +1,29 @@
 import { NativeModules, Platform } from 'react-native';
 import {
-  AndroidAudioTypePresets,
-  AudioSession,
-  registerGlobals,
-} from '@livekit/react-native';
-import {
   setProximityEnabled,
   setSpeakerphoneOn as legacySetSpeakerphoneOn,
   startCallAudio as legacyStartCallAudio,
   stopCallAudio as legacyStopCallAudio,
 } from './callAudio';
+
+type LiveKitRNModule = typeof import('@livekit/react-native');
+let cachedLiveKitRN: LiveKitRNModule | null | undefined;
+
+function getLiveKitRN(): LiveKitRNModule | null {
+  if (cachedLiveKitRN !== undefined) return cachedLiveKitRN;
+  if (!isNativeLiveKitAvailable()) {
+    cachedLiveKitRN = null;
+    return null;
+  }
+  try {
+    // Lazy require avoids crashing Expo Go / clients missing LKRNWebRTCModule
+    cachedLiveKitRN = require('@livekit/react-native') as LiveKitRNModule;
+    return cachedLiveKitRN;
+  } catch {
+    cachedLiveKitRN = null;
+    return null;
+  }
+}
 
 let globalsRegistered = false;
 let audioSessionActive = false;
@@ -55,7 +69,9 @@ export function ensureLiveKitGlobals(): boolean {
   if (globalsRegistered) return true;
   if (!isNativeLiveKitAvailable()) return false;
   try {
-    registerGlobals();
+    const lk = getLiveKitRN();
+    if (!lk?.registerGlobals) return false;
+    lk.registerGlobals();
     globalsRegistered = true;
     return true;
   } catch (err) {
@@ -77,6 +93,11 @@ export async function setLiveKitSpeakerphoneOn(useSpeaker: boolean): Promise<voi
   }
 
   try {
+    const AudioSession = getLiveKitRN()?.AudioSession;
+    if (!AudioSession) {
+      legacySetSpeakerphoneOn(useSpeaker);
+      return;
+    }
     if (Platform.OS === 'ios') {
       await AudioSession.selectAudioOutput(useSpeaker ? 'force_speaker' : 'default');
       return;
@@ -127,6 +148,13 @@ export async function startLiveKitCallAudio(
   }
 
   await enqueueAudioOp(async () => {
+    const lk = getLiveKitRN();
+    const AudioSession = lk?.AudioSession;
+    const AndroidAudioTypePresets = lk?.AndroidAudioTypePresets;
+    if (!AudioSession || !AndroidAudioTypePresets) {
+      legacyStartCallAudio(useSpeaker, proximityEnabled);
+      return;
+    }
     try {
       const preferredOutputList: ('speaker' | 'earpiece' | 'headset' | 'bluetooth')[] = useSpeaker
         ? ['bluetooth', 'headset', 'speaker', 'earpiece']
@@ -193,11 +221,12 @@ export async function stopLiveKitCallAudio(): Promise<void> {
   }
 
   await enqueueAudioOp(async () => {
+    const AudioSession = getLiveKitRN()?.AudioSession;
     if (audioSessionActive) {
       audioSessionActive = false;
       activeSpeakerPref = null;
       try {
-        await AudioSession.stopAudioSession();
+        await AudioSession?.stopAudioSession();
       } catch {
         // ignore teardown errors
       }

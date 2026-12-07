@@ -65,9 +65,10 @@ export default function AppIconSettingsScreen() {
               style={[
                 styles.presetCard,
                 {
-                  backgroundColor: theme.base200,
-                  borderColor: selected ? theme.primary : theme.base300,
-                  borderWidth: selected ? 2 : 1,
+                  backgroundColor: theme.surfaceRaised,
+                  boxShadow: theme.shadowLevel1,
+                  borderColor: selected ? theme.primary : 'transparent',
+                  borderWidth: selected ? 2 : 0,
                 },
               ]}
             >

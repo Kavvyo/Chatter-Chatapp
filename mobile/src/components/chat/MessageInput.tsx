@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -10,7 +10,6 @@ import {
   Animated,
   AppState,
   BackHandler,
-  Vibration,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image } from 'expo-image';
@@ -21,6 +20,7 @@ import { useChatStore, type ReplyToSnapshot } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
+import { triggerHaptic } from '../../lib/callAudio';
 import { markExternalActivityOpen } from '../../lib/callPush';
 import {
   cancelVoiceRecording,
@@ -34,10 +34,13 @@ import {
 } from '../../lib/voiceMessages';
 import { StickerPicker } from './StickerPicker';
 import { getReplyPreviewMeta } from './MessageBubble';
+import { LiquidGlassView } from '../ui/LiquidPrimitives';
 
 export const PENDING_PICKER_CHAT_KEY = 'chatter_pending_image_chat_id';
 
-export const MessageInput: React.FC = () => {
+const LIVE_WAVE_INDICES = Array.from({ length: 28 }, (_, i) => i);
+
+export const MessageInput: React.FC = React.memo(() => {
   const insets = useSafeAreaInsets();
   const [text, setText] = useState('');
   const [imagePreview, setImagePreview] = useState<string | null>(null);
@@ -406,11 +409,7 @@ export const MessageInput: React.FC = () => {
       return;
     }
 
-    try {
-      Vibration.vibrate(20);
-    } catch {
-      // ignore
-    }
+    triggerHaptic('medium');
 
     recordingIdRef.current = msgId;
     recordingStartMsRef.current = Date.now();
@@ -507,12 +506,49 @@ export const MessageInput: React.FC = () => {
     });
   };
 
+  const replyPreviewMeta = useMemo(() => {
+    if (!replyingToMessage) return null;
+    return getReplyPreviewMeta({
+      messageId: replyingToMessage._id,
+      senderId: replyingToMessage.senderId,
+      text: replyingToMessage.text,
+      hasImage: Boolean(replyingToMessage.image),
+      isSticker: Boolean(replyingToMessage.isSticker),
+      isVoice: Boolean(replyingToMessage.isVoice),
+      voiceDurationMs: replyingToMessage.voiceDurationMs,
+    });
+  }, [replyingToMessage]);
+
+  const handleSelectSticker = useCallback(
+    (sticker: any) => {
+      const pendingReply = replyingToMessage;
+      if (pendingReply) setReplyingToMessage(null);
+      const replyTo: ReplyToSnapshot | undefined = pendingReply
+        ? {
+            messageId: pendingReply._id,
+            senderId: pendingReply.senderId,
+            senderName:
+              pendingReply.senderId === authUser?._id
+                ? authUser?.fullName
+                : selectedUser?.fullName,
+            text: pendingReply.text,
+            hasImage: Boolean(pendingReply.image),
+            isSticker: Boolean(pendingReply.isSticker),
+            isVoice: Boolean(pendingReply.isVoice),
+            voiceDurationMs: pendingReply.voiceDurationMs,
+          }
+        : undefined;
+      sendSticker(sticker, replyTo);
+    },
+    [replyingToMessage, setReplyingToMessage, authUser?._id, authUser?.fullName, selectedUser?.fullName, sendSticker]
+  );
+
   const canSend = Boolean(text.trim() || imagePreview);
   const hasTypedText = text.trim().length > 0;
   const firstName = selectedUser?.fullName?.split(' ')[0];
-  const cardBg = theme.isDark ? theme.neutral : theme.base200;
-  const cardBorder = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)';
-  const disabledSendBg = theme.isDark ? 'rgba(255,255,255,0.09)' : theme.base300;
+  const cardBg = theme.glassStrongBg;
+  const cardBorder = theme.glassBorder;
+  const disabledSendBg = theme.subtleSurface;
   const dynamicBottomPadding = isKeyboardVisible ? 6 : Math.max(insets.bottom + 6, 10);
 
   return (
@@ -525,16 +561,14 @@ export const MessageInput: React.FC = () => {
         },
       ]}
     >
-      {/* Compact WhatsApp-style single-row pill composer + standalone circular Send/Mic button */}
+      {/* Floating Apple Liquid Glass Composer + Send/Mic Pill */}
       {isRecording ? (
-        <View
-          style={[
-            styles.recordingCard,
-            {
-              backgroundColor: cardBg,
-              borderColor: cardBorder,
-            },
-          ]}
+        <LiquidGlassView
+          strong
+          borderRadius={26}
+          style={styles.recordingCardWrap}
+          contentStyle={styles.recordingCard}
+          tintOverlayColor={cardBg}
         >
           <TouchableOpacity
             onPress={handleCancelRecording}
@@ -553,7 +587,7 @@ export const MessageInput: React.FC = () => {
               </Text>
             </View>
             <View style={styles.liveWaveRow}>
-              {Array.from({ length: 28 }).map((_, i) => {
+              {LIVE_WAVE_INDICES.map((i) => {
                 const amp = liveBars[liveBars.length - 28 + i] ?? 12;
                 const h = Math.max(4, Math.round((amp / 100) * 22));
                 return (
@@ -586,17 +620,14 @@ export const MessageInput: React.FC = () => {
               style={styles.paperRocketOffset}
             />
           </TouchableOpacity>
-        </View>
+        </LiquidGlassView>
       ) : (
         <View style={styles.composerRow}>
-          <View
-            style={[
-              styles.composerPill,
-              {
-                backgroundColor: cardBg,
-                borderColor: cardBorder,
-              },
-            ]}
+          <LiquidGlassView
+            strong
+            borderRadius={26}
+            style={styles.composerPill}
+            tintOverlayColor={cardBg}
           >
             {editingMessage && (
               <View
@@ -656,17 +687,7 @@ export const MessageInput: React.FC = () => {
                     style={[styles.editBannerPreview, { color: theme.baseContentMuted }]}
                     numberOfLines={1}
                   >
-                    {
-                      getReplyPreviewMeta({
-                        messageId: replyingToMessage._id,
-                        senderId: replyingToMessage.senderId,
-                        text: replyingToMessage.text,
-                        hasImage: Boolean(replyingToMessage.image),
-                        isSticker: Boolean(replyingToMessage.isSticker),
-                        isVoice: Boolean(replyingToMessage.isVoice),
-                        voiceDurationMs: replyingToMessage.voiceDurationMs,
-                      }).label
-                    }
+                    {replyPreviewMeta?.label}
                   </Text>
                 </View>
                 {Boolean(replyingToMessage.image) && (
@@ -776,7 +797,7 @@ export const MessageInput: React.FC = () => {
                 </View>
               )}
             </View>
-          </View>
+          </LiquidGlassView>
 
           <Animated.View style={{ transform: [{ scale: sendScale }] }}>
             {editingMessage ? (
@@ -785,7 +806,10 @@ export const MessageInput: React.FC = () => {
                 disabled={!text.trim()}
                 style={[
                   styles.primaryFabBtn,
-                  { backgroundColor: text.trim() ? theme.primary : disabledSendBg },
+                  {
+                    backgroundColor: text.trim() ? theme.primary : disabledSendBg,
+                    boxShadow: theme.shadowLevel1,
+                  },
                 ]}
                 activeOpacity={0.82}
                 accessibilityRole="button"
@@ -800,7 +824,10 @@ export const MessageInput: React.FC = () => {
             ) : canSend ? (
               <TouchableOpacity
                 onPress={handleSend}
-                style={[styles.primaryFabBtn, { backgroundColor: theme.primary }]}
+                style={[
+                  styles.primaryFabBtn,
+                  { backgroundColor: theme.primary, boxShadow: theme.shadowLevel1 },
+                ]}
                 activeOpacity={0.82}
                 accessibilityRole="button"
                 accessibilityLabel="Send message"
@@ -820,6 +847,7 @@ export const MessageInput: React.FC = () => {
                   {
                     backgroundColor:
                       Platform.OS === 'android' ? theme.primary : disabledSendBg,
+                    boxShadow: theme.shadowLevel1,
                   },
                 ]}
                 activeOpacity={0.82}
@@ -839,33 +867,10 @@ export const MessageInput: React.FC = () => {
         </View>
       )}
 
-      {showStickers && (
-        <StickerPicker
-          onSelectSticker={(sticker) => {
-            const pendingReply = replyingToMessage;
-            if (pendingReply) setReplyingToMessage(null);
-            const replyTo: ReplyToSnapshot | undefined = pendingReply
-              ? {
-                  messageId: pendingReply._id,
-                  senderId: pendingReply.senderId,
-                  senderName:
-                    pendingReply.senderId === authUser?._id
-                      ? authUser?.fullName
-                      : selectedUser?.fullName,
-                  text: pendingReply.text,
-                  hasImage: Boolean(pendingReply.image),
-                  isSticker: Boolean(pendingReply.isSticker),
-                  isVoice: Boolean(pendingReply.isVoice),
-                  voiceDurationMs: pendingReply.voiceDurationMs,
-                }
-              : undefined;
-            sendSticker(sticker, replyTo);
-          }}
-        />
-      )}
+      {showStickers && <StickerPicker onSelectSticker={handleSelectSticker} />}
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   outerContainer: {
@@ -875,34 +880,26 @@ const styles = StyleSheet.create({
   composerRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
-    gap: 7,
+    gap: 8,
   },
   composerPill: {
     flex: 1,
-    borderRadius: 24,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.06,
-    shadowRadius: 4,
-    elevation: 2,
   },
   inputRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
-    minHeight: 46,
-    paddingHorizontal: 4,
-    paddingVertical: 3,
+    minHeight: 52,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
   },
   rightInlineActions: {
     flexDirection: 'row',
     alignItems: 'center',
   },
   pillIconBtn: {
-    width: 38,
-    height: 40,
-    borderRadius: 20,
+    width: 40,
+    height: 44,
+    borderRadius: 22,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -929,22 +926,22 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    fontSize: 15.5,
-    lineHeight: 21,
-    minHeight: 40,
-    maxHeight: 118,
-    paddingHorizontal: 4,
-    paddingTop: Platform.OS === 'ios' ? 9 : 8,
-    paddingBottom: Platform.OS === 'ios' ? 9 : 8,
+    fontSize: 16.5,
+    lineHeight: 22.5,
+    minHeight: 44,
+    maxHeight: 126,
+    paddingHorizontal: 6,
+    paddingTop: Platform.OS === 'ios' ? 11 : 10,
+    paddingBottom: Platform.OS === 'ios' ? 11 : 10,
     textAlignVertical: 'center',
   },
   inputEditingPad: {
     paddingLeft: 12,
   },
   primaryFabBtn: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     justifyContent: 'center',
     alignItems: 'center',
     shadowColor: '#000',
@@ -957,14 +954,19 @@ const styles = StyleSheet.create({
     marginRight: 1,
     marginTop: 1,
   },
+  recordingCardWrap: {
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.12,
+    shadowRadius: 12,
+    elevation: 4,
+  },
   recordingCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 24,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    minHeight: 54,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    minHeight: 58,
     gap: 10,
   },
   recordCancelBtn: {

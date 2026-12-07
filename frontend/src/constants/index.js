@@ -1,6 +1,9 @@
 export const THEMES = [
+    "auto",
     "light",
     "dark",
+    "graphite",
+    "ocean",
     "cupcake",
     "bumblebee",
     "emerald",

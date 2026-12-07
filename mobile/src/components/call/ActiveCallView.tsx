@@ -14,9 +14,29 @@ import {
   type ScaledSize,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LocalVideoTrack, Track, TrackEvent } from 'livekit-client';
-import { VideoTrack } from '@livekit/react-native';
-import { RTCView } from '@livekit/react-native-webrtc';
+import { isNativeLiveKitAvailable } from '../../lib/livekitAudio';
+
+const NativeVideoTrack: React.ComponentType<any> | null = isNativeLiveKitAvailable()
+  ? (() => {
+      try {
+        return require('@livekit/react-native').VideoTrack || null;
+      } catch {
+        return null;
+      }
+    })()
+  : null;
+
+const NativeRTCView: React.ComponentType<any> | null = isNativeLiveKitAvailable()
+  ? (() => {
+      try {
+        return require('@livekit/react-native-webrtc').RTCView || null;
+      } catch {
+        return null;
+      }
+    })()
+  : null;
 import {
   ChevronDown,
   Maximize2,
@@ -46,6 +66,7 @@ import {
   updateNativeCallPipState,
 } from '../../lib/callPush';
 import Avatar from '../ui/Avatar';
+import { SpringPressable } from '../ui/LiquidPrimitives';
 import { CallFullScreenBackdrop } from './CallFullScreenBackdrop';
 
 function formatDuration(seconds: number) {
@@ -92,7 +113,7 @@ const RoundedPipVideoView: React.FC<{
   cornerRadius: number;
   mirror: boolean;
   style?: any;
-}> = ({ trackRef, cornerRadius, mirror, style }) => {
+}> = React.memo(({ trackRef, cornerRadius, mirror, style }) => {
   const videoTrack = trackRef.publication.track;
 
   const [streamUrl, setStreamUrl] = useState<string>(() => {
@@ -128,9 +149,11 @@ const RoundedPipVideoView: React.FC<{
     );
   }
 
+  if (!NativeVideoTrack) return null;
+
   return (
     <RoundedVideoClipContainer cornerRadius={cornerRadius} style={style}>
-      <VideoTrack
+      <NativeVideoTrack
         trackRef={trackRef}
         style={styles.videoFill}
         objectFit="cover"
@@ -139,9 +162,10 @@ const RoundedPipVideoView: React.FC<{
       />
     </RoundedVideoClipContainer>
   );
-};
+});
 
 export const ActiveCallView = () => {
+  const insets = useSafeAreaInsets();
   const {
     callActive,
     callType,
@@ -586,14 +610,14 @@ export const ActiveCallView = () => {
               cornerRadius={isInAppMinimized ? 16.5 : 0}
               style={styles.videoFill}
             />
-          ) : (
-            <RTCView
+          ) : NativeRTCView ? (
+            <NativeRTCView
               streamURL={media.previewVideoStreamUrl}
               objectFit="cover"
               mirror={facingMode === 'user'}
               style={styles.videoFill}
             />
-          )}
+          ) : null}
         </View>
       )}
 
@@ -621,15 +645,15 @@ export const ActiveCallView = () => {
               mirror={mainIsLocal && facingMode === 'user'}
               style={styles.videoFill}
             />
-          ) : (
-            <VideoTrack
+          ) : NativeVideoTrack ? (
+            <NativeVideoTrack
               trackRef={mainTrackRef}
               style={styles.videoFill}
               objectFit="cover"
               zOrder={0}
               mirror={mainIsLocal && facingMode === 'user'}
             />
-          )}
+          ) : null}
         </Pressable>
       )}
 
@@ -748,33 +772,45 @@ export const ActiveCallView = () => {
         <>
           {/* Minimal Top Corner Utilities */}
           <Animated.View
-            style={[styles.topCornerRow, { opacity: controlsOpacity }]}
+            style={[
+              styles.topCornerRow,
+              { top: Math.max(insets.top + 8, 22), opacity: controlsOpacity },
+            ]}
             pointerEvents={showControls ? 'box-none' : 'none'}
           >
-            <TouchableOpacity
+            <SpringPressable
               onPress={() => setMinimized(true)}
+              scaleTo={0.9}
+              haptic="light"
+              accessibilityRole="button"
+              accessibilityLabel="Minimize call"
               style={styles.cornerCircleBtn}
-              activeOpacity={0.8}
             >
-              <ChevronDown size={20} color="#ffffff" />
-            </TouchableOpacity>
+              <ChevronDown size={20} color="#ffffff" strokeWidth={2.2} />
+            </SpringPressable>
 
             {!isVoice && !isCameraOff ? (
-              <TouchableOpacity
+              <SpringPressable
                 onPress={switchCamera}
+                scaleTo={0.9}
+                haptic="selection"
+                accessibilityRole="button"
+                accessibilityLabel="Flip camera"
                 style={styles.cornerCircleBtn}
-                activeOpacity={0.8}
               >
-                <SwitchCamera size={19} color="#ffffff" />
-              </TouchableOpacity>
+                <SwitchCamera size={19} color="#ffffff" strokeWidth={2.1} />
+              </SpringPressable>
             ) : (
               <View style={styles.cornerSpacer} />
             )}
           </Animated.View>
 
-          {/* Bottom Controls: 4-Button Pill for Video Calls, 3x2 Dark Box for Voice Calls */}
+          {/* Bottom Controls: 4-Button Pill for Video Calls, 3x2 Frosted Console for Voice Calls */}
           <Animated.View
-            style={[styles.bottomGridWrapper, { opacity: controlsOpacity }]}
+            style={[
+              styles.bottomGridWrapper,
+              { paddingBottom: Math.max(insets.bottom, 16) + 14, opacity: controlsOpacity },
+            ]}
             pointerEvents={showControls ? 'box-none' : 'none'}
           >
             {isVoice ? (
@@ -782,49 +818,58 @@ export const ActiveCallView = () => {
                 <View style={styles.gridRow}>
                   {/* 1. Speaker */}
                   <View style={styles.gridItem}>
-                    <TouchableOpacity
+                    <SpringPressable
                       onPress={toggleSpeaker}
+                      scaleTo={0.91}
+                      haptic="selection"
+                      accessibilityRole="button"
+                      accessibilityLabel="Toggle speaker"
                       style={[styles.gridCircleBtn, isSpeakerOn && styles.gridCircleActive]}
-                      activeOpacity={0.8}
                     >
                       {isSpeakerOn ? (
-                        <Volume2 size={26} color="#111827" />
+                        <Volume2 size={25} color="#0B0D12" strokeWidth={2.2} />
                       ) : (
-                        <Volume1 size={26} color="#ffffff" />
+                        <Volume1 size={25} color="#ffffff" strokeWidth={2.1} />
                       )}
-                    </TouchableOpacity>
+                    </SpringPressable>
                     <Text style={styles.gridLabel}>Speaker</Text>
                   </View>
 
                   {/* 2. Video Toggle / Upgrade */}
                   <View style={styles.gridItem}>
-                    <TouchableOpacity
+                    <SpringPressable
                       onPress={toggleCamera}
+                      scaleTo={0.91}
+                      haptic="selection"
+                      accessibilityRole="button"
+                      accessibilityLabel="Toggle video"
                       style={[styles.gridCircleBtn, !isCameraOff && styles.gridCircleActive]}
-                      activeOpacity={0.8}
                     >
                       {isCameraOff ? (
-                        <VideoOff size={25} color="#ffffff" />
+                        <VideoOff size={24} color="#ffffff" strokeWidth={2.1} />
                       ) : (
-                        <Video size={25} color="#111827" />
+                        <Video size={24} color="#0B0D12" strokeWidth={2.2} />
                       )}
-                    </TouchableOpacity>
+                    </SpringPressable>
                     <Text style={styles.gridLabel}>Video</Text>
                   </View>
 
                   {/* 3. Mute */}
                   <View style={styles.gridItem}>
-                    <TouchableOpacity
+                    <SpringPressable
                       onPress={toggleMic}
+                      scaleTo={0.91}
+                      haptic="selection"
+                      accessibilityRole="button"
+                      accessibilityLabel="Toggle mute"
                       style={[styles.gridCircleBtn, isMicMuted && styles.gridCircleActive]}
-                      activeOpacity={0.8}
                     >
                       {isMicMuted ? (
-                        <MicOff size={25} color="#111827" />
+                        <MicOff size={24} color="#0B0D12" strokeWidth={2.2} />
                       ) : (
-                        <Mic size={25} color="#ffffff" />
+                        <Mic size={24} color="#ffffff" strokeWidth={2.1} />
                       )}
-                    </TouchableOpacity>
+                    </SpringPressable>
                     <Text style={styles.gridLabel}>Mute</Text>
                   </View>
                 </View>
@@ -832,41 +877,51 @@ export const ActiveCallView = () => {
                 <View style={styles.gridRow}>
                   {/* 4. Minimize to Chat (In-App Floating PiP) */}
                   <View style={styles.gridItem}>
-                    <TouchableOpacity
+                    <SpringPressable
                       onPress={() => setMinimized(true)}
+                      scaleTo={0.91}
+                      haptic="light"
+                      accessibilityRole="button"
+                      accessibilityLabel="Minimize to chat"
                       style={styles.gridCircleBtn}
-                      activeOpacity={0.8}
                     >
-                      <MessageSquare size={24} color="#ffffff" />
-                    </TouchableOpacity>
+                      <MessageSquare size={23} color="#ffffff" strokeWidth={2.1} />
+                    </SpringPressable>
                     <Text style={styles.gridLabel}>Chat</Text>
                   </View>
 
                   {/* 5. Center Red End Call */}
                   <View style={styles.gridItem}>
-                    <TouchableOpacity
+                    <SpringPressable
                       onPress={() => leaveCall(true)}
+                      scaleTo={0.9}
+                      haptic="medium"
+                      accessibilityRole="button"
+                      accessibilityLabel="End call"
                       style={[styles.gridCircleBtn, styles.endCircleBtn]}
-                      activeOpacity={0.85}
                     >
-                      <PhoneOff size={26} color="#ffffff" />
-                    </TouchableOpacity>
+                      <PhoneOff size={25} color="#ffffff" strokeWidth={2.2} />
+                    </SpringPressable>
                     <Text style={styles.gridLabel}>End</Text>
                   </View>
 
                   {/* 6. Flip Camera (enabled when camera active) */}
                   <View style={styles.gridItem}>
-                    <TouchableOpacity
+                    <SpringPressable
                       onPress={switchCamera}
                       disabled={isCameraOff}
+                      scaleTo={0.91}
+                      haptic="selection"
+                      accessibilityRole="button"
+                      accessibilityLabel="Flip camera"
                       style={[styles.gridCircleBtn, isCameraOff && styles.gridCircleDisabled]}
-                      activeOpacity={0.8}
                     >
                       <SwitchCamera
-                        size={24}
-                        color={isCameraOff ? 'rgba(255,255,255,0.4)' : '#ffffff'}
+                        size={23}
+                        color={isCameraOff ? 'rgba(255,255,255,0.38)' : '#ffffff'}
+                        strokeWidth={2.1}
                       />
-                    </TouchableOpacity>
+                    </SpringPressable>
                     <Text style={[styles.gridLabel, isCameraOff && styles.gridLabelDisabled]}>
                       Flip
                     </Text>
@@ -874,51 +929,63 @@ export const ActiveCallView = () => {
                 </View>
               </View>
             ) : (
-              /* Clean 4-Button Video Call Pill */
+              /* Clean 4-Button Frosted Liquid Glass Video Pill */
               <View style={styles.videoPillDock}>
-                <TouchableOpacity
+                <SpringPressable
                   onPress={toggleCamera}
+                  scaleTo={0.9}
+                  haptic="selection"
+                  accessibilityRole="button"
+                  accessibilityLabel="Toggle camera"
                   style={[styles.pillCircleBtn, isCameraOff && styles.pillCircleActive]}
-                  activeOpacity={0.8}
                 >
                   {isCameraOff ? (
-                    <VideoOff size={25} color="#111827" />
+                    <VideoOff size={24} color="#0B0D12" strokeWidth={2.2} />
                   ) : (
-                    <Video size={25} color="#ffffff" />
+                    <Video size={24} color="#ffffff" strokeWidth={2.1} />
                   )}
-                </TouchableOpacity>
+                </SpringPressable>
 
-                <TouchableOpacity
+                <SpringPressable
                   onPress={toggleSpeaker}
+                  scaleTo={0.9}
+                  haptic="selection"
+                  accessibilityRole="button"
+                  accessibilityLabel="Toggle speaker"
                   style={[styles.pillCircleBtn, isSpeakerOn && styles.pillCircleActive]}
-                  activeOpacity={0.8}
                 >
                   {isSpeakerOn ? (
-                    <Volume2 size={25} color="#111827" />
+                    <Volume2 size={24} color="#0B0D12" strokeWidth={2.2} />
                   ) : (
-                    <Volume1 size={25} color="#ffffff" />
+                    <Volume1 size={24} color="#ffffff" strokeWidth={2.1} />
                   )}
-                </TouchableOpacity>
+                </SpringPressable>
 
-                <TouchableOpacity
+                <SpringPressable
                   onPress={toggleMic}
+                  scaleTo={0.9}
+                  haptic="selection"
+                  accessibilityRole="button"
+                  accessibilityLabel="Toggle mute"
                   style={[styles.pillCircleBtn, isMicMuted && styles.pillCircleActive]}
-                  activeOpacity={0.8}
                 >
                   {isMicMuted ? (
-                    <MicOff size={25} color="#111827" />
+                    <MicOff size={24} color="#0B0D12" strokeWidth={2.2} />
                   ) : (
-                    <Mic size={25} color="#ffffff" />
+                    <Mic size={24} color="#ffffff" strokeWidth={2.1} />
                   )}
-                </TouchableOpacity>
+                </SpringPressable>
 
-                <TouchableOpacity
+                <SpringPressable
                   onPress={() => leaveCall(true)}
+                  scaleTo={0.9}
+                  haptic="medium"
+                  accessibilityRole="button"
+                  accessibilityLabel="End call"
                   style={[styles.pillCircleBtn, styles.pillEndBtn]}
-                  activeOpacity={0.85}
                 >
-                  <PhoneOff size={25} color="#ffffff" />
-                </TouchableOpacity>
+                  <PhoneOff size={24} color="#ffffff" strokeWidth={2.2} />
+                </SpringPressable>
               </View>
             )}
           </Animated.View>
@@ -936,24 +1003,20 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     zIndex: 999,
-    backgroundColor: '#111827',
+    backgroundColor: '#0B0D12',
   },
   systemVideoPipFullscreenBg: {
-    backgroundColor: '#0b141a',
+    backgroundColor: '#0B0D12',
   },
   minimizedContainer: {
     position: 'absolute',
     top: 0,
     left: 0,
     zIndex: 999,
-    backgroundColor: '#182229',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.22)',
-    elevation: 24,
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.45,
-    shadowRadius: 16,
+    backgroundColor: '#12151C',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.45)',
     overflow: 'hidden',
   },
   mainVideoContainer: {
@@ -962,7 +1025,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: '#0b141a',
+    backgroundColor: '#0B0D12',
     zIndex: 4,
   },
   videoFill: {
@@ -976,17 +1039,13 @@ const styles = StyleSheet.create({
     left: 0,
     width: CORNER_PIP_W,
     height: CORNER_PIP_H,
-    borderRadius: 16,
+    borderRadius: 18,
     overflow: 'hidden',
-    backgroundColor: '#182229',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.28)',
+    backgroundColor: '#12151C',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.24)',
     zIndex: 20,
-    elevation: 14,
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.4,
-    shadowRadius: 12,
+    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.42)',
   },
   videoHoldOverlay: {
     position: 'absolute',
@@ -1061,17 +1120,17 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 10,
-    gap: 8,
-    backgroundColor: '#1f2c34',
+    paddingHorizontal: 11,
+    gap: 9,
+    backgroundColor: 'rgba(16, 19, 25, 0.92)',
   },
   voicePipInfo: {
     flex: 1,
     minWidth: 0,
   },
   voicePipName: {
-    color: '#e9edef',
-    fontSize: 12,
+    color: '#F3F4F6',
+    fontSize: 12.5,
     fontWeight: '700',
   },
   voicePipTimerRow: {
@@ -1084,18 +1143,19 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 3.5,
-    backgroundColor: '#00a884',
+    backgroundColor: '#34D399',
   },
   voicePipTimer: {
-    color: '#00a884',
-    fontSize: 11,
+    color: '#34D399',
+    fontSize: 11.5,
     fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
   miniEndBtn: {
     width: 30,
     height: 30,
     borderRadius: 15,
-    backgroundColor: '#ef4444',
+    backgroundColor: '#FF3B30',
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -1110,7 +1170,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: '#182229',
+    backgroundColor: '#12151C',
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -1122,43 +1182,50 @@ const styles = StyleSheet.create({
     width: 24,
     height: 24,
     borderRadius: 12,
-    backgroundColor: 'rgba(0,0,0,0.55)',
+    backgroundColor: 'rgba(16, 19, 25, 0.65)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   videoPipBottomBar: {
     alignSelf: 'flex-start',
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: 8,
-    backgroundColor: 'rgba(0,0,0,0.6)',
+    borderRadius: 9,
+    backgroundColor: 'rgba(16, 19, 25, 0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
   },
   videoPipTimer: {
     color: '#ffffff',
     fontSize: 11,
     fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
   topCornerRow: {
     position: 'absolute',
-    top: 48,
-    left: 18,
-    right: 18,
+    left: 16,
+    right: 16,
     zIndex: 25,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
   cornerCircleBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: 'rgba(16, 19, 25, 0.58)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    boxShadow: '0 4px 14px rgba(0, 0, 0, 0.28)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   cornerSpacer: {
-    width: 38,
-    height: 38,
+    width: 42,
+    height: 42,
   },
   bottomGridWrapper: {
     position: 'absolute',
@@ -1166,26 +1233,21 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     zIndex: 25,
-    paddingBottom: 32,
-    paddingHorizontal: 10,
+    paddingHorizontal: 14,
     alignItems: 'center',
   },
   controlsBox: {
     width: '100%',
     maxWidth: 348,
-    borderRadius: 32,
-    backgroundColor: 'rgba(10, 14, 20, 0.72)',
+    borderRadius: 34,
+    backgroundColor: 'rgba(16, 19, 25, 0.72)',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: 'rgba(255, 255, 255, 0.14)',
     paddingHorizontal: 14,
     paddingVertical: 20,
     gap: 18,
     alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.35,
-    shadowRadius: 16,
-    elevation: 16,
+    boxShadow: '0 10px 30px rgba(0, 0, 0, 0.42)',
   },
   gridRow: {
     flexDirection: 'row',
@@ -1199,60 +1261,64 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   gridCircleBtn: {
-    width: 66,
-    height: 66,
-    borderRadius: 33,
-    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   gridCircleActive: {
-    backgroundColor: '#ffffff',
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
   },
   gridCircleDisabled: {
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderColor: 'rgba(255, 255, 255, 0.06)',
   },
   endCircleBtn: {
-    backgroundColor: '#ff3b30',
+    backgroundColor: '#FF3B30',
+    borderColor: 'rgba(255, 255, 255, 0.22)',
   },
   gridLabel: {
-    color: '#ffffff',
+    color: 'rgba(255, 255, 255, 0.94)',
     fontSize: 12.5,
-    fontWeight: '500',
+    fontWeight: '600',
     textAlign: 'center',
-    textShadowColor: 'rgba(0, 0, 0, 0.45)',
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 3,
   },
   gridLabelDisabled: {
-    color: 'rgba(255, 255, 255, 0.45)',
+    color: 'rgba(255, 255, 255, 0.4)',
   },
   videoPillDock: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#161618',
+    backgroundColor: 'rgba(16, 19, 25, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.15)',
     borderRadius: 999,
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 10,
-    gap: 18,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.45,
-    shadowRadius: 18,
-    elevation: 18,
+    gap: 14,
+    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.42)',
   },
   pillCircleBtn: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: '#3f3f46',
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   pillCircleActive: {
-    backgroundColor: '#ffffff',
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FFFFFF',
   },
   pillEndBtn: {
-    backgroundColor: '#ef1c43',
+    backgroundColor: '#FF3B30',
+    borderColor: 'rgba(255, 255, 255, 0.22)',
   },
 });

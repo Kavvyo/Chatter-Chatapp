@@ -20,6 +20,8 @@ import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { resolveLocalStickerUri } from '../../lib/stickers';
 import { formatVoiceDuration } from '../../lib/voiceMessages';
+import { triggerHaptic } from '../../lib/callAudio';
+import { LiquidGlassView } from '../ui/LiquidPrimitives';
 
 export interface MessageAnchorRect {
   y: number;
@@ -42,7 +44,7 @@ function formatTime(dateString?: string) {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
 }
 
-export const MessageActionModal: React.FC<MessageActionModalProps> = ({
+export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(({
   visible,
   message,
   isSender,
@@ -68,35 +70,33 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
   useEffect(() => {
     if (!visible) return;
     backdropOpacity.setValue(0);
-    menuScale.setValue(0.92);
-    menuTranslateY.setValue(-8);
-    bubbleScale.setValue(0.97);
+    menuScale.setValue(0.9);
+    menuTranslateY.setValue(-10);
+    bubbleScale.setValue(0.96);
 
     Animated.parallel([
       Animated.timing(backdropOpacity, {
         toValue: 1,
-        duration: 150,
-        easing: Easing.out(Easing.cubic),
+        duration: 115,
+        easing: Easing.out(Easing.quad),
         useNativeDriver: true,
       }),
       Animated.spring(bubbleScale, {
         toValue: 1,
-        damping: 20,
-        stiffness: 320,
-        mass: 0.7,
+        tension: 360,
+        friction: 22,
         useNativeDriver: true,
       }),
       Animated.spring(menuScale, {
         toValue: 1,
-        damping: 20,
-        stiffness: 340,
-        mass: 0.65,
+        tension: 380,
+        friction: 21,
         useNativeDriver: true,
       }),
-      Animated.timing(menuTranslateY, {
+      Animated.spring(menuTranslateY, {
         toValue: 0,
-        duration: 160,
-        easing: Easing.out(Easing.cubic),
+        tension: 360,
+        friction: 22,
         useNativeDriver: true,
       }),
     ]).start();
@@ -218,17 +218,15 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
       (message.stickerHash ? resolveLocalStickerUri(message.stickerHash) : null)
     : null;
 
-  const menuBg = theme.isDark ? '#1e242c' : '#ffffff';
-  const menuBorder = theme.isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.08)';
-  const menuDivider = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)';
-  const pressedRowBg = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)';
-  const bubbleBg = isSender
-    ? theme.primary
-    : theme.isDark
-    ? theme.neutral
-    : theme.base200;
-  const bubbleFg = isSender ? theme.primaryContent : theme.baseContent;
-  const bubbleMuted = isSender ? theme.primaryContent + '95' : theme.baseContentMuted;
+  const menuBg = theme.glassStrongBg;
+  const menuBorder = theme.glassBorder;
+  const menuDivider = theme.hairline;
+  const pressedRowBg = theme.subtleSurface;
+  const bubbleBg = isSender ? theme.bubbleOutgoing : theme.bubbleIncoming;
+  const bubbleFg = isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText;
+  const bubbleMuted = isSender
+    ? theme.bubbleOutgoingText + '95'
+    : theme.baseContentMuted;
 
   return (
     <Modal
@@ -242,7 +240,8 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
         {/* Real GPU Blur + Rich Scrim so surrounding chat bubbles melt softly out of focus */}
         <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
           <BlurView
-            intensity={Platform.OS === 'android' ? 42 : 34}
+            intensity={Platform.OS === 'android' ? 32 : 34}
+            blurReductionFactor={6}
             tint={theme.isDark ? 'dark' : 'default'}
             blurMethod={blurTarget ? 'dimezisBlurView' : 'none'}
             blurTarget={blurTarget}
@@ -297,7 +296,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
                   style={[
                     styles.bubble,
                     isSender ? styles.senderBubble : styles.receiverBubble,
-                    { backgroundColor: bubbleBg },
+                    { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
                   ]}
                 >
                   <View style={styles.mediaTagRow}>
@@ -313,7 +312,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
                 style={[
                   styles.bubble,
                   isSender ? styles.senderBubble : styles.receiverBubble,
-                  { backgroundColor: bubbleBg },
+                  { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
                 ]}
               >
                 <View style={styles.mediaTagRow}>
@@ -331,7 +330,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
                 style={[
                   styles.bubble,
                   isSender ? styles.senderBubble : styles.receiverBubble,
-                  { backgroundColor: bubbleBg },
+                  { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
                 ]}
               >
                 {Boolean(message.image) && (
@@ -364,45 +363,51 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = ({
             )}
           </Animated.View>
 
-          {/* Compact modern floating menu (label left, sharp icon right) */}
+          {/* Frosted Apple Liquid Glass Context Menu */}
           <Animated.View
-            style={[
-              styles.menuCard,
-              {
-                backgroundColor: menuBg,
-                borderColor: menuBorder,
-                opacity: backdropOpacity,
-                transform: [{ translateY: menuTranslateY }, { scale: menuScale }],
-              },
-            ]}
+            style={{
+              opacity: backdropOpacity,
+              transform: [{ translateY: menuTranslateY }, { scale: menuScale }],
+            }}
           >
-            {actions.map((item, idx) => {
-              const IconComp = item.Icon;
-              const color = item.destructive ? theme.error : theme.baseContent;
-              return (
-                <Pressable
-                  key={item.key}
-                  onPress={item.onPress}
-                  style={({ pressed }) => [
-                    styles.menuRow,
-                    idx > 0 && {
-                      borderTopWidth: StyleSheet.hairlineWidth,
-                      borderTopColor: menuDivider,
-                    },
-                    pressed && { backgroundColor: pressedRowBg },
-                  ]}
-                >
-                  <Text style={[styles.menuLabel, { color }]}>{item.label}</Text>
-                  <IconComp size={18} color={color} strokeWidth={2} />
-                </Pressable>
-              );
-            })}
+            <LiquidGlassView
+              blurTarget={blurTarget}
+              strong
+              borderRadius={22}
+              style={styles.menuCard}
+              tintOverlayColor={menuBg}
+            >
+              {actions.map((item, idx) => {
+                const IconComp = item.Icon;
+                const color = item.destructive ? theme.error : theme.baseContent;
+                return (
+                  <Pressable
+                    key={item.key}
+                    onPress={() => {
+                      triggerHaptic('selection');
+                      item.onPress();
+                    }}
+                    style={({ pressed }) => [
+                      styles.menuRow,
+                      idx > 0 && {
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: menuDivider,
+                      },
+                      pressed && { backgroundColor: pressedRowBg },
+                    ]}
+                  >
+                    <Text style={[styles.menuLabel, { color }]}>{item.label}</Text>
+                    <IconComp size={18} color={color} strokeWidth={2.1} />
+                  </Pressable>
+                );
+              })}
+            </LiquidGlassView>
           </Animated.View>
         </View>
       </View>
     </Modal>
   );
-};
+});
 
 const styles = StyleSheet.create({
   root: {
@@ -430,19 +435,19 @@ const styles = StyleSheet.create({
     elevation: 14,
   },
   bubble: {
-    borderRadius: 20,
-    paddingHorizontal: 14,
+    borderRadius: 21,
+    paddingHorizontal: 15,
     paddingVertical: 10,
   },
   senderBubble: {
-    borderBottomRightRadius: 6,
+    borderBottomRightRadius: 5,
   },
   receiverBubble: {
-    borderBottomLeftRadius: 6,
+    borderBottomLeftRadius: 5,
   },
   bubbleText: {
-    fontSize: 15,
-    lineHeight: 21,
+    fontSize: 16,
+    lineHeight: 22.5,
   },
   previewImage: {
     width: 196,
@@ -477,26 +482,23 @@ const styles = StyleSheet.create({
     fontStyle: 'italic',
   },
   menuCard: {
-    width: 216,
-    borderRadius: 15,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
+    width: 224,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.28,
+    shadowOpacity: 0.24,
     shadowRadius: 22,
-    elevation: 18,
+    elevation: 16,
   },
   menuRow: {
-    height: 48,
-    paddingHorizontal: 16,
+    height: 50,
+    paddingHorizontal: 18,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
   menuLabel: {
     fontSize: 15.5,
-    fontWeight: '500',
-    letterSpacing: -0.1,
+    fontWeight: '600',
+    letterSpacing: -0.15,
   },
 });

@@ -8,14 +8,9 @@ import {
   View,
 } from 'react-native';
 import {
-  Calendar,
   Camera,
   Check,
   ChevronRight,
-  LogOut,
-  Mail,
-  ShieldCheck,
-  User,
   X,
 } from 'lucide-react-native';
 import * as ImagePicker from 'expo-image-picker';
@@ -31,11 +26,16 @@ import {
 } from '../../components/settings/SettingsComponents';
 
 export default function ProfileSettingsScreen() {
-  const { theme } = useThemeStore();
-  const { authUser, isUpdatingProfile, updateProfile, updateFullname, logOut } = useAuthStore();
-  const { friends } = useFriendsStore();
-  const { users } = useChatStore();
-  const { showToast, showAlert } = useToastStore();
+  const theme = useThemeStore((s) => s.theme);
+  const authUser = useAuthStore((s) => s.authUser);
+  const isUpdatingProfile = useAuthStore((s) => s.isUpdatingProfile);
+  const updateProfile = useAuthStore((s) => s.updateProfile);
+  const updateFullname = useAuthStore((s) => s.updateFullname);
+  const logOut = useAuthStore((s) => s.logOut);
+  const friendsCount = useFriendsStore((s) => s.friends.length);
+  const usersCount = useChatStore((s) => s.users.length);
+  const showToast = useToastStore((s) => s.showToast);
+  const showAlert = useToastStore((s) => s.showAlert);
 
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameText, setNameText] = useState(authUser?.fullName || '');
@@ -128,19 +128,24 @@ export default function ProfileSettingsScreen() {
       </View>
 
       {/* Stats Summary */}
-      <View style={[styles.statsCard, { backgroundColor: theme.base200, borderColor: theme.base300 }]}>
+      <View
+        style={[
+          styles.statsCard,
+          { backgroundColor: theme.surfaceRaised, boxShadow: theme.shadowLevel1 },
+        ]}
+      >
         <View style={styles.statCol}>
-          <Text style={[styles.statValue, { color: theme.baseContent }]}>{users.length}</Text>
+          <Text style={[styles.statValue, { color: theme.baseContent }]}>{usersCount}</Text>
           <Text style={[styles.statLabel, { color: theme.baseContentMuted }]}>Chats</Text>
         </View>
-        <View style={[styles.statDivider, { backgroundColor: theme.base300 }]} />
+        <View style={[styles.statDivider, { backgroundColor: theme.hairline }]} />
         <View style={styles.statCol}>
-          <Text style={[styles.statValue, { color: theme.baseContent }]}>{friends.length}</Text>
+          <Text style={[styles.statValue, { color: theme.baseContent }]}>{friendsCount}</Text>
           <Text style={[styles.statLabel, { color: theme.baseContentMuted }]}>Friends</Text>
         </View>
-        <View style={[styles.statDivider, { backgroundColor: theme.base300 }]} />
+        <View style={[styles.statDivider, { backgroundColor: theme.hairline }]} />
         <View style={styles.statCol}>
-          <Text style={[styles.statValue, { color: '#10b981' }]}>Active</Text>
+          <Text style={[styles.statValue, { color: theme.accent }]}>Active</Text>
           <Text style={[styles.statLabel, { color: theme.baseContentMuted }]}>Status</Text>
         </View>
       </View>
@@ -195,9 +200,6 @@ export default function ProfileSettingsScreen() {
             activeOpacity={0.7}
           >
             <View style={styles.rowLeft}>
-              <View style={[styles.iconCircle, { backgroundColor: theme.primary + '1a' }]}>
-                <User size={18} color={theme.primary} />
-              </View>
               <View style={styles.rowTextWrap}>
                 <Text style={[styles.rowLabel, { color: theme.baseContentMuted }]}>Display Name</Text>
                 <Text style={[styles.rowValue, { color: theme.baseContent }]} numberOfLines={1}>
@@ -205,15 +207,12 @@ export default function ProfileSettingsScreen() {
                 </Text>
               </View>
             </View>
-            <ChevronRight size={18} color={theme.baseContentMuted} />
+            <ChevronRight size={17} color={theme.baseContentMuted} />
           </TouchableOpacity>
         )}
 
-        <View style={[styles.cardRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.base300 }]}>
+        <View style={[styles.cardRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.hairline }]}>
           <View style={styles.rowLeft}>
-            <View style={[styles.iconCircle, { backgroundColor: theme.primary + '1a' }]}>
-              <Mail size={18} color={theme.primary} />
-            </View>
             <View style={styles.rowTextWrap}>
               <Text style={[styles.rowLabel, { color: theme.baseContentMuted }]}>Email Address</Text>
               <Text style={[styles.rowValue, { color: theme.baseContent }]} numberOfLines={1}>
@@ -221,14 +220,11 @@ export default function ProfileSettingsScreen() {
               </Text>
             </View>
           </View>
-          <ShieldCheck size={18} color="#10b981" />
+          <Text style={[styles.verifiedTag, { color: theme.accent }]}>Verified</Text>
         </View>
 
-        <View style={[styles.cardRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.base300 }]}>
+        <View style={[styles.cardRow, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.hairline }]}>
           <View style={styles.rowLeft}>
-            <View style={[styles.iconCircle, { backgroundColor: theme.primary + '1a' }]}>
-              <Calendar size={18} color={theme.primary} />
-            </View>
             <View style={styles.rowTextWrap}>
               <Text style={[styles.rowLabel, { color: theme.baseContentMuted }]}>Member Since</Text>
               <Text style={[styles.rowValue, { color: theme.baseContent }]}>{memberSinceYear}</Text>
@@ -242,11 +238,10 @@ export default function ProfileSettingsScreen() {
         onPress={handleLogoutPress}
         style={[
           styles.logoutCard,
-          { borderColor: theme.error + '40', backgroundColor: theme.error + '12' },
+          { backgroundColor: theme.error + '14', boxShadow: theme.shadowLevel1 },
         ]}
         activeOpacity={0.8}
       >
-        <LogOut size={18} color={theme.error} />
         <Text style={[styles.logoutText, { color: theme.error }]}>Log Out</Text>
       </TouchableOpacity>
     </SettingsScreenShell>
@@ -284,9 +279,12 @@ const styles = StyleSheet.create({
   },
   statsCard: {
     flexDirection: 'row',
-    borderRadius: 16,
-    borderWidth: 1,
+    borderRadius: 20,
     paddingVertical: 14,
+  },
+  verifiedTag: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   statCol: {
     flex: 1,

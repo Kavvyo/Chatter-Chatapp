@@ -9,9 +9,9 @@ import {
   Animated,
   Easing,
   PanResponder,
-  Vibration,
   ActivityIndicator,
 } from 'react-native';
+import { triggerHaptic } from '../../lib/callAudio';
 import { Image } from 'expo-image';
 import {
   AlertCircle,
@@ -37,9 +37,25 @@ import { useThemeStore } from '../../store/useThemeStore';
 import { useStickerStore } from '../../store/useStickerStore';
 import { useToastStore } from '../../store/useToastStore';
 import { resolveLocalStickerUri } from '../../lib/stickers';
-import Avatar from '../ui/Avatar';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
 import type { MessageAnchorRect } from './MessageActionModal';
+
+const EMOJI_CLUSTER_RE =
+  /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?))*)/gu;
+
+function getEmojiOnlyCount(raw?: string | null): number {
+  if (!raw) return 0;
+  const compact = raw.replace(/\s+/g, '');
+  if (!compact || compact.length > 48) return 0;
+  try {
+    const leftover = compact.replace(EMOJI_CLUSTER_RE, '');
+    if (leftover.length > 0) return 0;
+    const matches = compact.match(EMOJI_CLUSTER_RE);
+    return matches ? matches.length : 0;
+  } catch {
+    return 0;
+  }
+}
 
 interface StickerTransferRingProps {
   mode: 'upload' | 'download';
@@ -160,7 +176,7 @@ const StickerPreviewModal: React.FC<StickerPreviewModalProps> = ({
 
   const isSaved = Boolean(
     stickerHash &&
-      packs.some((p) => p.stickers.some((item) => item.stickerHash === stickerHash))
+    packs.some((p) => p.stickers.some((item) => item.stickerHash === stickerHash))
   );
 
   const handleSave = async () => {
@@ -215,8 +231,8 @@ const StickerPreviewModal: React.FC<StickerPreviewModalProps> = ({
             {isSaved
               ? 'Saved in Chatter'
               : saving
-              ? 'Saving...'
-              : 'Save to Chatter'}
+                ? 'Saving...'
+                : 'Save to Chatter'}
           </Text>
         </TouchableOpacity>
       </TouchableOpacity>
@@ -350,15 +366,15 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       Boolean(message.clientCreatedAt && Date.now() - message.clientCreatedAt < 10_000)
     ).current;
 
-    const opacity = useRef(shouldAnimateOnMount ? new Animated.Value(0) : null).current;
+    const opacity = useRef(shouldAnimateOnMount ? new Animated.Value(0.72) : null).current;
     const translateY = useRef(
-      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 14 : 18) : null
+      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 8 : 10) : null
     ).current;
     const translateX = useRef(
-      shouldAnimateOnMount ? new Animated.Value(!message.isSticker ? (isSender ? 12 : -12) : 0) : null
+      shouldAnimateOnMount ? new Animated.Value(!message.isSticker ? (isSender ? 6 : -6) : 0) : null
     ).current;
     const scale = useRef(
-      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 0.72 : 0.92) : null
+      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 0.84 : 0.95) : null
     ).current;
 
     // Bidirectional swipe-to-reply animation + lazy highlight flash
@@ -425,7 +441,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           if (Math.abs(clamped) >= SWIPE_TRIGGER_PX) {
             if (!swipeTriggeredRef.current) {
               swipeTriggeredRef.current = true;
-              Vibration.vibrate(14);
+              triggerHaptic('selection');
             }
           } else if (Math.abs(clamped) < SWIPE_TRIGGER_PX - 10) {
             swipeTriggeredRef.current = false;
@@ -488,9 +504,9 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       () =>
         isHighlighted && highlightAnim.current
           ? highlightAnim.current.interpolate({
-              inputRange: [0, 1],
-              outputRange: [0, 0.22],
-            })
+            inputRange: [0, 1],
+            outputRange: [0, 0.22],
+          })
           : null,
       [isHighlighted]
     );
@@ -503,29 +519,26 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       Animated.parallel([
         Animated.timing(opacity, {
           toValue: 1,
-          duration: 180,
-          easing: Easing.out(Easing.cubic),
+          duration: 95,
+          easing: Easing.out(Easing.quad),
           useNativeDriver: true,
         }),
         Animated.spring(translateY, {
           toValue: 0,
-          damping: 18,
-          stiffness: 240,
-          mass: 0.72,
+          tension: 340,
+          friction: 22,
           useNativeDriver: true,
         }),
         Animated.spring(translateX, {
           toValue: 0,
-          damping: 18,
-          stiffness: 240,
-          mass: 0.72,
+          tension: 340,
+          friction: 22,
           useNativeDriver: true,
         }),
         Animated.spring(scale, {
           toValue: 1,
-          damping: 16,
-          stiffness: 250,
-          mass: 0.68,
+          tension: 360,
+          friction: 20,
           useNativeDriver: true,
         }),
       ]).start();
@@ -535,7 +548,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       () =>
         message.isSticker
           ? message.stickerUri ||
-            (message.stickerHash ? resolveLocalStickerUri(message.stickerHash) : null)
+          (message.stickerHash ? resolveLocalStickerUri(message.stickerHash) : null)
           : null,
       [message.isSticker, message.stickerUri, message.stickerHash]
     );
@@ -552,26 +565,44 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       ? 'rgba(255,255,255,0.12)'
       : 'rgba(15,23,42,0.09)';
 
+    const emojiOnlyCount = useMemo(
+      () =>
+        !message.image && !message.isSticker && !message.isVoice && !message.callLog
+          ? getEmojiOnlyCount(message.text)
+          : 0,
+      [message.image, message.isSticker, message.isVoice, message.callLog, message.text]
+    );
+
+    const emojiSizeStyle =
+      emojiOnlyCount === 1
+        ? styles.emojiXL
+        : emojiOnlyCount >= 2 && emojiOnlyCount <= 3
+          ? styles.emojiLG
+          : emojiOnlyCount >= 4 && emojiOnlyCount <= 6
+            ? styles.emojiMD
+            : undefined;
+
     // WhatsApp-style inline timestamp+ticks for crisp short single-line text bubbles
     const isInlineMeta = Boolean(
       message.text &&
-        !message.image &&
-        !replyTo &&
-        !isFailed &&
-        !message.isEdited &&
-        message.text.length <= 24 &&
-        !message.text.includes('\n')
+      !emojiOnlyCount &&
+      !message.image &&
+      !replyTo &&
+      !isFailed &&
+      !message.isEdited &&
+      message.text.length <= 24 &&
+      !message.text.includes('\n')
     );
 
     const groupedCornerStyle = isSender
       ? {
-          borderTopRightRadius: isFirstInGroup ? 18 : 6,
-          borderBottomRightRadius: isLastInGroup ? 4 : 6,
-        }
+        borderTopRightRadius: isFirstInGroup ? 21 : 6,
+        borderBottomRightRadius: isLastInGroup ? 5 : 6,
+      }
       : {
-          borderTopLeftRadius: isFirstInGroup ? 18 : 6,
-          borderBottomLeftRadius: isLastInGroup ? 4 : 6,
-        };
+        borderTopLeftRadius: isFirstInGroup ? 21 : 6,
+        borderBottomLeftRadius: isLastInGroup ? 5 : 6,
+      };
 
     const rowSpacingStyle = {
       marginTop: isFirstInGroup ? 8 : 1.5,
@@ -583,13 +614,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         {isFailed ? (
           <AlertCircle size={13} color="#fde047" />
         ) : isPending ? (
-          <Clock size={11.5} color={theme.primaryContent + '85'} />
+          <Clock size={11.5} color={theme.bubbleOutgoingText + '85'} />
         ) : message.read ? (
-          <CheckCheck size={14} color="#38bdf8" />
+          <CheckCheck size={14} strokeWidth={2.5} color={theme.readReceiptBubble} />
         ) : message.delivered ? (
-          <CheckCheck size={14} color={theme.primaryContent + 'b3'} />
+          <CheckCheck size={14} color={theme.bubbleOutgoingText + 'b3'} />
         ) : (
-          <Check size={14} color={theme.primaryContent + '78'} />
+          <Check size={14} color={theme.bubbleOutgoingText + '78'} />
         )}
       </View>
     );
@@ -654,482 +685,475 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             isSender ? styles.senderRow : styles.receiverRow,
             shouldAnimateOnMount && opacity && translateY && scale
               ? {
-                  opacity,
-                  transform: [{ translateY }, { translateX: combinedTranslateX }, { scale }],
-                }
+                opacity,
+                transform: [{ translateY }, { translateX: combinedTranslateX }, { scale }],
+              }
               : isSwiping
-              ? { transform: [{ translateX: swipeX }] }
-              : undefined,
+                ? { transform: [{ translateX: swipeX }] }
+                : undefined,
           ]}
         >
-        {/* Sender Avatar only on bottom bubble of incoming burst (WhatsApp/Telegram Gestalt grouping) */}
-        {!isSender &&
-          (isLastInGroup ? (
-            <Avatar uri={senderAvatar} size={28} style={styles.bubbleAvatar} />
-          ) : (
-            <View style={styles.bubbleAvatarSpacer} />
-          ))}
-
-        {message.isSticker ? (
-          <View
-            style={[
-              styles.stickerContainer,
-              !isSender && styles.stickerReceiverContainer,
-            ]}
-          >
-            {replyTo && replyMeta && (
-              <TouchableOpacity
-                activeOpacity={0.76}
-                onPress={() => onPressReplyQuote?.(replyTo.messageId)}
-                onLongPress={triggerLongPress}
-                delayLongPress={320}
-                style={[
-                  styles.stickerReplyBox,
-                  {
-                    backgroundColor: theme.isDark
-                      ? 'rgba(30,32,40,0.86)'
-                      : 'rgba(255,255,255,0.88)',
-                  },
-                ]}
-              >
-                <View style={[styles.replyQuoteBar, { backgroundColor: theme.primary }]} />
-                <View style={styles.replyQuoteBody}>
-                  <Text numberOfLines={1} style={[styles.replyQuoteSender, { color: theme.primary }]}>
-                    {replySenderLabel}
-                  </Text>
-                  <Text numberOfLines={1} style={[styles.replyQuoteText, { color: theme.baseContentMuted }]}>
-                    {replyMeta.label}
-                  </Text>
-                </View>
-              </TouchableOpacity>
-            )}
-
-            {resolvedStickerUri ? (
-              <TouchableOpacity
-                activeOpacity={0.88}
-                onPress={() => setStickerModalVisible(true)}
-                onLongPress={triggerLongPress}
-                delayLongPress={320}
-                style={styles.stickerMediaWrap}
-              >
-                <Image
-                  source={{ uri: resolvedStickerUri }}
-                  style={[
-                    styles.stickerImage,
-                    (message.stickerStatus === 'uploading' ||
-                      message.stickerStatus === 'downloading') &&
-                      styles.stickerTransferringImage,
-                  ]}
-                  contentFit="contain"
-                  cachePolicy="memory-disk"
-                />
-
-                {(message.stickerStatus === 'uploading' ||
-                  message.stickerStatus === 'downloading') && (
-                  <View style={styles.stickerOverlayCenter} pointerEvents="none">
-                    <StickerTransferRing
-                      mode={message.stickerStatus === 'uploading' ? 'upload' : 'download'}
-                      accentColor={theme.primary}
-                    />
-                  </View>
-                )}
-              </TouchableOpacity>
-            ) : (
-              <StickerDownloadPlaceholder
-                backgroundColor={theme.isDark ? theme.neutral : theme.base200}
-                textColor={theme.baseContentMuted}
-                accentColor={theme.primary}
-              />
-            )}
-
-            {stickerModalVisible && (
-              <StickerPreviewModal
-                visible={stickerModalVisible}
-                onClose={() => setStickerModalVisible(false)}
-                stickerHash={message.stickerHash}
-                stickerUri={resolvedStickerUri}
-                isAnimated={message.isAnimated}
-              />
-            )}
-
+          {message.isSticker ? (
             <View
               style={[
-                styles.stickerFooterPill,
-                {
-                  backgroundColor: theme.isDark
-                    ? 'rgba(0,0,0,0.45)'
-                    : 'rgba(255,255,255,0.82)',
-                },
+                styles.stickerContainer,
+                !isSender && styles.stickerReceiverContainer,
               ]}
             >
-              <Text style={[styles.time, { color: theme.baseContentMuted }]}>
-                {formattedTime}
-              </Text>
-              {isSender && (
-                <View style={styles.receipt}>
-                  {message.stickerStatus === 'failed' ? (
-                    <AlertCircle size={12} color={theme.error} />
-                  ) : isPending || message.stickerStatus === 'queued' ? (
-                    <Clock size={11} color={theme.baseContentMuted} />
-                  ) : message.stickerStatus === 'uploading' ? (
-                    <ArrowUp size={12} color={theme.primary} />
-                  ) : message.read ? (
-                    <CheckCheck size={13} color="#38bdf8" />
-                  ) : message.delivered ? (
-                    <CheckCheck size={13} color={theme.baseContentMuted} />
-                  ) : (
-                    <Check size={13} color={theme.baseContentMuted} />
-                  )}
-                </View>
-              )}
-            </View>
-
-            {isSender && message.stickerStatus === 'failed' && (
-              <TouchableOpacity
-                onPress={() => onRetry?.(message)}
-                activeOpacity={0.78}
-                style={[
-                  styles.stickerRetryPill,
-                  {
-                    backgroundColor: theme.isDark
-                      ? 'rgba(239,68,68,0.2)'
-                      : 'rgba(239,68,68,0.12)',
-                  },
-                ]}
-              >
-                <RotateCcw size={11} color={theme.error} />
-                <Text style={[styles.stickerRetryText, { color: theme.error }]}>
-                  Not sent · Tap to retry
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        ) : message.isVoice ? (
-          <VoiceMessageBubble
-            message={message}
-            isSender={isSender}
-            peerId={isSender ? message.receiverId : message.senderId}
-            peerName={peerName}
-            onPressReplyQuote={onPressReplyQuote}
-            onLongPress={onLongPress ? triggerLongPress : undefined}
-          />
-        ) : message.callLog?.callType && message.callLog?.status ? (
-          (() => {
-            const cl = message.callLog;
-            const isVideoCall = cl.callType === 'video';
-            const isMissedOrFailed =
-              cl.status === 'missed' ||
-              cl.status === 'declined' ||
-              cl.status === 'no_answer' ||
-              cl.status === 'busy';
-            const isIncomingMissed =
-              !isSender && (cl.status === 'missed' || cl.status === 'no_answer');
-            const titleText = isIncomingMissed
-              ? isVideoCall
-                ? 'Missed video call'
-                : 'Missed call'
-              : isVideoCall
-              ? 'Video call'
-              : 'Voice call';
-            const subtitleText =
-              cl.status === 'completed'
-                ? formatCallLogDuration(cl.durationSec)
-                : cl.status === 'declined'
-                ? 'Declined'
-                : isSender
-                ? 'No answer'
-                : 'Tap to call back';
-
-            const iconColor = isMissedOrFailed
-              ? isSender || theme.isDark
-                ? '#f87171'
-                : '#dc2626'
-              : isSender
-              ? theme.primaryContent
-              : theme.baseContent;
-            const iconBadgeBg = isSender
-              ? 'rgba(255,255,255,0.16)'
-              : theme.isDark
-              ? 'rgba(255,255,255,0.11)'
-              : 'rgba(15,23,42,0.08)';
-            const innerCardBg = isSender
-              ? 'rgba(0,0,0,0.16)'
-              : theme.isDark
-              ? 'rgba(255,255,255,0.05)'
-              : 'rgba(15,23,42,0.045)';
-            const primaryTextColor = isSender ? theme.primaryContent : theme.baseContent;
-            const mutedTextColor = isSender ? theme.primaryContent + 'bf' : theme.baseContentMuted;
-            const timeTextColor = isSender ? theme.primaryContent + 'a6' : theme.baseContentMuted;
-
-            return (
-              <TouchableOpacity
-                activeOpacity={0.78}
-                onPress={() => onPressCallLog?.(isVideoCall ? 'video' : 'voice')}
-                onLongPress={triggerLongPress}
-                delayLongPress={320}
-                accessibilityRole="button"
-                accessibilityLabel={`${titleText}, ${subtitleText}, ${formattedTime}. Tap to call back`}
-                style={[
-                  styles.callLogBubble,
-                  !theme.isDark && styles.bubbleLightElevation,
-                  isSender
-                    ? [styles.senderBubble, { backgroundColor: theme.primary }]
-                    : [
-                        styles.receiverBubble,
-                        { backgroundColor: theme.isDark ? theme.neutral : theme.base200 },
-                      ],
-                  groupedCornerStyle,
-                ]}
-              >
-                <View style={[styles.callLogInnerCard, { backgroundColor: innerCardBg }]}>
-                  <View style={[styles.callLogIconBadge, { backgroundColor: iconBadgeBg }]}>
-                    {isVideoCall ? (
-                      <Video size={18} color={iconColor} strokeWidth={2.2} />
-                    ) : isSender ? (
-                      <PhoneOutgoing size={18} color={iconColor} strokeWidth={2.2} />
-                    ) : (
-                      <PhoneIncoming size={18} color={iconColor} strokeWidth={2.2} />
-                    )}
-                  </View>
-                  <View style={styles.callLogBody}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.callLogTitle, { color: primaryTextColor }]}
-                    >
-                      {titleText}
-                    </Text>
-                    <View style={styles.callLogSubRow}>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.callLogSubtitle, { color: mutedTextColor }]}
-                      >
-                        {subtitleText}
-                      </Text>
-                      <Text style={[styles.callLogTime, { color: timeTextColor }]}>
-                        {formattedTime}
-                      </Text>
-                    </View>
-                  </View>
-                </View>
-              </TouchableOpacity>
-            );
-          })()
-        ) : (
-          <Pressable
-            onLongPress={triggerLongPress}
-            delayLongPress={320}
-            style={[
-              styles.bubble,
-              !theme.isDark && styles.bubbleLightElevation,
-              isSender
-                ? [styles.senderBubble, { backgroundColor: theme.primary }]
-                : [
-                    styles.receiverBubble,
-                    { backgroundColor: theme.isDark ? theme.neutral : theme.base200 },
-                  ],
-              groupedCornerStyle,
-            ]}
-          >
-          {/* Quoted Reply Preview */}
-          {replyTo && replyMeta && (
-            <TouchableOpacity
-              activeOpacity={0.76}
-              onPress={() => onPressReplyQuote?.(replyTo.messageId)}
-              onLongPress={triggerLongPress}
-              delayLongPress={320}
-              style={[
-                styles.replyQuoteBox,
-                {
-                  backgroundColor: isSender
-                    ? 'rgba(0,0,0,0.16)'
-                    : theme.isDark
-                    ? 'rgba(255,255,255,0.07)'
-                    : 'rgba(15,23,42,0.06)',
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.replyQuoteBar,
-                  {
-                    backgroundColor: isSender ? theme.primaryContent : theme.primary,
-                  },
-                ]}
-              />
-              <View style={styles.replyQuoteBody}>
-                <Text
-                  numberOfLines={1}
+              {replyTo && replyMeta && (
+                <TouchableOpacity
+                  activeOpacity={0.76}
+                  onPress={() => onPressReplyQuote?.(replyTo.messageId)}
+                  onLongPress={triggerLongPress}
+                  delayLongPress={320}
                   style={[
-                    styles.replyQuoteSender,
+                    styles.stickerReplyBox,
                     {
-                      color: isSender ? theme.primaryContent : theme.primary,
+                      backgroundColor: theme.isDark
+                        ? 'rgba(30,32,40,0.86)'
+                        : 'rgba(255,255,255,0.88)',
                     },
                   ]}
                 >
-                  {replySenderLabel}
-                </Text>
-                <View style={styles.replyQuotePreviewRow}>
-                  {replyMeta.kind === 'image' && (
-                    <ImageIcon
-                      size={12}
-                      color={isSender ? theme.primaryContent + 'cc' : theme.baseContentMuted}
-                    />
-                  )}
-                  {replyMeta.kind === 'voice' && (
-                    <Mic
-                      size={12}
-                      color={isSender ? theme.primaryContent + 'cc' : theme.baseContentMuted}
-                    />
-                  )}
-                  {replyMeta.kind === 'sticker' && (
-                    <Smile
-                      size={12}
-                      color={isSender ? theme.primaryContent + 'cc' : theme.baseContentMuted}
-                    />
-                  )}
-                  <Text
-                    numberOfLines={2}
-                    style={[
-                      styles.replyQuoteText,
-                      {
-                        color: isSender
-                          ? theme.primaryContent + 'd4'
-                          : theme.baseContentMuted,
-                      },
-                    ]}
-                  >
-                    {replyMeta.label}
-                  </Text>
-                </View>
-              </View>
-            </TouchableOpacity>
-          )}
+                  <View style={[styles.replyQuoteBar, { backgroundColor: theme.primary }]} />
+                  <View style={styles.replyQuoteBody}>
+                    <Text numberOfLines={1} style={[styles.replyQuoteSender, { color: theme.primary }]}>
+                      {replySenderLabel}
+                    </Text>
+                    <Text numberOfLines={1} style={[styles.replyQuoteText, { color: theme.baseContentMuted }]}>
+                      {replyMeta.label}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              )}
 
-          {/* Attached Image (cached permanently to memory & disk) */}
-          {message.image && (
-            <>
-              <TouchableOpacity
-                onPress={() => setImageModalVisible(true)}
-                onLongPress={triggerLongPress}
-                delayLongPress={320}
-                activeOpacity={0.9}
-                style={styles.imageContainer}
-              >
-                <Image
-                  source={{ uri: message.image }}
-                  style={[
-                    styles.messageImage,
-                    isSender && (isPending || isFailed) && styles.messageImageUploading,
-                  ]}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                  transition={120}
+              {resolvedStickerUri ? (
+                <TouchableOpacity
+                  activeOpacity={0.88}
+                  onPress={() => setStickerModalVisible(true)}
+                  onLongPress={triggerLongPress}
+                  delayLongPress={320}
+                  style={styles.stickerMediaWrap}
+                >
+                  <Image
+                    source={{ uri: resolvedStickerUri }}
+                    style={[
+                      styles.stickerImage,
+                      (message.stickerStatus === 'uploading' ||
+                        message.stickerStatus === 'downloading') &&
+                      styles.stickerTransferringImage,
+                    ]}
+                    contentFit="contain"
+                    cachePolicy="memory-disk"
+                  />
+
+                  {(message.stickerStatus === 'uploading' ||
+                    message.stickerStatus === 'downloading') && (
+                    <View style={styles.stickerOverlayCenter} pointerEvents="none">
+                      <StickerTransferRing
+                        mode={message.stickerStatus === 'uploading' ? 'upload' : 'download'}
+                        accentColor={theme.primary}
+                      />
+                    </View>
+                  )}
+                </TouchableOpacity>
+              ) : (
+                <StickerDownloadPlaceholder
+                  backgroundColor={theme.isDark ? theme.neutral : theme.base200}
+                  textColor={theme.baseContentMuted}
+                  accentColor={theme.primary}
                 />
-                {isSender && isPending && !isFailed && (
-                  <View style={styles.imageStatusBadge} pointerEvents="none">
-                    {message.status === 'sending' ? (
-                      <ActivityIndicator size="small" color="#ffffff" />
+              )}
+
+              {stickerModalVisible && (
+                <StickerPreviewModal
+                  visible={stickerModalVisible}
+                  onClose={() => setStickerModalVisible(false)}
+                  stickerHash={message.stickerHash}
+                  stickerUri={resolvedStickerUri}
+                  isAnimated={message.isAnimated}
+                />
+              )}
+
+              <View
+                style={[
+                  styles.stickerFooterPill,
+                  {
+                    backgroundColor: theme.isDark
+                      ? 'rgba(0,0,0,0.45)'
+                      : 'rgba(255,255,255,0.82)',
+                  },
+                ]}
+              >
+                <Text style={[styles.time, { color: theme.baseContentMuted }]}>
+                  {formattedTime}
+                </Text>
+                {isSender && (
+                  <View style={styles.receipt}>
+                    {message.stickerStatus === 'failed' ? (
+                      <AlertCircle size={12} color={theme.error} />
+                    ) : isPending || message.stickerStatus === 'queued' ? (
+                      <Clock size={11} color={theme.baseContentMuted} />
+                    ) : message.stickerStatus === 'uploading' ? (
+                      <ArrowUp size={12} color={theme.primary} />
+                    ) : message.read ? (
+                      <CheckCheck size={13} strokeWidth={2.5} color={theme.readReceipt} />
+                    ) : message.delivered ? (
+                      <CheckCheck size={13} color={theme.baseContentMuted} />
                     ) : (
-                      <Clock size={15} color="#ffffff" />
+                      <Check size={13} color={theme.baseContentMuted} />
                     )}
                   </View>
                 )}
-              </TouchableOpacity>
+              </View>
 
-              {imageModalVisible && (
-                <Modal visible={imageModalVisible} transparent statusBarTranslucent={true} animationType="fade">
-                  <View style={styles.fullImageModal}>
-                    <TouchableOpacity onPress={() => setImageModalVisible(false)} style={styles.closeBtn}>
-                      <X size={24} color="#ffffff" />
-                    </TouchableOpacity>
+              {isSender && message.stickerStatus === 'failed' && (
+                <TouchableOpacity
+                  onPress={() => onRetry?.(message)}
+                  activeOpacity={0.78}
+                  style={[
+                    styles.stickerRetryPill,
+                    {
+                      backgroundColor: theme.isDark
+                        ? 'rgba(239,68,68,0.2)'
+                        : 'rgba(239,68,68,0.12)',
+                    },
+                  ]}
+                >
+                  <RotateCcw size={11} color={theme.error} />
+                  <Text style={[styles.stickerRetryText, { color: theme.error }]}>
+                    Not sent · Tap to retry
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : message.isVoice ? (
+            <VoiceMessageBubble
+              message={message}
+              isSender={isSender}
+              peerId={isSender ? message.receiverId : message.senderId}
+              peerName={peerName}
+              onPressReplyQuote={onPressReplyQuote}
+              onLongPress={onLongPress ? triggerLongPress : undefined}
+            />
+          ) : message.callLog?.callType && message.callLog?.status ? (
+            (() => {
+              const cl = message.callLog;
+              const isVideoCall = cl.callType === 'video';
+              const isMissedOrFailed =
+                cl.status === 'missed' ||
+                cl.status === 'declined' ||
+                cl.status === 'no_answer' ||
+                cl.status === 'busy';
+              const isIncomingMissed =
+                !isSender && (cl.status === 'missed' || cl.status === 'no_answer');
+              const titleText = isIncomingMissed
+                ? isVideoCall
+                  ? 'Missed video call'
+                  : 'Missed call'
+                : isVideoCall
+                  ? 'Video call'
+                  : 'Voice call';
+              const subtitleText =
+                cl.status === 'completed'
+                  ? formatCallLogDuration(cl.durationSec)
+                  : cl.status === 'declined'
+                    ? 'Declined'
+                    : isSender
+                      ? 'No answer'
+                      : 'Tap to call back';
+
+              const iconColor = isMissedOrFailed
+                ? isSender || theme.isDark
+                  ? '#f87171'
+                  : '#dc2626'
+                : isSender
+                  ? theme.primaryContent
+                  : theme.baseContent;
+              const iconBadgeBg = isSender
+                ? 'rgba(255,255,255,0.16)'
+                : theme.isDark
+                  ? 'rgba(255,255,255,0.11)'
+                  : 'rgba(15,23,42,0.08)';
+              const innerCardBg = isSender
+                ? 'rgba(0,0,0,0.16)'
+                : theme.isDark
+                  ? 'rgba(255,255,255,0.05)'
+                  : 'rgba(15,23,42,0.045)';
+              const primaryTextColor = isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText;
+              const mutedTextColor = isSender ? theme.bubbleOutgoingText + 'bf' : theme.baseContentMuted;
+              const timeTextColor = isSender ? theme.bubbleOutgoingText + 'a6' : theme.baseContentMuted;
+
+              return (
+                <TouchableOpacity
+                  activeOpacity={0.78}
+                  onPress={() => onPressCallLog?.(isVideoCall ? 'video' : 'voice')}
+                  onLongPress={triggerLongPress}
+                  delayLongPress={320}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${titleText}, ${subtitleText}, ${formattedTime}. Tap to call back`}
+                  style={[
+                    styles.callLogBubble,
+                    { boxShadow: theme.shadowLevel1 },
+                    isSender
+                      ? [styles.senderBubble, { backgroundColor: theme.bubbleOutgoing }]
+                      : [
+                        styles.receiverBubble,
+                        { backgroundColor: theme.bubbleIncoming },
+                      ],
+                    groupedCornerStyle,
+                  ]}
+                >
+                  <View style={[styles.callLogInnerCard, { backgroundColor: innerCardBg }]}>
+                    <View style={[styles.callLogIconBadge, { backgroundColor: iconBadgeBg }]}>
+                      {isVideoCall ? (
+                        <Video size={18} color={iconColor} strokeWidth={2.2} />
+                      ) : isSender ? (
+                        <PhoneOutgoing size={18} color={iconColor} strokeWidth={2.2} />
+                      ) : (
+                        <PhoneIncoming size={18} color={iconColor} strokeWidth={2.2} />
+                      )}
+                    </View>
+                    <View style={styles.callLogBody}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.callLogTitle, { color: primaryTextColor }]}
+                      >
+                        {titleText}
+                      </Text>
+                      <View style={styles.callLogSubRow}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.callLogSubtitle, { color: mutedTextColor }]}
+                        >
+                          {subtitleText}
+                        </Text>
+                        <Text style={[styles.callLogTime, { color: timeTextColor }]}>
+                          {formattedTime}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                </TouchableOpacity>
+              );
+            })()
+          ) : (
+            <Pressable
+              onLongPress={triggerLongPress}
+              delayLongPress={320}
+              style={[
+                styles.bubble,
+                { boxShadow: theme.shadowLevel1 },
+                isSender
+                  ? [styles.senderBubble, { backgroundColor: theme.bubbleOutgoing }]
+                  : [
+                    styles.receiverBubble,
+                    { backgroundColor: theme.bubbleIncoming },
+                  ],
+                groupedCornerStyle,
+              ]}
+            >
+              {/* Quoted Reply Preview */}
+              {replyTo && replyMeta && (
+                <TouchableOpacity
+                  activeOpacity={0.76}
+                  onPress={() => onPressReplyQuote?.(replyTo.messageId)}
+                  onLongPress={triggerLongPress}
+                  delayLongPress={320}
+                  style={[
+                    styles.replyQuoteBox,
+                    {
+                      backgroundColor: isSender
+                        ? 'rgba(0,0,0,0.16)'
+                        : theme.isDark
+                          ? 'rgba(255,255,255,0.07)'
+                          : 'rgba(15,23,42,0.055)',
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.replyQuoteBar,
+                      {
+                        backgroundColor: isSender ? theme.bubbleOutgoingText : theme.primary,
+                      },
+                    ]}
+                  />
+                  <View style={styles.replyQuoteBody}>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.replyQuoteSender,
+                        {
+                          color: isSender ? theme.bubbleOutgoingText : theme.primary,
+                        },
+                      ]}
+                    >
+                      {replySenderLabel}
+                    </Text>
+                    <View style={styles.replyQuotePreviewRow}>
+                      {replyMeta.kind === 'image' && (
+                        <ImageIcon
+                          size={12}
+                          color={isSender ? theme.bubbleOutgoingText + 'cc' : theme.baseContentMuted}
+                        />
+                      )}
+                      {replyMeta.kind === 'voice' && (
+                        <Mic
+                          size={12}
+                          color={isSender ? theme.bubbleOutgoingText + 'cc' : theme.baseContentMuted}
+                        />
+                      )}
+                      {replyMeta.kind === 'sticker' && (
+                        <Smile
+                          size={12}
+                          color={isSender ? theme.bubbleOutgoingText + 'cc' : theme.baseContentMuted}
+                        />
+                      )}
+                      <Text
+                        numberOfLines={2}
+                        style={[
+                          styles.replyQuoteText,
+                          {
+                            color: isSender
+                              ? theme.bubbleOutgoingText + 'd4'
+                              : theme.baseContentMuted,
+                          },
+                        ]}
+                      >
+                        {replyMeta.label}
+                      </Text>
+                    </View>
+                  </View>
+                </TouchableOpacity>
+              )}
+
+              {/* Attached Image (cached permanently to memory & disk) */}
+              {message.image && (
+                <>
+                  <TouchableOpacity
+                    onPress={() => setImageModalVisible(true)}
+                    onLongPress={triggerLongPress}
+                    delayLongPress={320}
+                    activeOpacity={0.9}
+                    style={styles.imageContainer}
+                  >
                     <Image
                       source={{ uri: message.image }}
-                      style={styles.fullImage}
-                      contentFit="contain"
+                      style={[
+                        styles.messageImage,
+                        isSender && (isPending || isFailed) && styles.messageImageUploading,
+                      ]}
+                      contentFit="cover"
                       cachePolicy="memory-disk"
+                      transition={120}
                     />
-                  </View>
-                </Modal>
-              )}
-            </>
-          )}
+                    {isSender && isPending && !isFailed && (
+                      <View style={styles.imageStatusBadge} pointerEvents="none">
+                        {message.status === 'sending' ? (
+                          <ActivityIndicator size="small" color="#ffffff" />
+                        ) : (
+                          <Clock size={15} color="#ffffff" />
+                        )}
+                      </View>
+                    )}
+                  </TouchableOpacity>
 
-          {/* Message Text + Timestamp & Read Receipt */}
-          {isInlineMeta ? (
-            <View style={styles.inlineTextRow}>
-              <Text
-                style={[
-                  styles.text,
-                  { color: isSender ? theme.primaryContent : theme.baseContent },
-                ]}
-              >
-                {message.text}
-              </Text>
-              <View style={styles.inlineMeta}>
-                <Text
-                  style={[
-                    styles.time,
-                    { color: isSender ? theme.primaryContent + '99' : theme.baseContentMuted },
-                  ]}
-                >
-                  {formattedTime}
-                </Text>
-                {isSender && renderReceiptIcon()}
-              </View>
-            </View>
-          ) : (
-            <>
-              {Boolean(message.text) && (
-                <Text
-                  style={[
-                    styles.text,
-                    { color: isSender ? theme.primaryContent : theme.baseContent },
-                  ]}
-                >
-                  {message.text}
-                </Text>
+                  {imageModalVisible && (
+                    <Modal visible={imageModalVisible} transparent statusBarTranslucent={true} animationType="fade">
+                      <View style={styles.fullImageModal}>
+                        <TouchableOpacity onPress={() => setImageModalVisible(false)} style={styles.closeBtn}>
+                          <X size={24} color="#ffffff" />
+                        </TouchableOpacity>
+                        <Image
+                          source={{ uri: message.image }}
+                          style={styles.fullImage}
+                          contentFit="contain"
+                          cachePolicy="memory-disk"
+                        />
+                      </View>
+                    </Modal>
+                  )}
+                </>
               )}
 
-              {/* Timestamp & Read Receipt */}
-              <View style={styles.footer}>
-                {message.isEdited && (
+              {/* Message Text + Timestamp & Read Receipt */}
+              {isInlineMeta ? (
+                <View style={styles.inlineTextRow}>
                   <Text
                     style={[
-                      styles.editedLabel,
-                      { color: isSender ? theme.primaryContent + '88' : theme.baseContentMuted },
+                      styles.text,
+                      { color: isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText },
                     ]}
                   >
-                    edited
+                    {message.text}
                   </Text>
-                )}
-                <Text
-                  style={[
-                    styles.time,
-                    { color: isSender ? theme.primaryContent + '99' : theme.baseContentMuted },
-                  ]}
+                  <View style={styles.inlineMeta}>
+                    <Text
+                      style={[
+                        styles.time,
+                        { color: isSender ? theme.bubbleOutgoingText + '99' : theme.baseContentMuted },
+                      ]}
+                    >
+                      {formattedTime}
+                    </Text>
+                    {isSender && renderReceiptIcon()}
+                  </View>
+                </View>
+              ) : (
+                <>
+                  {Boolean(message.text) && (
+                    <Text
+                      style={[
+                        styles.text,
+                        emojiSizeStyle,
+                        { color: isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText },
+                      ]}
+                    >
+                      {message.text}
+                    </Text>
+                  )}
+
+                  {/* Timestamp & Read Receipt */}
+                  <View style={styles.footer}>
+                    {message.isEdited && (
+                      <Text
+                        style={[
+                          styles.editedLabel,
+                          { color: isSender ? theme.bubbleOutgoingText + '88' : theme.baseContentMuted },
+                        ]}
+                      >
+                        edited
+                      </Text>
+                    )}
+                    <Text
+                      style={[
+                        styles.time,
+                        { color: isSender ? theme.bubbleOutgoingText + '99' : theme.baseContentMuted },
+                      ]}
+                    >
+                      {formattedTime}
+                    </Text>
+
+                    {isSender && renderReceiptIcon()}
+                  </View>
+                </>
+              )}
+
+              {isSender && isFailed && (
+                <TouchableOpacity
+                  onPress={() => onRetry?.(message)}
+                  activeOpacity={0.78}
+                  style={styles.failedRetryBar}
                 >
-                  {formattedTime}
-                </Text>
-
-                {isSender && renderReceiptIcon()}
-              </View>
-            </>
+                  <RotateCcw size={12} color="#fde047" />
+                  <Text style={styles.failedRetryText} numberOfLines={1}>
+                    Not sent · Tap to retry
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </Pressable>
           )}
-
-          {isSender && isFailed && (
-            <TouchableOpacity
-              onPress={() => onRetry?.(message)}
-              activeOpacity={0.78}
-              style={styles.failedRetryBar}
-            >
-              <RotateCcw size={12} color="#fde047" />
-              <Text style={styles.failedRetryText} numberOfLines={1}>
-                Not sent · Tap to retry
-              </Text>
-            </TouchableOpacity>
-          )}
-        </Pressable>
-        )}
         </Animated.View>
       </View>
     );
@@ -1213,22 +1237,22 @@ const styles = StyleSheet.create({
   },
   bubble: {
     maxWidth: '82%',
-    borderRadius: 18,
-    paddingHorizontal: 12,
-    paddingVertical: 7.5,
+    borderRadius: 21,
+    paddingHorizontal: 15,
+    paddingVertical: 10,
   },
   bubbleLightElevation: {
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.05,
-    shadowRadius: 2,
+    shadowRadius: 6,
     elevation: 1,
   },
   senderBubble: {
-    borderBottomRightRadius: 4,
+    borderBottomRightRadius: 5,
   },
   receiverBubble: {
-    borderBottomLeftRadius: 4,
+    borderBottomLeftRadius: 5,
   },
   inlineTextRow: {
     flexDirection: 'row',
@@ -1274,8 +1298,20 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   text: {
-    fontSize: 15,
-    lineHeight: 21,
+    fontSize: 16,
+    lineHeight: 22.5,
+  },
+  emojiXL: {
+    fontSize: 42,
+    lineHeight: 50,
+  },
+  emojiLG: {
+    fontSize: 34,
+    lineHeight: 42,
+  },
+  emojiMD: {
+    fontSize: 26,
+    lineHeight: 34,
   },
   editedLabel: {
     fontSize: 10,

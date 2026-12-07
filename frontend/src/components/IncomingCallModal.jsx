@@ -45,46 +45,48 @@ const IncomingCallModal = () => {
         draggable={!protectScreenshots}
         className="absolute inset-0 w-full h-full object-cover"
       />
-      <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px]" />
+      <div className="absolute inset-0 bg-[#0B0D12]/60 backdrop-blur-[2px]" />
 
-      {/* Centered Top Call Header */}
+      {/* Centered Frosted Liquid Glass Header */}
       <div className="relative z-10 flex flex-col items-center text-center pt-16 sm:pt-20 px-6">
-        <span className="text-sm sm:text-base font-medium text-white/80 tracking-wide">
-          {isVoice ? "Chatter Audio..." : "Chatter Video..."}
+        <span className="inline-flex items-center px-3.5 py-1.5 rounded-full bg-[#101319]/65 backdrop-blur-xl border border-white/15 text-xs sm:text-sm font-semibold text-white/90 tracking-wide shadow-lg">
+          {isVoice ? "Incoming Audio Call" : "Incoming Video Call"}
         </span>
-        <h2 className="text-3xl sm:text-4xl font-bold tracking-tight mt-2 drop-shadow-md">
+        <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight mt-3 drop-shadow-md">
           {callerName}
         </h2>
       </div>
 
-      {/* Bottom Action Buttons (Zero extra box / no message button) */}
-      <div className="relative z-10 flex items-center justify-center gap-16 sm:gap-24 pb-16 sm:pb-20 px-6">
-        <div className="flex flex-col items-center gap-2.5">
-          <button
-            type="button"
-            onClick={rejectCall}
-            className="size-16 sm:size-[72px] rounded-full bg-[#ff3b30] hover:brightness-110 active:scale-95 text-white flex items-center justify-center shadow-2xl transition-transform"
-            aria-label="Decline call"
-          >
-            <PhoneOff className="size-7 sm:size-8" />
-          </button>
-          <span className="text-sm font-medium text-white/90">Decline</span>
-        </div>
+      {/* Bottom Liquid Glass Console */}
+      <div className="relative z-10 flex justify-center pb-10 sm:pb-14 px-5">
+        <div className="w-full max-w-[340px] rounded-[34px] bg-[#101319]/75 backdrop-blur-2xl border border-white/15 px-8 py-5 flex items-center justify-between shadow-[0_12px_36px_rgba(0,0,0,0.45)]">
+          <div className="flex flex-col items-center gap-2.5">
+            <button
+              type="button"
+              onClick={rejectCall}
+              className="size-16 sm:size-[68px] rounded-full bg-[#FF3B30] hover:brightness-110 active:scale-90 text-white border border-white/20 flex items-center justify-center shadow-xl transition-transform"
+              aria-label="Decline call"
+            >
+              <PhoneOff className="size-7" />
+            </button>
+            <span className="text-xs sm:text-sm font-semibold text-white/90">Decline</span>
+          </div>
 
-        <div className="flex flex-col items-center gap-2.5">
-          <button
-            type="button"
-            onClick={answerCall}
-            className="size-16 sm:size-[72px] rounded-full bg-[#34c759] hover:brightness-110 active:scale-95 text-white flex items-center justify-center shadow-2xl transition-transform animate-pulse"
-            aria-label="Accept call"
-          >
-            {isVoice ? (
-              <Phone className="size-7 sm:size-8" />
-            ) : (
-              <Video className="size-7 sm:size-8" />
-            )}
-          </button>
-          <span className="text-sm font-medium text-white/90">Accept</span>
+          <div className="flex flex-col items-center gap-2.5">
+            <button
+              type="button"
+              onClick={answerCall}
+              className="size-16 sm:size-[68px] rounded-full bg-[#22C55E] hover:brightness-110 active:scale-90 text-white border border-white/20 flex items-center justify-center shadow-xl transition-transform animate-pulse"
+              aria-label="Accept call"
+            >
+              {isVoice ? (
+                <Phone className="size-7" />
+              ) : (
+                <Video className="size-7" />
+              )}
+            </button>
+            <span className="text-xs sm:text-sm font-semibold text-white/90">Accept</span>
+          </div>
         </div>
       </div>
     </div>

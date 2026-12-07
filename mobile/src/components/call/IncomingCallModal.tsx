@@ -1,70 +1,120 @@
-import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Phone, PhoneOff, Video } from 'lucide-react-native';
 import { useCallStore } from '../../store/useCallStore';
+import { SpringPressable } from '../ui/LiquidPrimitives';
 import { CallFullScreenBackdrop } from './CallFullScreenBackdrop';
 
-export const IncomingCallModal = () => {
-  const {
-    receivingCall,
-    callerName,
-    callerAvatar,
-    callType,
-    callAccepted,
-    answerCall,
-    rejectCall,
-  } = useCallStore();
+export const IncomingCallModal = React.memo(function IncomingCallModal() {
+  const insets = useSafeAreaInsets();
+  const receivingCall = useCallStore((s) => s.receivingCall);
+  const callerName = useCallStore((s) => s.callerName);
+  const callerAvatar = useCallStore((s) => s.callerAvatar);
+  const callType = useCallStore((s) => s.callType);
+  const callAccepted = useCallStore((s) => s.callAccepted);
+  const answerCall = useCallStore((s) => s.answerCall);
+  const rejectCall = useCallStore((s) => s.rejectCall);
 
-  if (!receivingCall || callAccepted) return null;
+  const ringAnim = useRef(new Animated.Value(0)).current;
+  const visible = Boolean(receivingCall && !callAccepted);
+
+  useEffect(() => {
+    if (!visible) return;
+    ringAnim.setValue(0);
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(ringAnim, {
+          toValue: 1,
+          duration: 1200,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.delay(250),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [visible, ringAnim]);
+
+  if (!visible) return null;
 
   const isVoice = callType === 'voice';
+  const ringScale = ringAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 1.38],
+  });
+  const ringOpacity = ringAnim.interpolate({
+    inputRange: [0, 0.25, 1],
+    outputRange: [0, 0.45, 0],
+  });
 
   return (
     <View style={styles.overlay}>
       <StatusBar style="light" />
 
-      {/* Full-screen darkened caller portrait + centered name header */}
+      {/* Full-screen obsidian portrait backdrop + Liquid Glass caller header */}
       <CallFullScreenBackdrop
         avatarUri={callerAvatar}
         name={callerName || 'Incoming Caller'}
-        subtitle={isVoice ? 'Chatter Audio...' : 'Chatter Video...'}
+        subtitle={isVoice ? 'Incoming Audio Call' : 'Incoming Video Call'}
         showPhoto={true}
       />
 
-      {/* Bottom Decline / Accept circular buttons directly over darkened portrait */}
-      <View style={styles.bottomArea}>
-        <View style={styles.primaryRow}>
-          <View style={styles.actionCol}>
-            <TouchableOpacity
-              onPress={() => rejectCall()}
-              style={[styles.primaryBtn, styles.declineBtn]}
-              activeOpacity={0.85}
-            >
-              <PhoneOff size={28} color="#ffffff" />
-            </TouchableOpacity>
-            <Text style={styles.primaryLabel}>Decline</Text>
-          </View>
+      {/* Frosted Liquid Glass Decline / Accept Dock */}
+      <View style={[styles.bottomArea, { paddingBottom: Math.max(insets.bottom, 18) + 22 }]}>
+        <View style={styles.glassConsole}>
+          <View style={styles.primaryRow}>
+            <View style={styles.actionCol}>
+              <SpringPressable
+                onPress={() => rejectCall()}
+                scaleTo={0.9}
+                haptic="medium"
+                accessibilityRole="button"
+                accessibilityLabel="Decline call"
+                style={[styles.primaryBtn, styles.declineBtn]}
+              >
+                <PhoneOff size={27} color="#ffffff" strokeWidth={2.2} />
+              </SpringPressable>
+              <Text style={styles.primaryLabel}>Decline</Text>
+            </View>
 
-          <View style={styles.actionCol}>
-            <TouchableOpacity
-              onPress={answerCall}
-              style={[styles.primaryBtn, styles.acceptBtn]}
-              activeOpacity={0.85}
-            >
-              {isVoice ? (
-                <Phone size={28} color="#ffffff" />
-              ) : (
-                <Video size={28} color="#ffffff" />
-              )}
-            </TouchableOpacity>
-            <Text style={styles.primaryLabel}>Accept</Text>
+            <View style={styles.actionCol}>
+              <View style={styles.acceptWrap}>
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.acceptPulseRing,
+                    {
+                      opacity: ringOpacity,
+                      transform: [{ scale: ringScale }],
+                    },
+                  ]}
+                />
+                <SpringPressable
+                  onPress={answerCall}
+                  scaleTo={0.9}
+                  haptic="success"
+                  accessibilityRole="button"
+                  accessibilityLabel="Accept call"
+                  style={[styles.primaryBtn, styles.acceptBtn]}
+                >
+                  {isVoice ? (
+                    <Phone size={27} color="#ffffff" strokeWidth={2.2} />
+                  ) : (
+                    <Video size={27} color="#ffffff" strokeWidth={2.2} />
+                  )}
+                </SpringPressable>
+              </View>
+              <Text style={styles.primaryLabel}>Accept</Text>
+            </View>
           </View>
         </View>
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   overlay: {
@@ -74,13 +124,24 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     zIndex: 1000,
-    backgroundColor: '#111827',
+    backgroundColor: '#0B0D12',
     justifyContent: 'flex-end',
   },
   bottomArea: {
     zIndex: 20,
-    paddingHorizontal: 46,
-    paddingBottom: 56,
+    paddingHorizontal: 22,
+    alignItems: 'center',
+  },
+  glassConsole: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: 34,
+    paddingHorizontal: 32,
+    paddingVertical: 22,
+    backgroundColor: 'rgba(16, 19, 25, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    boxShadow: '0 10px 30px rgba(0, 0, 0, 0.42)',
   },
   primaryRow: {
     flexDirection: 'row',
@@ -90,32 +151,39 @@ const styles = StyleSheet.create({
   actionCol: {
     alignItems: 'center',
     gap: 10,
-    width: 78,
+    width: 80,
   },
-  primaryBtn: {
+  acceptWrap: {
+    position: 'relative',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  acceptPulseRing: {
+    position: 'absolute',
     width: 70,
     height: 70,
     borderRadius: 35,
+    backgroundColor: '#22C55E',
+  },
+  primaryBtn: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
     justifyContent: 'center',
     alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.35,
-    shadowRadius: 10,
-    elevation: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
   },
   declineBtn: {
-    backgroundColor: '#ff3b30',
+    backgroundColor: '#FF3B30',
   },
   acceptBtn: {
-    backgroundColor: '#34c759',
+    backgroundColor: '#22C55E',
   },
   primaryLabel: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '500',
-    textShadowColor: 'rgba(0, 0, 0, 0.45)',
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 3,
+    color: 'rgba(255, 255, 255, 0.94)',
+    fontSize: 13.5,
+    fontWeight: '600',
+    letterSpacing: 0.1,
   },
 });

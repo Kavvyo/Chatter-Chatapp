@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import { ChevronLeft, EllipsisVertical, Phone, Video } from "lucide-react";
+import { ChevronLeft } from "lucide-react";
 import { useAuthStore } from "../store/useAuthStore";
 import { useChatStore } from "../store/useChatStore";
 import { useCallStore } from "../store/useCallStore";
@@ -73,13 +73,13 @@ const ChatHeader = () => {
   const disappearLabel = formatDisappearShort(disappearMs);
 
   return (
-    <div className="relative z-30 px-3.5 py-2.5 border-b border-base-300/60 bg-base-100/95 backdrop-blur-sm max-sm:fixed max-sm:top-0 max-sm:left-0 max-sm:right-0 max-sm:z-40">
+    <div className="glass-bar relative z-30 px-3.5 py-2.5 max-sm:fixed max-sm:top-0 max-sm:left-0 max-sm:right-0 max-sm:z-40">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={() => setSelectedUser(null)}
-            className="hidden max-sm:flex size-8 rounded-full items-center justify-center hover:bg-base-200 transition-colors"
+            className="hidden max-sm:flex size-8 rounded-[11px] items-center justify-center hover:bg-base-200/80 liquid-press"
             aria-label="Back to chats"
           >
             <ChevronLeft className="size-5" />
@@ -87,7 +87,7 @@ const ChatHeader = () => {
 
           {/* Avatar */}
           <div className="relative shrink-0">
-            <div className="size-10 rounded-full overflow-hidden ring-1 ring-base-300/80 bg-base-200">
+            <div className="size-10 rounded-[13px] overflow-hidden ring-1 ring-base-content/10 bg-base-200">
               <img
                 src={selectedUser.profilePic || "/avatar.png"}
                 alt={selectedUser.fullName}
@@ -106,12 +106,8 @@ const ChatHeader = () => {
             </h3>
             <p
               className={`text-xs leading-tight mt-0.5 truncate ${
-                !isSocketConnected
-                  ? "text-warning font-medium"
-                  : isTyping
-                  ? "text-primary font-medium"
-                  : isOnline
-                  ? "text-emerald-500 font-medium"
+                isTyping || isOnline
+                  ? "text-base-content/65 font-medium"
                   : "text-base-content/55"
               }`}
             >
@@ -129,36 +125,45 @@ const ChatHeader = () => {
           </div>
         </div>
 
-        {/* Circular Soft Action Pills aligned with Mobile */}
-        <div className="flex gap-1.5 items-center shrink-0">
+        {/* Clean optically balanced action buttons */}
+        <div className="flex gap-1 items-center shrink-0">
           <button
             type="button"
             onClick={() => callUser(selectedUser, "voice")}
-            className="size-9 rounded-full bg-base-200/85 hover:bg-base-300/80 text-base-content/85 hover:text-primary flex items-center justify-center transition-colors"
+            className="size-9 rounded-full hover:bg-base-200/70 text-base-content/90 hover:text-base-content flex items-center justify-center transition-colors"
             title="Voice call"
             aria-label="Voice call"
           >
-            <Phone className="size-[17px]" />
+            <svg viewBox="0 0 24 24" className="size-[19px] fill-current" aria-hidden="true">
+              <path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2Z" />
+            </svg>
           </button>
 
           <button
             type="button"
             onClick={() => callUser(selectedUser, "video")}
-            className="size-9 rounded-full bg-base-200/85 hover:bg-base-300/80 text-base-content/85 hover:text-primary flex items-center justify-center transition-colors"
+            className="size-9 rounded-full hover:bg-base-200/70 text-base-content/90 hover:text-base-content flex items-center justify-center transition-colors"
             title="Video call"
             aria-label="Video call"
           >
-            <Video className="size-[18px]" />
+            <svg viewBox="0 0 24 24" className="size-[22px] fill-current" aria-hidden="true">
+              <rect x="2" y="5.5" width="14" height="13" rx="3.4" />
+              <path d="M17.3 9.95L21.05 7.45C21.78 6.96 22.75 7.48 22.75 8.36V15.64C22.75 16.52 21.78 17.04 21.05 16.55L17.3 14.05V9.95Z" />
+            </svg>
           </button>
 
           <div ref={menuRef} className="relative">
             <button
               type="button"
               onClick={() => setMenuOpen((prev) => !prev)}
-              className="size-9 rounded-full bg-base-200/85 hover:bg-base-300/80 text-base-content/85 hover:text-primary flex items-center justify-center transition-colors"
+              className="size-9 rounded-full hover:bg-base-200/70 text-base-content/90 hover:text-base-content flex items-center justify-center transition-colors"
               aria-label="More options"
             >
-              <EllipsisVertical className="size-[17px]" />
+              <svg viewBox="0 0 24 24" className="size-[19px] fill-current" aria-hidden="true">
+                <circle cx="12" cy="5.5" r="1.85" />
+                <circle cx="12" cy="12" r="1.85" />
+                <circle cx="12" cy="18.5" r="1.85" />
+              </svg>
             </button>
 
             {menuOpen && (

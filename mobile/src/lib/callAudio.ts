@@ -13,6 +13,8 @@ interface NativeCallAudioModule {
   stopRinging(): boolean;
   playReconnectTone(): boolean;
   stopReconnectTone(): boolean;
+  performHaptic?(style: string): boolean;
+  setNavigationBarAppearance?(navColorHex: string, isDark: boolean): boolean;
   setScreenshotProtection(enabled: boolean): boolean;
   canAuthenticateBiometrics(): boolean;
   authenticateBiometricsAsync(title: string, subtitle: string): Promise<boolean>;
@@ -173,6 +175,32 @@ export function playNativeReconnectTone() {
 export function stopNativeReconnectTone() {
   try {
     CallAudioNative?.stopReconnectTone?.();
+  } catch {
+    // Safe fallback
+  }
+}
+
+export type HapticStyle = 'light' | 'medium' | 'selection' | 'success';
+
+/**
+ * Triggers a zero-bloat native OS tactile haptic pulse via CallAudioModule.
+ * Silently no-ops on older builds or unsupported environments.
+ */
+export function triggerHaptic(style: HapticStyle = 'light') {
+  try {
+    if (Platform.OS === 'android') {
+      CallAudioNative?.performHaptic?.(style);
+    }
+  } catch {
+    // Safe fallback
+  }
+}
+
+export function setAndroidNavigationBarAppearance(navColorHex: string, isDark: boolean) {
+  try {
+    if (Platform.OS === 'android') {
+      CallAudioNative?.setNavigationBarAppearance?.(navColorHex, isDark);
+    }
   } catch {
     // Safe fallback
   }

@@ -99,17 +99,13 @@ export const VoiceMessageBubble = React.memo<VoiceMessageBubbleProps>(({
   const isFailed = message.voiceStatus === 'failed';
   const showRetryBanner = isSender && (isExpired || isFailed);
 
-  const bubbleBg = isSender
-    ? theme.primary
-    : theme.isDark
-    ? theme.neutral
-    : theme.base200;
-  const fgColor = isSender ? theme.primaryContent : theme.baseContent;
-  const mutedFg = isSender ? theme.primaryContent + '99' : theme.baseContentMuted;
+  const bubbleBg = isSender ? theme.bubbleOutgoing : theme.bubbleIncoming;
+  const fgColor = isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText;
+  const mutedFg = isSender ? theme.bubbleOutgoingText + '99' : theme.baseContentMuted;
   const playBtnBg = isSender ? 'rgba(255,255,255,0.22)' : theme.primary + '1f';
-  const playBtnIconColor = isSender ? theme.primaryContent : theme.primary;
-  const activeBarColor = isSender ? theme.primaryContent : theme.primary;
-  const idleBarColor = isSender ? theme.primaryContent + '52' : theme.baseContentMuted + '55';
+  const playBtnIconColor = isSender ? theme.bubbleOutgoingText : theme.primary;
+  const activeBarColor = isSender ? theme.bubbleOutgoingText : theme.primary;
+  const idleBarColor = isSender ? theme.bubbleOutgoingText + '52' : theme.baseContentMuted + '55';
 
   const handlePressPlay = () => {
     if (!fileAvailable) {
@@ -221,7 +217,7 @@ export const VoiceMessageBubble = React.memo<VoiceMessageBubbleProps>(({
       style={[
         styles.bubble,
         isSender ? styles.senderBubble : styles.receiverBubble,
-        { backgroundColor: bubbleBg },
+        { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
       ]}
     >
       {replyTo && (
@@ -353,7 +349,7 @@ export const VoiceMessageBubble = React.memo<VoiceMessageBubbleProps>(({
                   ) : isUploading || isQueued ? (
                     <Clock size={11} color={mutedFg} />
                   ) : message.read ? (
-                    <CheckCheck size={13} color="#38bdf8" />
+                    <CheckCheck size={13.5} strokeWidth={2.5} color={theme.readReceiptBubble} />
                   ) : message.delivered ? (
                     <CheckCheck size={13} color={mutedFg} />
                   ) : (

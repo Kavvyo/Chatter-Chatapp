@@ -23,7 +23,7 @@ const App = () => {
   const checkAuth = useAuthStore((s) => s.checkAuth);
   const isCheckingAuth = useAuthStore((s) => s.isCheckingAuth);
   const socket = useAuthStore((s) => s.socket);
-  const theme = useThemeStore((s) => s.theme);
+  const theme = useThemeStore((s) => s.resolvedTheme || s.theme);
   const initializeSocketListeners = useCallStore((s) => s.initializeSocketListeners);
   const uninitializeSocketListeners = useCallStore((s) => s.uninitializeSocketListeners);
   const callActive = useCallStore((s) => s.callActive);

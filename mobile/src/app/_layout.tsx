@@ -20,7 +20,11 @@ import { useStickerStore } from '../store/useStickerStore';
 import { usePrivacyStore } from '../store/usePrivacyStore';
 import { useNotesStore } from '../store/useNotesStore';
 import { useToastStore } from '../store/useToastStore';
-import { getActiveAppPreset, setScreenshotProtection } from '../lib/callAudio';
+import {
+  getActiveAppPreset,
+  setAndroidNavigationBarAppearance,
+  setScreenshotProtection,
+} from '../lib/callAudio';
 import { setupCallNotificationListeners } from '../lib/notifications';
 import {
   consumePendingAutoClearBefore,
@@ -460,11 +464,14 @@ export default function RootLayout() {
     return () => clearInterval(timer);
   }, [authUser?._id]);
 
-  // Synchronize native Android window background with DaisyUI theme (or Notes disguise)
+  // Synchronize native Android window & gesture navigation bar background with theme (or Notes disguise)
   useEffect(() => {
     if (Platform.OS === 'android') {
+      const targetBg = showNotesDisguise ? '#ffffff' : theme.base100;
+      const targetDark = showNotesDisguise ? false : theme.isDark;
       try {
-        SystemUI.setBackgroundColorAsync(showNotesDisguise ? '#ffffff' : theme.base100).catch(() => {});
+        SystemUI.setBackgroundColorAsync(targetBg).catch(() => {});
+        setAndroidNavigationBarAppearance(targetBg, targetDark);
       } catch {
         // Safe fallback
       }

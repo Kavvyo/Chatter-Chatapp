@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
-import { ArrowLeft, Phone, Video, EllipsisVertical, Lock } from 'lucide-react-native';
+import { View, Text, StyleSheet } from 'react-native';
+import Svg, { Circle, Path, Rect } from 'react-native-svg';
+import { Lock } from 'lucide-react-native';
 import { useRouter } from 'expo-router';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useChatStore } from '../../store/useChatStore';
@@ -8,9 +9,50 @@ import { useCallStore } from '../../store/useCallStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import Avatar from '../ui/Avatar';
+import { SpringPressable, type BlurTargetRef } from '../ui/LiquidPrimitives';
+
+const BackIcon = ({ color }: { color: string }) => (
+  <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M19 12H5.5M11.5 18l-6-6 6-6"
+      stroke={color}
+      strokeWidth={2.25}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+);
+
+const VideoCallIcon = ({ color }: { color: string }) => (
+  <Svg width={25} height={25} viewBox="0 0 24 24" fill="none">
+    <Rect x={2} y={5.5} width={14} height={13} rx={3.4} fill={color} />
+    <Path
+      d="M17.3 9.95L21.05 7.45C21.78 6.96 22.75 7.48 22.75 8.36V15.64C22.75 16.52 21.78 17.04 21.05 16.55L17.3 14.05V9.95Z"
+      fill={color}
+    />
+  </Svg>
+);
+
+const VoiceCallIcon = ({ color }: { color: string }) => (
+  <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2Z"
+      fill={color}
+    />
+  </Svg>
+);
+
+const MoreDotsIcon = ({ color }: { color: string }) => (
+  <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+    <Circle cx={12} cy={5.5} r={1.85} fill={color} />
+    <Circle cx={12} cy={12} r={1.85} fill={color} />
+    <Circle cx={12} cy={18.5} r={1.85} fill={color} />
+  </Svg>
+);
 
 interface ChatHeaderProps {
   onMenuPress?: () => void;
+  blurTarget?: BlurTargetRef;
 }
 
 function formatLastSeen(iso?: string | null): string {
@@ -26,7 +68,7 @@ function formatLastSeen(iso?: string | null): string {
   return `Last seen ${new Date(ts).toLocaleDateString()}`;
 }
 
-export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
+export const ChatHeader: React.FC<ChatHeaderProps> = React.memo(({ onMenuPress, blurTarget }) => {
   const router = useRouter();
   const selectedUser = useChatStore((s) => s.selectedUser);
   const isTyping = useChatStore((s) => s.isTyping);
@@ -68,26 +110,35 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
     ? 'Connecting...'
     : formatLastSeen(lastSeenIso);
   const disappearSuffix = activeDisappearMs > 0 ? ` • ${Math.round(activeDisappearMs / 3600000)}h` : '';
-  const dividerColor = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.07)';
 
   return (
-    <View style={[styles.header, { backgroundColor: theme.base100, borderBottomColor: dividerColor }]}>
+    <View
+      style={[
+        styles.headerWrap,
+        {
+          backgroundColor: theme.cardSurface,
+          borderBottomColor: theme.hairline,
+        },
+      ]}
+    >
+      <View style={styles.header}>
       <View style={styles.left}>
-        <TouchableOpacity
+        <SpringPressable
           onPress={() => router.back()}
           style={styles.backBtn}
-          activeOpacity={0.6}
+          scaleTo={0.9}
+          haptic="light"
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 6 }}
           accessibilityRole="button"
           accessibilityLabel="Back to chats"
         >
-          <ArrowLeft size={22} color={theme.baseContent} strokeWidth={2.1} />
-        </TouchableOpacity>
+          <BackIcon color={theme.baseContent} />
+        </SpringPressable>
 
         {/* Avatar + Online indicator */}
         <Avatar
           uri={selectedUser?.profilePic}
-          size={38}
+          size={40}
           showOnline={true}
           isOnline={isOnline}
         />
@@ -107,13 +158,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
             style={[
               styles.status,
               {
-                color: showConnectingStatus && !isSocketConnected
-                  ? theme.baseContentMuted
-                  : isTyping
-                  ? theme.primary
-                  : isOnline
-                  ? '#10b981'
-                  : theme.baseContentMuted,
+                color: theme.baseContentMuted,
               },
             ]}
           >
@@ -132,71 +177,77 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({ onMenuPress }) => {
         </View>
       </View>
 
-      {/* Action Buttons: Video Call, Voice Call, Menu (borderless WhatsApp-style 48dp hit targets) */}
+      {/* Action Buttons: Video Call, Voice Call, Menu */}
       {selectedUser && (
         <View style={styles.actions}>
-          <TouchableOpacity
+          <SpringPressable
             onPress={() => callUser(selectedUser, 'video')}
             style={styles.actionBtn}
-            activeOpacity={0.6}
+            scaleTo={0.9}
+            haptic="light"
             hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
             accessibilityRole="button"
             accessibilityLabel="Video call"
           >
-            <Video size={21} color={theme.baseContent} strokeWidth={1.9} />
-          </TouchableOpacity>
+            <VideoCallIcon color={theme.baseContent} />
+          </SpringPressable>
 
-          <TouchableOpacity
+          <SpringPressable
             onPress={() => callUser(selectedUser, 'voice')}
             style={styles.actionBtn}
-            activeOpacity={0.6}
+            scaleTo={0.9}
+            haptic="light"
             hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
             accessibilityRole="button"
             accessibilityLabel="Voice call"
           >
-            <Phone size={19.5} color={theme.baseContent} strokeWidth={1.9} />
-          </TouchableOpacity>
+            <VoiceCallIcon color={theme.baseContent} />
+          </SpringPressable>
 
           {onMenuPress && (
-            <TouchableOpacity
+            <SpringPressable
               onPress={onMenuPress}
-              style={styles.actionBtn}
-              activeOpacity={0.6}
+              style={styles.moreBtn}
+              scaleTo={0.9}
+              haptic="light"
               hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
               accessibilityRole="button"
               accessibilityLabel="Chat options"
             >
-              <EllipsisVertical size={20} color={theme.baseContent} strokeWidth={2} />
-            </TouchableOpacity>
+              <MoreDotsIcon color={theme.baseContent} />
+            </SpringPressable>
           )}
         </View>
       )}
+      </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
+  headerWrap: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    zIndex: 10,
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingLeft: 6,
-    paddingRight: 6,
-    paddingVertical: 8,
-    minHeight: 58,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    minHeight: 60,
   },
   left: {
     flexDirection: 'row',
     alignItems: 'center',
     flex: 1,
-    gap: 8,
+    gap: 9,
     minWidth: 0,
   },
   backBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -224,12 +275,19 @@ const styles = StyleSheet.create({
   actions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
+    gap: 4,
   },
   actionBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  moreBtn: {
+    width: 32,
+    height: 38,
+    borderRadius: 16,
     justifyContent: 'center',
     alignItems: 'center',
   },

@@ -1537,7 +1537,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (hasCachedData && cached) {
         const maxSeq = getMaxSeqCursor(cached);
         const cursor = getDeltaCursor(cached, myId);
-        const lastSyncAt = lastSyncAtByPeer.get(peerId);
+        let effectiveUpdatedAfter = lastSyncAtByPeer.get(peerId);
+        if (!effectiveUpdatedAfter && myId) {
+          const earliestPendingReceipt = cached
+            .slice(-50)
+            .find(
+              (m) =>
+                !m._id.startsWith('temp_') &&
+                !m.localOnly &&
+                m.senderId === myId &&
+                (!m.delivered || !m.read)
+            );
+          if (earliestPendingReceipt?.createdAt) {
+            const ts = new Date(earliestPendingReceipt.createdAt).getTime();
+            if (!Number.isNaN(ts)) {
+              effectiveUpdatedAfter = new Date(Math.max(0, ts - 60_000)).toISOString();
+            }
+          }
+        }
         const res = await axiosInstance.get(`/messages/${peerId}`, {
           params: {
             ...(maxSeq > 0
@@ -1545,7 +1562,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               : cursor
               ? { after: cursor }
               : { limit: INITIAL_PAGE_LIMIT }),
-            ...(lastSyncAt ? { updatedAfter: lastSyncAt } : {}),
+            ...(effectiveUpdatedAfter ? { updatedAfter: effectiveUpdatedAfter } : {}),
             syncMeta: '1',
           },
         });
@@ -1654,6 +1671,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
             if (unreadIncoming.length > 0) {
               get().markMessageAsRead(peerId, unreadIncoming);
             }
+          }
+        } else {
+          const latestLocal = getLatestValidMessage(prunedBase);
+          const curLast = get().lastMessageByUser[peerId];
+          if (
+            latestLocal &&
+            (!curLast ||
+              curLast._id !== latestLocal._id ||
+              Boolean(curLast.delivered) !== Boolean(latestLocal.delivered) ||
+              Boolean(curLast.read) !== Boolean(latestLocal.read))
+          ) {
+            set((state) => ({
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                peerId,
+                latestLocal,
+                myId
+              ),
+            }));
           }
         }
       } else {
@@ -4591,14 +4627,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
           if (!rawServerMsg || mutatedDuringRequest.has(peerId)) continue;
           if (rawServerMsg.expiresAt && new Date(rawServerMsg.expiresAt).getTime() <= now) continue;
 
+          const normalizedServerMsg: Message = {
+            ...rawServerMsg,
+            delivered: Boolean(rawServerMsg.delivered || rawServerMsg.read),
+            read: Boolean(rawServerMsg.read),
+            status: rawServerMsg.read
+              ? 'read'
+              : rawServerMsg.delivered
+              ? 'delivered'
+              : 'sent',
+          };
+
           const existing = nextLastMessages[peerId];
           if (!existing) {
-            nextLastMessages[peerId] = rawServerMsg;
-          } else if (existing._id === rawServerMsg._id) {
-            nextLastMessages[peerId] = { ...existing, ...rawServerMsg };
-          } else if (!existing._id.startsWith('temp_')) {
-            if (getMessageTimeMs(rawServerMsg) >= getMessageTimeMs(existing)) {
-              nextLastMessages[peerId] = rawServerMsg;
+            nextLastMessages[peerId] = normalizedServerMsg;
+          } else if (existing._id === normalizedServerMsg._id) {
+            nextLastMessages[peerId] = {
+              ...existing,
+              ...normalizedServerMsg,
+            };
+          } else if (
+            !existing._id.startsWith('temp_') &&
+            !existing.localOnly &&
+            existing.status !== 'sending' &&
+            existing.status !== 'queued'
+          ) {
+            if (getMessageTimeMs(normalizedServerMsg) >= getMessageTimeMs(existing)) {
+              nextLastMessages[peerId] = normalizedServerMsg;
             }
           }
         }
@@ -4614,6 +4669,53 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const mergedPeers = serverPeers
           ? { ...state.conversationPeers, ...serverPeers }
           : state.conversationPeers;
+
+        // Keep loaded messagesByUser & active chat messages in lockstep with serverLastMessages delivery/read state
+        let nextMessagesByUser = state.messagesByUser;
+        let nextActiveMessages = state.messages;
+        let syncedAnyMessages = false;
+
+        if (serverLastMessages && typeof serverLastMessages === 'object') {
+          for (const [peerId, syncedLast] of Object.entries(nextLastMessages)) {
+            const existingList = nextMessagesByUser[peerId];
+            if (!syncedLast || !Array.isArray(existingList) || existingList.length === 0) continue;
+
+            let peerChanged = false;
+            const updatedList = existingList.map((m) => {
+              if (m._id !== syncedLast._id) return m;
+              const nextDelivered = Boolean(m.delivered || syncedLast.delivered || m.read || syncedLast.read);
+              const nextRead = Boolean(m.read || syncedLast.read);
+              const nextStatus = nextRead ? 'read' : nextDelivered ? 'delivered' : m.status || 'sent';
+              if (
+                Boolean(m.delivered) === nextDelivered &&
+                Boolean(m.read) === nextRead &&
+                m.status === nextStatus
+              ) {
+                return m;
+              }
+              peerChanged = true;
+              return {
+                ...m,
+                delivered: nextDelivered,
+                read: nextRead,
+                status: nextStatus,
+              };
+            });
+
+            if (peerChanged) {
+              if (!syncedAnyMessages) {
+                nextMessagesByUser = { ...nextMessagesByUser };
+                syncedAnyMessages = true;
+              }
+              nextMessagesByUser[peerId] = updatedList;
+              if (myId) setCachedMessages(myId, peerId, updatedList);
+              if (state.selectedUser?._id === peerId) {
+                nextActiveMessages = updatedList;
+              }
+            }
+          }
+        }
+
         if (myId) {
           setCachedLastMessages(myId, nextLastMessages);
           if (serverPeers) setCachedConversationPeers(myId, mergedPeers);
@@ -4621,6 +4723,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return {
           unreadCounts: countMap,
           lastMessageByUser: nextLastMessages,
+          ...(syncedAnyMessages ? { messagesByUser: nextMessagesByUser, messages: nextActiveMessages } : {}),
           conversationPeers: mergedPeers,
           ...(Object.keys(disappears).length > 0
             ? {

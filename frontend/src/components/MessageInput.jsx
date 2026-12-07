@@ -306,10 +306,10 @@ function MessageInput() {
         />
       )}
 
-      {/* Two-row Floating Rounded Composer Card aligned with Mobile */}
+      {/* Floating Apple Liquid Glass Composer Card aligned with Mobile */}
       <form
         onSubmit={handleSendMessage}
-        className="rounded-[24px] bg-base-200/95 border border-base-300/80 shadow-sm px-3.5 pt-2.5 pb-2 flex flex-col gap-1.5"
+        className="glass-pill rounded-[26px] px-3.5 pt-2.5 pb-2 flex flex-col gap-1.5"
       >
         {replyingToMessage && (
           <div className="flex items-center gap-2.5 pb-2 mb-0.5 border-b border-base-300/70">

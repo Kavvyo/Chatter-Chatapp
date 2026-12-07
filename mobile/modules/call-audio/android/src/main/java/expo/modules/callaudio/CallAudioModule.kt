@@ -177,6 +177,57 @@ class CallAudioModule : Module() {
       return@Function true
     }
 
+    Function("performHaptic") { style: String ->
+      try {
+        val activity = appContext.currentActivity ?: return@Function false
+        val view = activity.window?.decorView ?: return@Function false
+        val constant = when (style) {
+          "selection" -> android.view.HapticFeedbackConstants.CLOCK_TICK
+          "medium" -> android.view.HapticFeedbackConstants.CONTEXT_CLICK
+          "success" -> if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            android.view.HapticFeedbackConstants.CONFIRM
+          } else {
+            android.view.HapticFeedbackConstants.CONTEXT_CLICK
+          }
+          else -> android.view.HapticFeedbackConstants.KEYBOARD_TAP
+        }
+        view.post {
+          try {
+            view.performHapticFeedback(
+              constant,
+              android.view.HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING
+            )
+          } catch (_: Throwable) {}
+        }
+        true
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    Function("setNavigationBarAppearance") { navColorHex: String, isDark: Boolean ->
+      try {
+        val activity = appContext.currentActivity ?: return@Function false
+        activity.runOnUiThread {
+          try {
+            val window = activity.window ?: return@runOnUiThread
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              window.isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT < 35) {
+              @Suppress("DEPRECATION")
+              window.navigationBarColor = android.graphics.Color.parseColor(navColorHex)
+            }
+            val decor = window.decorView
+            androidx.core.view.WindowInsetsControllerCompat(window, decor).isAppearanceLightNavigationBars = !isDark
+          } catch (_: Throwable) {}
+        }
+        true
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
     Function("enterPictureInPicture") { widthRatio: Int, heightRatio: Int ->
       val activity = appContext.currentActivity ?: return@Function false
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {

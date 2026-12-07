@@ -10,7 +10,7 @@ interface SignalBarsProps {
 
 const BAR_LEVELS = [1, 2, 3, 4] as const;
 
-export const SignalBars: React.FC<SignalBarsProps> = ({
+export const SignalBars: React.FC<SignalBarsProps> = React.memo(({
   quality = 'unknown',
   size = 'sm',
 }) => {
@@ -41,7 +41,7 @@ export const SignalBars: React.FC<SignalBarsProps> = ({
       })}
     </View>
   );
-};
+});
 
 function getQualityStyle(quality: ConnectionQualityLevel): {
   activeBars: number;
@@ -66,10 +66,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-end',
     gap: 2,
-    paddingHorizontal: 5,
-    paddingVertical: 3,
-    borderRadius: 8,
-    backgroundColor: 'rgba(0, 0, 0, 0.28)',
+    paddingVertical: 2,
   },
   bar: {
     borderRadius: 1.5,
