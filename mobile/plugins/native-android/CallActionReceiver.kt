@@ -15,13 +15,21 @@ class CallActionReceiver : BroadcastReceiver() {
     if (intent == null) return
     when (intent.action) {
       ACTION_PIP_TOGGLE_MIC -> {
-        CallPushBridge.emitCallControlEvent("toggle_mic")
+        if (NativeLiveKitEngine.isCallActive()) {
+          NativeLiveKitEngine.toggleMic()
+        } else {
+          CallPushBridge.emitCallControlEvent("toggle_mic")
+        }
         return
       }
       ACTION_PIP_END_CALL -> {
-        CallPushBridge.emitCallControlEvent("end_call")
-        if (!CallPushBridge.isReactContextActive()) {
-          CallPushBridge.stopCallForegroundService(context)
+        if (NativeLiveKitEngine.isCallActive()) {
+          NativeLiveKitEngine.endCall(context, notifyRemote = true, reason = "ended")
+        } else {
+          CallPushBridge.emitCallControlEvent("end_call")
+          if (!CallPushBridge.isReactContextActive()) {
+            CallPushBridge.stopCallForegroundService(context)
+          }
         }
         return
       }
@@ -37,6 +45,7 @@ class CallActionReceiver : BroadcastReceiver() {
     val signalToken = intent.getStringExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
 
     CallPushBridge.dismissIncomingCall(context, callId.ifEmpty { null })
+    NativeLiveKitEngine.handleRemoteCancelled(context, callId.ifEmpty { null })
 
     if (callerId.isNotEmpty()) {
       CallPushBridge.sendNativeCallSignal(

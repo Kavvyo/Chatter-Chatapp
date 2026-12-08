@@ -14,6 +14,8 @@ const NATIVE_KOTLIN_FILES = [
   'CallActionReceiver.kt',
   'CallForegroundService.kt',
   'IncomingCallActivity.kt',
+  'ActiveCallActivity.kt',
+  'NativeLiveKitEngine.kt',
   'ChatterFirebaseMessagingService.kt',
   'CallPushPackage.kt',
   'AppUpdaterModule.kt',
@@ -263,6 +265,19 @@ module.exports = function withCallSupport(config) {
       'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
     });
 
+    ensureActivity(application, '.ActiveCallActivity', {
+      'android:exported': 'false',
+      'android:launchMode': 'singleTask',
+      'android:showWhenLocked': 'true',
+      'android:turnScreenOn': 'true',
+      'android:supportsPictureInPicture': 'true',
+      'android:resizeableActivity': 'true',
+      'android:screenOrientation': 'portrait',
+      'android:taskAffinity': '',
+      'android:configChanges': 'keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode',
+      'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
+    });
+
     ensureReceiver(application, '.CallActionReceiver', {
       'android:exported': 'false',
     });
@@ -303,6 +318,32 @@ module.exports = function withCallSupport(config) {
           (_, m) => `${m}\n\n${notifBlock}`
         );
       }
+    }
+    if (!contents.includes('io.livekit:livekit-android')) {
+      const livekitBlock = [
+        '    implementation("io.livekit:livekit-android:2.31.0")',
+      ].join('\n');
+      const depsMatch2 = /^dependencies\s*\{/m.exec(contents);
+      const openIdx2 = depsMatch2 ? contents.indexOf('{', depsMatch2.index) : -1;
+      const closeIdx2 = openIdx2 !== -1 ? findClosingBrace(contents, openIdx2) : -1;
+      if (closeIdx2 !== -1) {
+        const prefix = contents.slice(0, closeIdx2).replace(/[ \t]*$/, '');
+        const sep = prefix.endsWith('\n') ? '' : '\n';
+        contents = `${prefix}${sep}\n${livekitBlock}\n${contents.slice(closeIdx2)}`;
+      }
+    }
+    if (!contents.includes('039a35aefab7747c557242fa216c9ea11743b604')) {
+      const resolutionBlock = [
+        '',
+        'configurations.all {',
+        '    resolutionStrategy {',
+        '        force("io.github.webrtc-sdk:android-prefixed:150.7871.04")',
+        '        force("com.github.davidliu:audioswitch:039a35aefab7747c557242fa216c9ea11743b604")',
+        '    }',
+        '}',
+        '',
+      ].join('\n');
+      contents = `${contents.trimEnd()}\n${resolutionBlock}`;
     }
     cfg.modResults.contents = contents;
     return cfg;

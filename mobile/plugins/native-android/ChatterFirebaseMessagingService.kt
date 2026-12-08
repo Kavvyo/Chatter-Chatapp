@@ -30,6 +30,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
       if (type == "call_ended" || type == "call_cancelled") {
         val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
         CallPushBridge.dismissIncomingCall(applicationContext, callId, markCancelled = true)
+        NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId)
         CallPushBridge.emitIncomingCallToJs(
           NativeCallActionPayload(
             action = "call_cancelled",
@@ -96,6 +97,11 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             signalToken = signalToken,
           )
 
+          // Pure Native A1 pre-connect WHILE RINGING (works even on a completely killed app
+          // with ZERO Hermes/React Native boot! Completes single-PeerConnection ICE+DTLS+TURN
+          // before the user even taps Accept).
+          NativeLiveKitEngine.prewarmIncoming(applicationContext, ringPayload)
+
           if (CallPushBridge.isMainActivityInForeground()) {
             val deliveredToJs = CallPushBridge.emitIncomingCallToJs(ringPayload)
             if (deliveredToJs) {
@@ -103,11 +109,8 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             }
           }
 
-          // Background / locked / killed: show native Android CallStyle notification immediately,
-          // AND silently pre-connect LiveKit ICE+DTLS while ringing!
-          // If the app process was killed (no ReactInstance yet), stage the prewarm payload and
-          // warm up ReactHost in the background right now so Hermes + JS + LiveKit finish booting
-          // during the 2-6 seconds of ringing BEFORE the user even taps Accept!
+          // Background / locked / killed: show native Android CallStyle + IncomingCallActivity immediately!
+          // NativeLiveKitEngine is already pre-connecting LiveKit in pure Kotlin while ringing.
           CallPushBridge.showIncomingCall(
             context = applicationContext,
             callerId = callerId,
@@ -121,12 +124,6 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             callerScreenshotPrivacy = callerScreenshotPrivacy,
             signalToken = signalToken,
           )
-          val prewarmPayload = ringPayload.copy(action = "prewarm")
-          val deliveredPrewarm = CallPushBridge.emitIncomingCallToJs(prewarmPayload)
-          if (!deliveredPrewarm) {
-            CallPushBridge.stagePrewarmCall(prewarmPayload)
-            CallPushBridge.warmUpReactHostForIncomingCall(applicationContext)
-          }
           return
         }
         return

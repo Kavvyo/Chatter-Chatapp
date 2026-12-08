@@ -96,6 +96,8 @@ function prewarmLiveKitRegionFromBackend(force = false) {
       const token = res?.data?.token;
       if (url && typeof url === 'string') {
         const { callEngine } = require('../lib/callEngine');
+        const { prewarmNativeLiveKitRegion } = require('../lib/callPush');
+        prewarmNativeLiveKitRegion(url, token || null);
         callEngine.prewarmLiveKitRegion(url, token || null);
       }
     })
@@ -128,8 +130,12 @@ function prewarmLiveKitDnsOnce(livekitUrl?: string, prewarmToken?: string | null
       }
     });
     if (prewarmToken) {
+      const { prewarmNativeLiveKitRegion } = require('../lib/callPush');
+      prewarmNativeLiveKitRegion(trimmed, prewarmToken);
       callEngine.prewarmLiveKitRegion(trimmed, prewarmToken);
     } else if (hostChanged) {
+      const { prewarmNativeLiveKitRegion } = require('../lib/callPush');
+      prewarmNativeLiveKitRegion(trimmed, null);
       callEngine.prewarmLiveKitRegion(trimmed);
       prewarmLiveKitRegionFromBackend(false);
     }

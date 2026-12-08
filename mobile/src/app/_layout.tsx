@@ -31,6 +31,7 @@ import {
   consumePendingCallActions,
   consumePendingOpenChatPeerId,
   consumePendingPrewarmCall,
+  isNativeCallEngineAvailable,
   isNativeCallUiAvailable,
   shouldBypassInitialBiometricLock,
   subscribeAutoClearTriggered,
@@ -38,6 +39,7 @@ import {
   subscribeBackgroundVoiceDownloaded,
   subscribeNativeCallActions,
   subscribeNativeCallControls,
+  subscribeNativeCallEnded,
   subscribeNativeCallHold,
   subscribeNativeIncomingCalls,
   subscribeNativeNetworkChanged,
@@ -77,11 +79,9 @@ function mapNativePayloadToPushCallData(payload: any) {
   };
 }
 
-// Killed-app headless prewarm bootstrap:
-// When ChatterFirebaseMessagingService calls reactHost.start() while the phone is ringing
-// (before MainActivity is even opened), Hermes evaluates this module and immediately starts
-// LiveKit pre-connect in the background so the room is ALREADY connected when the user taps Accept.
-if (Platform.OS === 'android' && !headlessPrewarmInitialized) {
+// Fallback headless prewarm bootstrap (only used on builds without Pure Native A1 engine;
+// when isNativeCallEngineAvailable is true, Kotlin NativeLiveKitEngine pre-connects at t=0ms with zero JS boot).
+if (Platform.OS === 'android' && !isNativeCallEngineAvailable && !headlessPrewarmInitialized) {
   headlessPrewarmInitialized = true;
   subscribeNativeIncomingCalls((payload: any) => {
     if (rootLayoutMounted || !payload) return;
@@ -440,6 +440,9 @@ export default function RootLayout() {
 
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
     const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
+    const unsubNativeEnded = subscribeNativeCallEnded((event) => {
+      useCallStore.getState().handleNativeCallEnded(event);
+    });
     const unsubControls = subscribeNativeCallControls((control) => {
       const callStore = useCallStore.getState();
       if (control === 'toggle_mic') {
@@ -464,6 +467,7 @@ export default function RootLayout() {
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
+      unsubNativeEnded();
       unsubControls();
       unsubHold();
       unsubNetwork();

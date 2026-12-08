@@ -442,6 +442,35 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
         io.to(cId).emit("userBusy", { roomName: resolvedRoom || "" });
         return { ok: true, ended: false };
     }
+    if (action === "end") {
+        const session = matched?.session || null;
+        const resolvedRoom = matched?.roomName || roomName || null;
+        if (resolvedRoom) clearCallSession(resolvedRoom);
+        if (session) {
+            const durSec = session.answered && session.answeredAt
+                ? Math.max(0, Math.round((Date.now() - session.answeredAt) / 1000))
+                : 0;
+            recordCallLogOnce({
+                callerId: session.callerId,
+                calleeId: session.calleeId,
+                callType: session.callType,
+                status: session.answered ? "completed" : "missed",
+                durationSec: durSec,
+                roomName: resolvedRoom,
+                session,
+            });
+            // Notify both peers (supports both caller-initiated and killed-app callee-initiated native hangup)
+            io.to(session.callerId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
+            io.to(session.calleeId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
+            if (!session.answered) {
+                dismissPendingCallPush(session.callerId, session.calleeId, { notifyCancel: true });
+            }
+        } else {
+            io.to(cId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
+            io.to(tId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
+        }
+        return { ok: true, ended: true };
+    }
     return { ok: false, ended: false };
 }
 

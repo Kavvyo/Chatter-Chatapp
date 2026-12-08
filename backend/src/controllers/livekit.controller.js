@@ -78,7 +78,13 @@ export const getLiveKitToken = async (req, res) => {
 export const handleNativeCallSignal = async (req, res) => {
   try {
     const { action, signalToken, callerId, roomName } = req.body || {};
-    if (action !== "accept" && action !== "decline" && action !== "busy" && action !== "ringing") {
+    if (
+      action !== "accept" &&
+      action !== "decline" &&
+      action !== "busy" &&
+      action !== "ringing" &&
+      action !== "end"
+    ) {
       return res.status(400).json({ ok: false, message: "Invalid call signal action" });
     }
 

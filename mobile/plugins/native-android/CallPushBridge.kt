@@ -786,6 +786,7 @@ object CallPushBridge {
               lastNetworkTransport = transport
               if (switched) {
                 resolvedRegionalUrls.clear()
+                NativeLiveKitEngine.onNetworkChanged(available = true, transport = transport, switched = true)
                 emitNetworkChangedToJs(available = true, transport = transport, switched = true)
               }
             }
@@ -800,12 +801,14 @@ object CallPushBridge {
               lastNetworkTransport = transport
               if (switched) {
                 resolvedRegionalUrls.clear()
+                NativeLiveKitEngine.onNetworkChanged(available = true, transport = transport, switched = true)
                 emitNetworkChangedToJs(available = true, transport = transport, switched = true)
               }
             }
 
             override fun onLost(network: Network) {
               if (network.networkHandle == lastActiveNetworkHandle) {
+                NativeLiveKitEngine.onNetworkChanged(available = false, transport = "none", switched = false)
                 emitNetworkChangedToJs(available = false, transport = "none", switched = false)
               }
             }
@@ -1416,11 +1419,11 @@ object CallPushBridge {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
     val fullScreenPi = PendingIntent.getActivity(context, 9901, fullScreenIntent, piFlags)
 
-    val acceptIntent = Intent(context, MainActivity::class.java).apply {
+    val acceptIntent = Intent(context, ActiveCallActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
         Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
         Intent.FLAG_ACTIVITY_SINGLE_TOP or
-        Intent.FLAG_ACTIVITY_CLEAR_TOP
+        Intent.FLAG_ACTIVITY_NO_ANIMATION
       putExtra(EXTRA_CALL_ACTION, "accept")
       putExtra(EXTRA_CALLER_ID, callerId)
       putExtra(EXTRA_CALLER_NAME, resolvedName)
@@ -1832,6 +1835,74 @@ object CallPushBridge {
     )
   }
 
+  fun dismissIncomingActivityOnly() {
+    try {
+      val act = activeIncomingActivityRef?.get()
+      if (act != null && !act.isFinishing && !act.isDestroyed) {
+        act.runOnUiThread {
+          act.finishAndRemoveTaskSafely()
+        }
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun emitNativeCallStateToJs(snapshot: NativeCallSnapshot) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putBoolean("active", snapshot.active)
+            putString("roomName", snapshot.roomName)
+            putString("peerId", snapshot.peerId)
+            putString("peerName", snapshot.peerName)
+            putString("peerAvatar", snapshot.peerAvatar)
+            putString("callType", snapshot.callType)
+            putBoolean("isCaller", snapshot.isCaller)
+            putBoolean("callAccepted", snapshot.callAccepted)
+            putString("status", snapshot.status)
+            putDouble("connectedAtMs", snapshot.connectedAtMs.toDouble())
+            putBoolean("isMicMuted", snapshot.isMicMuted)
+            putBoolean("isCameraOff", snapshot.isCameraOff)
+            putBoolean("isSpeakerOn", snapshot.isSpeakerOn)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onNativeCallStateChanged", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun emitNativeCallEndedToJs(
+    roomName: String,
+    peerId: String,
+    notifyRemote: Boolean,
+    reason: String,
+  ) {
+    val ctx = reactContextRef ?: return
+    if (!ctx.hasActiveReactInstance()) return
+    ctx.runOnUiQueueThread {
+      try {
+        if (ctx.hasActiveReactInstance()) {
+          val map = Arguments.createMap().apply {
+            putString("roomName", roomName)
+            putString("peerId", peerId)
+            putBoolean("notifyRemote", notifyRemote)
+            putString("reason", reason)
+          }
+          ctx
+            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("onNativeCallEnded", map)
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   fun dismissIncomingCall(context: Context, callId: String? = null, markCancelled: Boolean = false) {
     if (markCancelled && !callId.isNullOrBlank()) {
       // Never wipe a call that this exact device just accepted!
@@ -1931,30 +2002,25 @@ object CallPushBridge {
       return
     }
 
-    // Immediately promote FGS + show MainActivity over the lock screen & notify caller over HTTP at ~60ms
     if (action == "accept") {
-      markAcceptInitiated(callId)
-      promoteIncomingToActiveFgs(
-        context = context.applicationContext,
-        callerName = callerName,
-        callType = callType,
-        callId = callId.ifEmpty { null },
+      dismissIncomingActivityOnly()
+      NativeLiveKitEngine.acceptIncomingCall(
+        context.applicationContext,
+        NativeCallActionPayload(
+          action = "accept",
+          callerId = callerId,
+          callerName = callerName,
+          callerAvatar = callerAvatar,
+          callType = callType,
+          callId = callId,
+          token = token,
+          livekitUrl = livekitUrl,
+          sentAtMs = sentAtMs,
+          callerScreenshotPrivacy = callerScreenshotPrivacy,
+          signalToken = signalToken,
+        )
       )
-      try {
-        val act = activeIncomingActivityRef?.get()
-        if (act != null && !act.isFinishing && !act.isDestroyed) {
-          act.runOnUiThread { act.finishAndRemoveTaskSafely() }
-        }
-      } catch (_: Throwable) {
-      }
-      setActivityShowWhenLocked(mainActivityRef?.get(), true)
-      sendNativeCallSignal(
-        context = context.applicationContext,
-        action = "accept",
-        callerId = callerId,
-        callId = callId,
-        signalToken = signalToken,
-      )
+      return
     } else {
       dismissIncomingCall(context, callId.ifEmpty { null })
     }

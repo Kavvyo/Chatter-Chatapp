@@ -280,6 +280,133 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
+  // ---- Pure Native Android LiveKit Engine (Tier 3 Option A1) ----
+
+  @ReactMethod
+  @DoNotStrip
+  fun prewarmNativeIncomingCall(data: ReadableMap) {
+    try {
+      val callerId = if (data.hasKey("callerId") && !data.isNull("callerId")) data.getString("callerId").orEmpty() else ""
+      val callId = if (data.hasKey("callId") && !data.isNull("callId")) data.getString("callId").orEmpty() else ""
+      if (callerId.isBlank() || callId.isBlank()) return
+      val payload = NativeCallActionPayload(
+        action = "prewarm",
+        callerId = callerId,
+        callerName = if (data.hasKey("callerName") && !data.isNull("callerName")) data.getString("callerName").orEmpty() else "Incoming Caller",
+        callerAvatar = if (data.hasKey("callerAvatar") && !data.isNull("callerAvatar")) data.getString("callerAvatar").orEmpty() else "",
+        callType = if (data.hasKey("callType") && !data.isNull("callType")) data.getString("callType").orEmpty() else "video",
+        callId = callId,
+        token = if (data.hasKey("token") && !data.isNull("token")) data.getString("token").orEmpty() else "",
+        livekitUrl = if (data.hasKey("url") && !data.isNull("url")) data.getString("url").orEmpty() else "",
+        sentAtMs = if (data.hasKey("sentAt") && !data.isNull("sentAt")) data.getDouble("sentAt").toLong() else System.currentTimeMillis(),
+        callerScreenshotPrivacy = !data.hasKey("callerScreenshotPrivacy") || data.isNull("callerScreenshotPrivacy") || data.getBoolean("callerScreenshotPrivacy"),
+        signalToken = if (data.hasKey("signalToken") && !data.isNull("signalToken")) data.getString("signalToken").orEmpty() else "",
+      )
+      NativeLiveKitEngine.prewarmIncoming(reactContext, payload)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun acceptNativeIncomingCall(data: ReadableMap) {
+    try {
+      val callerId = if (data.hasKey("callerId") && !data.isNull("callerId")) data.getString("callerId").orEmpty() else ""
+      val callId = if (data.hasKey("callId") && !data.isNull("callId")) data.getString("callId").orEmpty() else ""
+      if (callerId.isBlank() || callId.isBlank()) return
+      val payload = NativeCallActionPayload(
+        action = "accept",
+        callerId = callerId,
+        callerName = if (data.hasKey("callerName") && !data.isNull("callerName")) data.getString("callerName").orEmpty() else "Incoming Caller",
+        callerAvatar = if (data.hasKey("callerAvatar") && !data.isNull("callerAvatar")) data.getString("callerAvatar").orEmpty() else "",
+        callType = if (data.hasKey("callType") && !data.isNull("callType")) data.getString("callType").orEmpty() else "video",
+        callId = callId,
+        token = if (data.hasKey("token") && !data.isNull("token")) data.getString("token").orEmpty() else "",
+        livekitUrl = if (data.hasKey("url") && !data.isNull("url")) data.getString("url").orEmpty() else "",
+        sentAtMs = if (data.hasKey("sentAt") && !data.isNull("sentAt")) data.getDouble("sentAt").toLong() else System.currentTimeMillis(),
+        callerScreenshotPrivacy = !data.hasKey("callerScreenshotPrivacy") || data.isNull("callerScreenshotPrivacy") || data.getBoolean("callerScreenshotPrivacy"),
+        signalToken = if (data.hasKey("signalToken") && !data.isNull("signalToken")) data.getString("signalToken").orEmpty() else "",
+      )
+      NativeLiveKitEngine.acceptIncomingCall(reactContext, payload)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun startNativeOutgoingCall(data: ReadableMap) {
+    try {
+      val roomName = if (data.hasKey("roomName") && !data.isNull("roomName")) data.getString("roomName").orEmpty() else ""
+      val peerId = if (data.hasKey("peerId") && !data.isNull("peerId")) data.getString("peerId").orEmpty() else ""
+      if (roomName.isBlank() || peerId.isBlank()) return
+      val peerName = if (data.hasKey("peerName") && !data.isNull("peerName")) data.getString("peerName").orEmpty() else "Chatter Call"
+      val peerAvatar = if (data.hasKey("peerAvatar") && !data.isNull("peerAvatar")) data.getString("peerAvatar").orEmpty() else ""
+      val callType = if (data.hasKey("callType") && !data.isNull("callType")) data.getString("callType").orEmpty() else "voice"
+      val privacy = !data.hasKey("callerScreenshotPrivacy") || data.isNull("callerScreenshotPrivacy") || data.getBoolean("callerScreenshotPrivacy")
+      NativeLiveKitEngine.startOutgoingCall(
+        context = reactContext,
+        roomName = roomName,
+        peerId = peerId,
+        peerName = peerName,
+        peerAvatar = peerAvatar,
+        callType = callType,
+        callerScreenshotPrivacy = privacy,
+      )
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun setNativeCallCredentials(roomName: String?, url: String?, token: String?) {
+    try {
+      if (roomName.isNullOrBlank() || url.isNullOrBlank() || token.isNullOrBlank()) return
+      NativeLiveKitEngine.setOutgoingCredentials(reactContext, roomName, url, token)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun setNativeCallStatus(roomName: String?, status: String?) {
+    try {
+      when (status) {
+        "ringing" -> NativeLiveKitEngine.setRemoteRinging(roomName)
+        "accepted" -> NativeLiveKitEngine.setRemoteAccepted(roomName)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun endNativeCall(notifyRemote: Boolean, reason: String?) {
+    try {
+      NativeLiveKitEngine.endCall(reactContext, notifyRemote = notifyRemote, reason = reason ?: "ended")
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun handleNativeRemoteCancelled(roomName: String?) {
+    try {
+      NativeLiveKitEngine.handleRemoteCancelled(reactContext, roomName)
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun prewarmNativeLiveKitRegion(url: String?, token: String?) {
+    try {
+      if (!url.isNullOrBlank()) {
+        CallPushBridge.prewarmLiveKitEndpoint(url, token.orEmpty())
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
   @ReactMethod
   @DoNotStrip
   fun addListener(eventName: String) {

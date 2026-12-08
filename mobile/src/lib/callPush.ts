@@ -39,6 +39,8 @@ const nativeModule = Platform.OS === 'android' ? NativeModules.CallPushModule : 
 const emitter = nativeModule ? new NativeEventEmitter(nativeModule) : null;
 
 export const isNativeCallUiAvailable = Boolean(nativeModule?.showIncomingCallUi);
+export const isNativeCallEngineAvailable =
+  Platform.OS === 'android' && Boolean(nativeModule?.startNativeOutgoingCall);
 
 export async function consumePendingCallActions(): Promise<NativeCallActionPayload[]> {
   if (!nativeModule?.consumePendingCallActions) return [];
@@ -68,6 +70,167 @@ export async function getNativeCachedRegionalUrl(rawUrl: string): Promise<string
   } catch {
     return '';
   }
+}
+
+export function prewarmNativeLiveKitRegion(url?: string | null, token?: string | null): void {
+  if (!nativeModule?.prewarmNativeLiveKitRegion || !url) return;
+  try {
+    nativeModule.prewarmNativeLiveKitRegion(url, token || '');
+  } catch {
+    // ignore
+  }
+}
+
+export function prewarmNativeIncomingCall(data: {
+  callerId: string;
+  callerName?: string;
+  callerAvatar?: string;
+  callType?: 'voice' | 'video' | 'audio';
+  callId: string;
+  token?: string | null;
+  url?: string | null;
+  signalToken?: string | null;
+  sentAt?: number;
+  callerScreenshotPrivacy?: boolean;
+}): boolean {
+  if (!nativeModule?.prewarmNativeIncomingCall) return false;
+  try {
+    nativeModule.prewarmNativeIncomingCall({
+      callerId: data.callerId,
+      callerName: data.callerName || 'Incoming Caller',
+      callerAvatar: data.callerAvatar || '',
+      callType: data.callType || 'video',
+      callId: data.callId,
+      token: data.token || '',
+      url: data.url || '',
+      signalToken: data.signalToken || '',
+      sentAt: data.sentAt || Date.now(),
+      callerScreenshotPrivacy: data.callerScreenshotPrivacy !== false,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function acceptNativeIncomingCall(data: {
+  callerId: string;
+  callerName?: string;
+  callerAvatar?: string;
+  callType?: 'voice' | 'video' | 'audio';
+  callId: string;
+  token?: string | null;
+  url?: string | null;
+  signalToken?: string | null;
+  sentAt?: number;
+  callerScreenshotPrivacy?: boolean;
+}): boolean {
+  if (!nativeModule?.acceptNativeIncomingCall) return false;
+  try {
+    nativeModule.acceptNativeIncomingCall({
+      callerId: data.callerId,
+      callerName: data.callerName || 'Incoming Caller',
+      callerAvatar: data.callerAvatar || '',
+      callType: data.callType || 'video',
+      callId: data.callId,
+      token: data.token || '',
+      url: data.url || '',
+      signalToken: data.signalToken || '',
+      sentAt: data.sentAt || Date.now(),
+      callerScreenshotPrivacy: data.callerScreenshotPrivacy !== false,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function startNativeOutgoingCall(data: {
+  roomName: string;
+  peerId: string;
+  peerName?: string;
+  peerAvatar?: string;
+  callType: 'voice' | 'video';
+  callerScreenshotPrivacy?: boolean;
+}): boolean {
+  if (!nativeModule?.startNativeOutgoingCall) return false;
+  try {
+    nativeModule.startNativeOutgoingCall({
+      roomName: data.roomName,
+      peerId: data.peerId,
+      peerName: data.peerName || 'Chatter Call',
+      peerAvatar: data.peerAvatar || '',
+      callType: data.callType,
+      callerScreenshotPrivacy: data.callerScreenshotPrivacy !== false,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeCallCredentials(roomName: string, url: string, token: string): void {
+  if (!nativeModule?.setNativeCallCredentials) return;
+  try {
+    nativeModule.setNativeCallCredentials(roomName, url, token);
+  } catch {
+    // ignore
+  }
+}
+
+export function setNativeCallStatus(roomName: string | null | undefined, status: 'ringing' | 'accepted'): void {
+  if (!nativeModule?.setNativeCallStatus) return;
+  try {
+    nativeModule.setNativeCallStatus(roomName || '', status);
+  } catch {
+    // ignore
+  }
+}
+
+export function endNativeCall(notifyRemote = true, reason = 'ended'): void {
+  if (!nativeModule?.endNativeCall) return;
+  try {
+    nativeModule.endNativeCall(Boolean(notifyRemote), reason);
+  } catch {
+    // ignore
+  }
+}
+
+export function handleNativeRemoteCancelled(roomName?: string | null): void {
+  if (!nativeModule?.handleNativeRemoteCancelled) return;
+  try {
+    nativeModule.handleNativeRemoteCancelled(roomName || '');
+  } catch {
+    // ignore
+  }
+}
+
+export interface NativeCallEndedEvent {
+  roomName: string;
+  peerId: string;
+  notifyRemote: boolean;
+  reason: string;
+}
+
+export function subscribeNativeCallEnded(
+  listener: (event: NativeCallEndedEvent) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onNativeCallEnded', (payload: any) => {
+    listener({
+      roomName: typeof payload?.roomName === 'string' ? payload.roomName : '',
+      peerId: typeof payload?.peerId === 'string' ? payload.peerId : '',
+      notifyRemote: Boolean(payload?.notifyRemote),
+      reason: typeof payload?.reason === 'string' ? payload.reason : 'ended',
+    });
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
 }
 
 export async function shouldBypassInitialBiometricLock(): Promise<boolean> {

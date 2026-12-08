@@ -21,8 +21,16 @@ import {
   dismissIncomingCallNotifications,
 } from '../lib/notifications';
 import {
+  acceptNativeIncomingCall,
+  endNativeCall,
+  handleNativeRemoteCancelled,
+  isNativeCallEngineAvailable,
+  prewarmNativeIncomingCall,
+  setNativeCallCredentials,
+  setNativeCallStatus,
   showNativeIncomingCallUi,
   startNativeCallForegroundService,
+  startNativeOutgoingCall,
   stopNativeCallForegroundService,
   updateNativeCallPipState,
 } from '../lib/callPush';
@@ -110,6 +118,7 @@ interface CallState {
   callAccepted: boolean;
   callEnded: boolean;
   callActive: boolean;
+  nativeCallActive: boolean;
   callType: 'voice' | 'video';
   targetUser: CallTargetUser | null;
   isCaller: boolean;
@@ -144,6 +153,7 @@ interface CallState {
   prewarmIncomingCall: (data: any) => void;
   clearPreConnectCall: (roomName?: string | null) => void;
   handleRemoteCallCancelled: (roomName?: string | null, forceIfConnecting?: boolean) => void;
+  handleNativeCallEnded: (event: { roomName: string; peerId: string; notifyRemote: boolean; reason: string }) => void;
   receivePushCall: (data: any, autoAccept?: boolean) => Promise<void>;
   answerCall: () => Promise<void>;
   rejectCall: (callerIdOverride?: string | null) => void;
@@ -202,6 +212,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   callAccepted: false,
   callEnded: false,
   callActive: false,
+  nativeCallActive: false,
   callType: 'video',
   targetUser: null,
   isCaller: false,
@@ -459,7 +470,22 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
 
       if (data.token && data.url && data.roomName) {
-        callEngine.prewarmIncoming(String(data.roomName), String(data.url), String(data.token));
+        if (isNativeCallEngineAvailable) {
+          prewarmNativeIncomingCall({
+            callerId: data.from,
+            callerName: data.name,
+            callerAvatar: data.avatar,
+            callType: incomingType,
+            callId: String(data.roomName),
+            token: String(data.token),
+            url: String(data.url),
+            signalToken: data.signalToken || null,
+            sentAt: data.sentAt,
+            callerScreenshotPrivacy: data.callerScreenshotPrivacy,
+          });
+        } else {
+          callEngine.prewarmIncoming(String(data.roomName), String(data.url), String(data.token));
+        }
       }
 
       set({
@@ -486,9 +512,16 @@ export const useCallStore = create<CallState>((set, get) => ({
     });
 
     socket.on('callRinging', (data: any) => {
-      const { callActive, isCaller, callAccepted, callStatus, roomName } = get();
-      if (!callActive || !isCaller || callAccepted) return;
+      const { callActive, nativeCallActive, isCaller, callAccepted, callStatus, roomName } = get();
+      if ((!callActive && !nativeCallActive) || !isCaller || callAccepted) return;
       if (data?.roomName && roomName && data.roomName !== roomName) return;
+      if (nativeCallActive) {
+        setNativeCallStatus(roomName, 'ringing');
+        if (callStatus === 'calling') {
+          set({ callStatus: 'ringing' });
+        }
+        return;
+      }
       if (callStatus === 'calling') {
         set({ callStatus: 'ringing' });
         playOutgoingRingback();
@@ -496,7 +529,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     });
 
     socket.on('callAccepted', (data?: any) => {
-      const { callTimeoutId, roomName, preparedToken, preparedUrl, callStatus } = get();
+      const { callTimeoutId, roomName, preparedToken, preparedUrl, callStatus, nativeCallActive } = get();
       if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
       stopCallSounds();
       if (callTimeoutId) clearTimeout(callTimeoutId);
@@ -506,6 +539,14 @@ export const useCallStore = create<CallState>((set, get) => ({
         callTimeoutId: null,
       });
 
+      if (nativeCallActive) {
+        setNativeCallStatus(roomName, 'accepted');
+        if (roomName && (!preparedToken || !preparedUrl)) {
+          get().resolveCallCredentials(roomName);
+        }
+        return;
+      }
+
       callEngine.onCallerCallAccepted();
 
       if (roomName && (!preparedToken || !preparedUrl)) {
@@ -514,7 +555,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     });
 
     socket.on('callEnded', (data?: any) => {
-      const { callActive, receivingCall, preConnectCall, roomName } = get();
+      const { callActive, nativeCallActive, receivingCall, preConnectCall, roomName } = get();
       const endedRoom = data?.roomName ? String(data.roomName) : null;
       // Ignore stale callEnded meant for a different previous room if we're already in a new call
       if (endedRoom && roomName && endedRoom !== roomName) {
@@ -524,8 +565,16 @@ export const useCallStore = create<CallState>((set, get) => ({
         return;
       }
       dismissIncomingCallNotifications();
+      if (isNativeCallEngineAvailable) {
+        handleNativeRemoteCancelled(endedRoom || roomName);
+      }
       if (preConnectCall) {
         get().clearPreConnectCall();
+      }
+      if (nativeCallActive) {
+        set({ nativeCallActive: false, roomName: null, callAccepted: false, callStatus: 'idle' });
+        useToastStore.getState().showToast('Call ended', 'info');
+        return;
       }
       if (!callActive && !receivingCall) return;
       stopCallSounds();
@@ -534,40 +583,61 @@ export const useCallStore = create<CallState>((set, get) => ({
     });
 
     socket.on('callRejected', (data?: any) => {
-      const { callActive, roomName } = get();
+      const { callActive, nativeCallActive, roomName } = get();
       if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
-      if (!callActive) return;
+      if (!callActive && !nativeCallActive) return;
       dismissIncomingCallNotifications();
       get().clearPreConnectCall();
       stopCallSounds();
+      if (nativeCallActive) {
+        endNativeCall(false, 'declined');
+        set({ nativeCallActive: false, roomName: null, callAccepted: false, callStatus: 'idle' });
+        useToastStore.getState().showToast('Call was declined', 'info');
+        return;
+      }
       get().leaveCall(false);
       useToastStore.getState().showToast('Call was declined', 'info');
     });
 
     socket.on('userBusy', (data?: any) => {
-      const { callActive, roomName } = get();
+      const { callActive, nativeCallActive, roomName } = get();
       if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
-      if (!callActive) return;
+      if (!callActive && !nativeCallActive) return;
       stopCallSounds();
+      if (nativeCallActive) {
+        endNativeCall(false, 'busy');
+        set({ nativeCallActive: false, roomName: null, callAccepted: false, callStatus: 'idle' });
+        useToastStore.getState().showToast('User is busy on another call', 'error');
+        return;
+      }
       get().leaveCall(false);
       useToastStore.getState().showToast('User is busy on another call', 'error');
     });
 
     socket.on('callFailed', (data?: any) => {
-      const { callActive, roomName } = get();
+      const { callActive, nativeCallActive, roomName } = get();
       if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
-      if (!callActive) return;
+      if (!callActive && !nativeCallActive) return;
       stopCallSounds();
+      if (nativeCallActive) {
+        endNativeCall(false, 'failed');
+        set({ nativeCallActive: false, roomName: null, callAccepted: false, callStatus: 'idle' });
+        useToastStore.getState().showToast(data?.message || 'User is unavailable', 'error');
+        return;
+      }
       get().leaveCall(false);
       useToastStore.getState().showToast(data?.message || 'User is unavailable', 'error');
     });
 
     socket.on('callHandledElsewhere', (data?: any) => {
-      const { receivingCall, callActive, callAccepted, preConnectCall, roomName } = get();
+      const { receivingCall, callActive, nativeCallActive, callAccepted, preConnectCall, roomName } = get();
       if (data?.roomName && roomName && String(data.roomName) !== roomName) return;
       dismissIncomingCallNotifications();
       // Never cancel if THIS device is currently accepting or already in the call!
-      if (callActive || callAccepted) return;
+      if (callActive || nativeCallActive || callAccepted) return;
+      if (isNativeCallEngineAvailable) {
+        handleNativeRemoteCancelled(data?.roomName || roomName);
+      }
       if (preConnectCall) {
         get().clearPreConnectCall();
       }
@@ -662,7 +732,10 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     if (!token || !url) return null;
 
-    if (get().callActive && get().roomName === roomName) {
+    if (get().nativeCallActive && get().roomName === roomName) {
+      set({ preparedToken: token, preparedUrl: url });
+      setNativeCallCredentials(roomName, url, token);
+    } else if (get().callActive && get().roomName === roomName) {
       set({ preparedToken: token, preparedUrl: url });
       // Activate singleton CallEngine directly from store (0ms — never waits on React useEffect!)
       callEngine.activateCall(roomName, url, token);
@@ -691,6 +764,10 @@ export const useCallStore = create<CallState>((set, get) => ({
     if (get().callActive) {
       get().leaveCall(false);
     }
+    if (get().nativeCallActive) {
+      endNativeCall(false, 'replaced');
+      set({ nativeCallActive: false });
+    }
 
     // Cancel any delayed AudioSession teardown from a previous call synchronously!
     cancelPendingStopLiveKitCallAudio();
@@ -707,60 +784,90 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     const roomName = `call_${authUser._id}_${userToCall._id}_${Date.now()}`;
     const initialSpeaker = type === 'video';
+    const useNativeEngine = isNativeCallEngineAvailable;
 
-    // Start Android Foreground Service (phoneCall|microphone|camera + WakeLock + WifiLock)
-    // BEFORE activating WebRTC audio/mic so Android 14+ never silences capture in background/screen-off.
-    if (Platform.OS === 'android') {
-      startNativeCallForegroundService({
-        callerName: userToCall.fullName || 'Chatter Call',
+    if (useNativeEngine) {
+      // Pure Native A1: open native ActiveCallActivity immediately at t=0ms!
+      // Keep JS `callActive: false` so React Native `ActiveCallView` never mounts over it.
+      startNativeOutgoingCall({
+        roomName,
+        peerId: userToCall._id,
+        peerName: userToCall.fullName || 'Chatter Call',
+        peerAvatar: userToCall.profilePic || '',
         callType: type,
-        callStatus: 'calling',
-        isMicMuted: false,
-        hasCamera: type === 'video',
-        connectedAtMs: 0,
+        callerScreenshotPrivacy: userToCall.screenshotPrivacy !== false,
       });
-    }
 
-    // Start LiveKit communication audio session (Bluetooth/headset/speaker/earpiece).
-    // Stay in 'calling' (silent) until callee's device confirms receipt ('callRinging') -> 'ringing' + ringback.
-    startLiveKitCallAudio(initialSpeaker, type === 'voice' && !initialSpeaker).catch(() => {});
+      set({
+        callActive: false,
+        nativeCallActive: true,
+        callAccepted: false,
+        callEnded: false,
+        roomName,
+        preparedToken: null,
+        preparedUrl: null,
+        caller: userToCall._id,
+        targetUser: userToCall,
+        callType: type,
+        isCaller: true,
+        callStatus: 'calling',
+      });
+    } else {
+      // Start Android Foreground Service (phoneCall|microphone|camera + WakeLock + WifiLock)
+      // BEFORE activating WebRTC audio/mic so Android 14+ never silences capture in background/screen-off.
+      if (Platform.OS === 'android') {
+        startNativeCallForegroundService({
+          callerName: userToCall.fullName || 'Chatter Call',
+          callType: type,
+          callStatus: 'calling',
+          isMicMuted: false,
+          hasCamera: type === 'video',
+          connectedAtMs: 0,
+        });
+      }
 
-    set({
-      callActive: true,
-      callAccepted: false,
-      callEnded: false,
-      roomName,
-      preparedToken: null,
-      preparedUrl: null,
-      caller: userToCall._id,
-      targetUser: userToCall,
-      callType: type,
-      isCaller: true,
-      callStatus: 'calling',
-      callDuration: 0,
-      callConnectedAtMs: null,
-      isMicMuted: false,
-      isCameraOff: type === 'voice',
-      isSpeakerOn: initialSpeaker,
-      isMinimized: false,
-      isSwapped: false,
-      controlsVisible: true,
-      facingMode: 'user',
-      remoteHasVideo: false,
-      remoteVideoMuted: false,
-      remoteAudioMuted: false,
-      audioBlocked: false,
-      isReconnecting: false,
-      localOnHold: false,
-      remoteOnHold: false,
-      preHoldMicMuted: false,
-      preHoldCameraOff: false,
-      localConnectionQuality: 'unknown',
-    });
+      // Start LiveKit communication audio session (Bluetooth/headset/speaker/earpiece).
+      // Stay in 'calling' (silent) until callee's device confirms receipt ('callRinging') -> 'ringing' + ringback.
+      startLiveKitCallAudio(initialSpeaker, type === 'voice' && !initialSpeaker).catch(() => {});
 
-    // FaceTime/WhatsApp-style instant t=0ms local camera preview while calling/ringing!
-    if (type === 'video') {
-      callEngine.startOutgoingLocalPreview('user');
+      set({
+        callActive: true,
+        nativeCallActive: false,
+        callAccepted: false,
+        callEnded: false,
+        roomName,
+        preparedToken: null,
+        preparedUrl: null,
+        caller: userToCall._id,
+        targetUser: userToCall,
+        callType: type,
+        isCaller: true,
+        callStatus: 'calling',
+        callDuration: 0,
+        callConnectedAtMs: null,
+        isMicMuted: false,
+        isCameraOff: type === 'voice',
+        isSpeakerOn: initialSpeaker,
+        isMinimized: false,
+        isSwapped: false,
+        controlsVisible: true,
+        facingMode: 'user',
+        remoteHasVideo: false,
+        remoteVideoMuted: false,
+        remoteAudioMuted: false,
+        audioBlocked: false,
+        isReconnecting: false,
+        localOnHold: false,
+        remoteOnHold: false,
+        preHoldMicMuted: false,
+        preHoldCameraOff: false,
+        localConnectionQuality: 'unknown',
+      });
+
+      // FaceTime/WhatsApp-style instant t=0ms local camera preview while calling/ringing!
+      if (type === 'video') {
+        callEngine.startOutgoingLocalPreview('user');
+      }
     }
 
     const callPayload = {
@@ -833,7 +940,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
         const startHttpHedge = () => {
           if (settled || httpStarted) return;
-          if (!get().callActive || get().roomName !== roomName) {
+          if ((!get().callActive && !get().nativeCallActive) || get().roomName !== roomName) {
             finish(null);
             return;
           }
@@ -872,7 +979,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     const initiateDualPath = async () => {
       const result = await initiateFastHedged();
 
-      if (!get().callActive || get().roomName !== roomName) return;
+      if ((!get().callActive && !get().nativeCallActive) || get().roomName !== roomName) return;
 
       applyPeerPrivacy(result?.peerScreenshotPrivacy);
 
@@ -886,21 +993,28 @@ export const useCallStore = create<CallState>((set, get) => ({
             ? 'User is busy on another call'
             : result?.message || 'Unable to connect call';
         stopCallSounds();
-        get().leaveCall(false);
+        if (get().nativeCallActive) {
+          endNativeCall(false, result?.reason || 'failed');
+          set({ nativeCallActive: false, roomName: null, callAccepted: false, callStatus: 'idle' });
+        } else {
+          get().leaveCall(false);
+        }
         useToastStore.getState().showToast(reasonMsg, 'error');
       }
     };
 
     initiateDualPath().catch(() => {});
 
-    const timeoutId = setTimeout(() => {
-      if (!get().callAccepted && get().callActive && get().roomName === roomName) {
-        useToastStore.getState().showToast('No answer', 'info');
-        get().leaveCall(true);
-      }
-    }, 45000);
+    if (!useNativeEngine) {
+      const timeoutId = setTimeout(() => {
+        if (!get().callAccepted && get().callActive && get().roomName === roomName) {
+          useToastStore.getState().showToast('No answer', 'info');
+          get().leaveCall(true);
+        }
+      }, 45000);
 
-    set({ callTimeoutId: timeoutId });
+      set({ callTimeoutId: timeoutId });
+    }
   },
 
   prewarmIncomingCall: (data) => {
@@ -924,7 +1038,22 @@ export const useCallStore = create<CallState>((set, get) => ({
       }
     }, 55_000);
 
-    callEngine.prewarmIncoming(targetRoom, String(data.url), String(data.token));
+    if (isNativeCallEngineAvailable) {
+      prewarmNativeIncomingCall({
+        callerId: data.from || '',
+        callerName: data.name || 'Incoming Caller',
+        callerAvatar: data.avatar || '',
+        callType: incomingType,
+        callId: targetRoom,
+        token: String(data.token),
+        url: String(data.url),
+        signalToken: data.signalToken || null,
+        sentAt: data.sentAt,
+        callerScreenshotPrivacy: data.callerScreenshotPrivacy,
+      });
+    } else {
+      callEngine.prewarmIncoming(targetRoom, String(data.url), String(data.token));
+    }
 
     set({
       preConnectCall: {
@@ -950,9 +1079,48 @@ export const useCallStore = create<CallState>((set, get) => ({
     set({ preConnectCall: null });
   },
 
+  handleNativeCallEnded: (event) => {
+    const { roomName, peerId, notifyRemote, reason } = event;
+    const state = get();
+    if (notifyRemote && peerId) {
+      const socket = useAuthStore.getState().socket;
+      if (socket?.connected) {
+        socket.emit('endCall', { to: peerId, roomName: roomName || state.roomName || '' });
+      }
+    }
+    if (state.nativeCallActive && (!roomName || !state.roomName || state.roomName === roomName)) {
+      set({
+        nativeCallActive: false,
+        callAccepted: false,
+        receivingCall: false,
+        roomName: null,
+        preparedToken: null,
+        preparedUrl: null,
+        pendingSignalToken: null,
+        caller: null,
+        callerName: '',
+        callerAvatar: '',
+        targetUser: null,
+        callStatus: 'idle',
+      });
+    }
+    if (reason === 'no_answer') {
+      useToastStore.getState().showToast('No answer', 'info');
+    } else if (reason === 'failed') {
+      useToastStore.getState().showToast('Could not connect call', 'error');
+    }
+  },
+
   handleRemoteCallCancelled: (cancelledRoomName, forceIfConnecting = false) => {
-    const { callActive, isCaller, callStatus, receivingCall, callAccepted, roomName, preConnectCall } = get();
+    const { callActive, nativeCallActive, isCaller, callStatus, receivingCall, callAccepted, roomName, preConnectCall } = get();
     dismissIncomingCallNotifications();
+    if (isNativeCallEngineAvailable) {
+      handleNativeRemoteCancelled(cancelledRoomName || roomName);
+    }
+    if (nativeCallActive && (!cancelledRoomName || !roomName || roomName === cancelledRoomName)) {
+      set({ nativeCallActive: false, roomName: null, callAccepted: false, callStatus: 'idle' });
+      return;
+    }
 
     if (preConnectCall && (!cancelledRoomName || preConnectCall.roomName === cancelledRoomName)) {
       get().clearPreConnectCall(cancelledRoomName);
@@ -1060,10 +1228,47 @@ export const useCallStore = create<CallState>((set, get) => ({
     });
 
     if (autoAccept) {
-      await get().answerCall();
+      if (isNativeCallEngineAvailable) {
+        acceptNativeIncomingCall({
+          callerId: data.from,
+          callerName: data.name || 'Incoming Caller',
+          callerAvatar: data.avatar || '',
+          callType: incomingType,
+          callId: data.roomName,
+          token: data.token || null,
+          url: data.url || null,
+          signalToken: data.signalToken || null,
+          sentAt: data.sentAt,
+          callerScreenshotPrivacy: data.callerScreenshotPrivacy,
+        });
+        set({
+          receivingCall: false,
+          callActive: false,
+          nativeCallActive: true,
+          callAccepted: true,
+          callStatus: 'connecting',
+        });
+      } else {
+        await get().answerCall();
+      }
     } else {
       if (data.token && data.url && data.roomName) {
-        callEngine.prewarmIncoming(String(data.roomName), String(data.url), String(data.token));
+        if (isNativeCallEngineAvailable) {
+          prewarmNativeIncomingCall({
+            callerId: data.from,
+            callerName: data.name || 'Incoming Caller',
+            callerAvatar: data.avatar || '',
+            callType: incomingType,
+            callId: String(data.roomName),
+            token: String(data.token),
+            url: String(data.url),
+            signalToken: data.signalToken || null,
+            sentAt: data.sentAt,
+            callerScreenshotPrivacy: data.callerScreenshotPrivacy,
+          });
+        } else {
+          callEngine.prewarmIncoming(String(data.roomName), String(data.url), String(data.token));
+        }
       }
       const liveSocket = useAuthStore.getState().socket;
       if (liveSocket?.connected && data.from) {
@@ -1079,8 +1284,35 @@ export const useCallStore = create<CallState>((set, get) => ({
     stopCallSounds();
     dismissIncomingCallNotifications();
 
-    const { roomName, caller, callType, preparedToken, preparedUrl, pendingSignalToken } = get();
+    const { roomName, caller, callerName, callerAvatar, callType, preparedToken, preparedUrl, pendingSignalToken, targetUser } = get();
     if (!roomName) return;
+
+    // Pure Native A1 fast-path: accept directly into Kotlin NativeLiveKitEngine + ActiveCallActivity!
+    if (isNativeCallEngineAvailable && caller) {
+      const socket = useAuthStore.getState().socket;
+      if (socket?.connected) {
+        socket.emit('answerCall', { to: caller, roomName });
+      }
+      acceptNativeIncomingCall({
+        callerId: caller,
+        callerName: callerName || targetUser?.fullName || 'Incoming Caller',
+        callerAvatar: callerAvatar || targetUser?.profilePic || '',
+        callType,
+        callId: roomName,
+        token: preparedToken,
+        url: preparedUrl,
+        signalToken: pendingSignalToken,
+        callerScreenshotPrivacy: targetUser?.screenshotPrivacy !== false,
+      });
+      set({
+        receivingCall: false,
+        callActive: false,
+        nativeCallActive: true,
+        callAccepted: true,
+        callStatus: 'connecting',
+      });
+      return;
+    }
 
     // Mark callAccepted synchronously BEFORE async permission checks so our own server's
     // `callHandledElsewhere` event can NEVER wipe roomName while we're awaiting permissions!
@@ -1253,6 +1485,9 @@ export const useCallStore = create<CallState>((set, get) => ({
 
     const targetCaller = callerIdOverride || get().caller;
     const { roomName, pendingSignalToken } = get();
+    if (isNativeCallEngineAvailable) {
+      handleNativeRemoteCancelled(roomName);
+    }
     const socket = useAuthStore.getState().socket;
 
     if (targetCaller) {

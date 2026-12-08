@@ -508,7 +508,12 @@ class CallForegroundService : Service() {
     val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
 
-    val openIntent = Intent(this, MainActivity::class.java).apply {
+    val targetActivity = if (NativeLiveKitEngine.isCallActive()) {
+      ActiveCallActivity::class.java
+    } else {
+      MainActivity::class.java
+    }
+    val openIntent = Intent(this, targetActivity).apply {
       flags = Intent.FLAG_ACTIVITY_NEW_TASK or
         Intent.FLAG_ACTIVITY_SINGLE_TOP or
         Intent.FLAG_ACTIVITY_CLEAR_TOP or

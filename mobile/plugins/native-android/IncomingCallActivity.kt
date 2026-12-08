@@ -405,6 +405,7 @@ class IncomingCallActivity : Activity() {
     actionHandled = true
 
     CallPushBridge.cancelNotificationOnly(this, callId.ifEmpty { null })
+    NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId.ifEmpty { null })
     if (callerId.isNotEmpty()) {
       CallPushBridge.sendNativeCallSignal(
         context = applicationContext,
@@ -432,14 +433,6 @@ class IncomingCallActivity : Activity() {
     if (actionHandled) return
     actionHandled = true
 
-    CallPushBridge.markAcceptInitiated(callId)
-    CallPushBridge.promoteIncomingToActiveFgs(
-      context = applicationContext,
-      callerName = callerName,
-      callType = callType,
-      callId = callId.ifEmpty { null },
-    )
-
     val acceptPayload = NativeCallActionPayload(
       action = "accept",
       callerId = callerId,
@@ -453,40 +446,10 @@ class IncomingCallActivity : Activity() {
       callerScreenshotPrivacy = callerScreenshotPrivacy,
       signalToken = signalToken,
     )
-    if (callerId.isNotEmpty()) {
-      // Immediately signal accept over native HTTP at tap-time (0ms) so caller transitions to Connecting right away
-      CallPushBridge.sendNativeCallSignal(
-        context = applicationContext,
-        action = "accept",
-        callerId = callerId,
-        callId = callId,
-        signalToken = signalToken,
-      )
-      CallPushBridge.stageAcceptedCall(acceptPayload)
-    }
-
-    // Launch MainActivity IMMEDIATELY over the lock screen (just like WhatsApp/Signal) —
-    // MainActivity enables setShowWhenLocked(true) during the active call and clears it when the call ends!
-    val launchIntent = Intent(this, MainActivity::class.java).apply {
-      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-        Intent.FLAG_ACTIVITY_CLEAR_TOP
-      putExtra(CallPushBridge.EXTRA_CALL_ACTION, "accept")
-      putExtra(CallPushBridge.EXTRA_CALLER_ID, callerId)
-      putExtra(CallPushBridge.EXTRA_CALLER_NAME, callerName)
-      putExtra(CallPushBridge.EXTRA_CALLER_AVATAR, callerAvatar)
-      putExtra(CallPushBridge.EXTRA_CALL_TYPE, callType)
-      putExtra(CallPushBridge.EXTRA_CALL_ID, callId)
-      putExtra(CallPushBridge.EXTRA_CALL_TOKEN, callToken)
-      putExtra(CallPushBridge.EXTRA_CALL_URL, livekitUrl)
-      putExtra(CallPushBridge.EXTRA_CALL_SENT_AT, sentAtMs)
-      putExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, callerScreenshotPrivacy)
-      putExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN, signalToken)
-    }
-    try {
-      startActivity(launchIntent)
-    } catch (_: Throwable) {
+    if (callerId.isNotEmpty() && callId.isNotEmpty()) {
+      // Pure Native A1: promote pre-connected LiveKit room + FGS + native HTTP accept
+      // and open ActiveCallActivity directly (~50ms, ZERO React Native / Hermes boot!)
+      NativeLiveKitEngine.acceptIncomingCall(applicationContext, acceptPayload)
     }
     finishAndRemoveTaskSafely()
   }
