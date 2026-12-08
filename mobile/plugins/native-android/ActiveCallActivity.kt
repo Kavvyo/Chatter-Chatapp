@@ -1,6 +1,7 @@
 package com.kavindu.chatter
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
@@ -29,6 +30,7 @@ import android.text.TextUtils
 import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -38,6 +40,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.PathParser
 import com.facebook.proguard.annotations.DoNotStrip
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.track.VideoTrack
@@ -53,10 +56,14 @@ import kotlin.math.abs
 /**
  * Pure Native Android Active Call Screen (Tier 3 Option A1).
  *
- * Opens in ~50ms directly from IncomingCallActivity or CallStyle Notification with ZERO React Native /
- * Hermes cold-start overhead. Renders full-screen LiveKit video via [TextureViewRenderer], a draggable
- * 4-corner rounded self-view PiP tile (tap to swap), full-bleed portrait backdrop for voice calls,
- * lock-screen & FLAG_SECURE protection, and native Android System Picture-in-Picture with mic/end controls.
+ * Matches Chatter's Obsidian Liquid Glass design system (`ActiveCallView.tsx` + `CallFullScreenBackdrop.tsx`):
+ * - Deep neutral obsidian canvas (#090A0D / #0B0D12) with full-bleed portrait backdrop & subtle vignette
+ * - Frosted Liquid Glass top status capsule (SignalBars + tabular timer) + bold participant header
+ * - Floating top-left Minimize and top-right Flip Camera glass circles (never overcrowding bottom bar!)
+ * - Voice calls: 3x2 Frosted Obsidian Liquid Glass console (Speaker, Video, Mute / Chat, End, Flip)
+ * - Video calls: Sleek 4-button Frosted Liquid Glass pill (Video, Speaker, Mute, End) that fits every screen
+ * - Draggable 4-corner rounded self-view PiP tile (tap to swap) + native Android System PiP
+ * - Crisp Lucide-matched vector glyphs with razor-thin glass specular hairlines & spring press feedback
  */
 @DoNotStrip
 class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
@@ -64,6 +71,18 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   companion object {
     private const val REQ_CALL_PERMISSIONS = 4401
     private const val REQ_CAMERA_PERMISSION = 4402
+
+    private val COLOR_OBSIDIAN_BG = Color.parseColor("#0B0D12")
+    private val COLOR_GLASS_CONSOLE = Color.argb(194, 16, 19, 25)    // rgba(16, 19, 25, 0.76)
+    private val COLOR_GLASS_PILL = Color.argb(160, 16, 19, 25)       // rgba(16, 19, 25, 0.63)
+    private val COLOR_GLASS_RIM = Color.argb(36, 255, 255, 255)      // rgba(255, 255, 255, 0.14)
+    private val COLOR_GLASS_RIM_SOFT = Color.argb(28, 255, 255, 255) // rgba(255, 255, 255, 0.11)
+    private val COLOR_BTN_IDLE = Color.argb(38, 255, 255, 255)       // rgba(255, 255, 255, 0.15)
+    private val COLOR_BTN_DISABLED = Color.argb(18, 255, 255, 255)   // rgba(255, 255, 255, 0.07)
+    private val COLOR_BTN_RIM_DISABLED = Color.argb(15, 255, 255, 255)
+    private val COLOR_ACTIVE_INK = Color.parseColor("#0B0D12")
+    private val COLOR_END_RED = Color.parseColor("#FF3B30")
+    private val COLOR_END_RIM = Color.argb(56, 255, 255, 255)
   }
 
   private val uiHandler = Handler(Looper.getMainLooper())
@@ -76,44 +95,64 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   private var isInPipMode: Boolean = false
   private var currentAvatarUrl: String = ""
   private var proximityWakeLock: PowerManager.WakeLock? = null
+  private var lastBarsShown: Boolean = true
 
   // Root & backdrop views
   private lateinit var rootLayout: FrameLayout
   private lateinit var fallbackInitialText: TextView
   private lateinit var backdropImage: ImageView
   private lateinit var dimOverlay: View
+  private lateinit var videoTopScrim: View
+  private lateinit var videoBottomScrim: View
 
   // LiveKit native TextureView video renderers
   private lateinit var primaryRenderer: TextureViewRenderer
   private lateinit var pipContainer: FrameLayout
   private lateinit var pipRenderer: TextureViewRenderer
-  private var primaryRendererInited = false
-  private var pipRendererInited = false
+  private var primaryRendererRoomId = 0
+  private var pipRendererRoomId = 0
   private var boundPrimaryTrack: VideoTrack? = null
   private var boundPipTrack: VideoTrack? = null
 
-  // Header & status views
+  // Top chrome (corner utilities + centered Liquid Glass header)
   private lateinit var topOverlay: FrameLayout
+  private lateinit var topCornerRow: FrameLayout
   private lateinit var minimizeBtn: FrameLayout
+  private lateinit var topFlipBtn: FrameLayout
+  private lateinit var centerHeader: LinearLayout
   private lateinit var signalBarsView: SignalQualityBarsView
   private lateinit var statusText: TextView
   private lateinit var nameText: TextView
-  private lateinit var remoteMutedPill: TextView
+  private lateinit var badgePill: TextView
+
+  // Compact System PiP overlay
   private lateinit var pipCompactOverlay: LinearLayout
   private lateinit var pipCompactName: TextView
   private lateinit var pipCompactTimer: TextView
 
-  // Bottom control bar & buttons
+  // Bottom controls: 3x2 Voice Console vs 4-button Video Pill
   private lateinit var bottomBarWrapper: FrameLayout
-  private lateinit var flipBtn: FrameLayout
-  private lateinit var flipIcon: ControlIconView
-  private lateinit var videoBtn: FrameLayout
-  private lateinit var videoIcon: ControlIconView
-  private lateinit var speakerBtn: FrameLayout
-  private lateinit var speakerIcon: ControlIconView
-  private lateinit var micBtn: FrameLayout
-  private lateinit var micIcon: ControlIconView
-  private lateinit var endBtn: FrameLayout
+  private lateinit var voiceConsoleBox: LinearLayout
+  private lateinit var voiceSpeakerBtn: FrameLayout
+  private lateinit var voiceSpeakerIcon: ControlIconView
+  private lateinit var voiceVideoBtn: FrameLayout
+  private lateinit var voiceVideoIcon: ControlIconView
+  private lateinit var voiceMicBtn: FrameLayout
+  private lateinit var voiceMicIcon: ControlIconView
+  private lateinit var voiceChatBtn: FrameLayout
+  private lateinit var voiceEndBtn: FrameLayout
+  private lateinit var voiceFlipBtn: FrameLayout
+  private lateinit var voiceFlipIcon: ControlIconView
+  private lateinit var voiceFlipLabel: TextView
+
+  private lateinit var videoPillDock: LinearLayout
+  private lateinit var videoCamBtn: FrameLayout
+  private lateinit var videoCamIcon: ControlIconView
+  private lateinit var videoSpeakerBtn: FrameLayout
+  private lateinit var videoSpeakerIcon: ControlIconView
+  private lateinit var videoMicBtn: FrameLayout
+  private lateinit var videoMicIcon: ControlIconView
+  private lateinit var videoEndBtn: FrameLayout
 
   private var topInsetPx = 0
   private var bottomInsetPx = 0
@@ -224,7 +263,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
-    if (snapshot.active && !isFinishing && !isDestroyed) {
+    if (snapshot.active && isVideoCallActive() && !isFinishing && !isDestroyed) {
       enterNativePip()
     }
   }
@@ -232,7 +271,14 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   @Deprecated("Deprecated in Java")
   override fun onBackPressed() {
     if (snapshot.active) {
-      enterNativePip()
+      if (isVideoCallActive()) {
+        enterNativePip()
+      } else {
+        try {
+          moveTaskToBack(true)
+        } catch (_: Throwable) {
+        }
+      }
     } else {
       finishAndRemoveTaskSafely()
     }
@@ -270,21 +316,67 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     uiHandler.removeCallbacks(autoHideControlsRunnable)
     NativeLiveKitEngine.removeListener(this)
     NativeLiveKitEngine.clearActivity(this)
-    detachAllRenderers()
-    try {
-      if (primaryRendererInited) primaryRenderer.release()
-    } catch (_: Throwable) {
-    }
-    try {
-      if (pipRendererInited) pipRenderer.release()
-    } catch (_: Throwable) {
-    }
+    detachAndReleaseRenderers()
     super.onDestroy()
+  }
+
+  /**
+   * Synchronously detaches any bound VideoTracks and releases both TextureViewRenderers
+   * BEFORE NativeLiveKitEngine disposes the Room (EglBase + PeerConnectionFactory).
+   * Safe to call multiple times (idempotent).
+   */
+  fun detachAndReleaseRenderers() {
+    if (!this::primaryRenderer.isInitialized) return
+    detachAllRenderers()
+    if (primaryRendererRoomId != 0) {
+      primaryRendererRoomId = 0
+      try {
+        primaryRenderer.release()
+      } catch (_: Throwable) {
+      }
+    }
+    if (this::pipRenderer.isInitialized && pipRendererRoomId != 0) {
+      pipRendererRoomId = 0
+      try {
+        pipRenderer.release()
+      } catch (_: Throwable) {
+      }
+    }
+    primaryRenderer.visibility = View.GONE
+    if (this::pipContainer.isInitialized) {
+      pipContainer.visibility = View.GONE
+    }
+  }
+
+  fun detachTrackIfBound(track: VideoTrack) {
+    if (!this::primaryRenderer.isInitialized) return
+    if (boundPrimaryTrack === track) {
+      try {
+        boundPrimaryTrack?.removeRenderer(primaryRenderer)
+      } catch (_: Throwable) {
+      }
+      boundPrimaryTrack = null
+      if (localVideoTrack === track) localVideoTrack = null
+      if (remoteVideoTrack === track) remoteVideoTrack = null
+      primaryRenderer.visibility = View.GONE
+    }
+    if (this::pipRenderer.isInitialized && boundPipTrack === track) {
+      try {
+        boundPipTrack?.removeRenderer(pipRenderer)
+      } catch (_: Throwable) {
+      }
+      boundPipTrack = null
+      if (localVideoTrack === track) localVideoTrack = null
+      if (remoteVideoTrack === track) remoteVideoTrack = null
+      if (this::pipContainer.isInitialized) {
+        pipContainer.visibility = View.GONE
+      }
+    }
   }
 
   fun finishAndRemoveTaskSafely() {
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+      if (isTaskRoot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         finishAndRemoveTask()
       } else {
         finish()
@@ -323,8 +415,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     }
     @Suppress("DEPRECATION")
     window.addFlags(
-      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-        WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON or
+      WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON or
         WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
         WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
     )
@@ -373,36 +464,89 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   private fun dpF(value: Float): Float =
     TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
 
+  private fun hairlinePx(): Int = maxOf(1, dpF(0.75f).toInt())
+
+  private fun makeGlassDrawable(
+    fillColor: Int,
+    cornerRadiusDp: Float = 999f,
+    strokeColor: Int = COLOR_GLASS_RIM,
+    oval: Boolean = false,
+  ): GradientDrawable {
+    return GradientDrawable().apply {
+      if (oval) {
+        shape = GradientDrawable.OVAL
+      } else {
+        cornerRadius = dpF(cornerRadiusDp)
+      }
+      setColor(fillColor)
+      setStroke(hairlinePx(), strokeColor)
+    }
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private fun attachSpringPress(view: View, scaleTo: Float = 0.91f) {
+    view.setOnTouchListener { v, event ->
+      if (!v.isEnabled) return@setOnTouchListener false
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          v.animate().cancel()
+          v.animate().scaleX(scaleTo).scaleY(scaleTo).setDuration(90L).start()
+        }
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          v.animate().cancel()
+          v.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+        }
+      }
+      false
+    }
+  }
+
+  private fun onCameraButtonClicked() {
+    if (snapshot.isCameraOff && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+      ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+    ) {
+      requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERMISSION)
+    } else {
+      NativeLiveKitEngine.toggleCamera()
+    }
+    resetAutoHideTimer()
+  }
+
   private fun buildUi() {
+    val screenWidthPx = resources.displayMetrics.widthPixels
+
     rootLayout = FrameLayout(this).apply {
-      setBackgroundColor(Color.parseColor("#0B1120"))
+      setBackgroundColor(COLOR_OBSIDIAN_BG)
     }
 
-    // 1. Portrait backdrop fallback (voice call / camera off)
+    // 1. Obsidian portrait backdrop (matches CallFullScreenBackdrop.tsx)
     val fallbackContainer = FrameLayout(this).apply {
       background = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
         intArrayOf(
-          Color.parseColor("#1F2937"),
-          Color.parseColor("#111827"),
-          Color.parseColor("#0B1120"),
+          Color.parseColor("#181B22"),
+          Color.parseColor("#0F1117"),
+          Color.parseColor("#090A0D"),
         )
       )
     }
     fallbackInitialText = TextView(this).apply {
       text = snapshot.peerName.trim().take(1).uppercase().ifEmpty { "?" }
-      setTextColor(Color.argb(190, 255, 255, 255))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 64f)
-      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+      setTextColor(Color.argb(215, 241, 242, 244))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 58f)
+      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
       gravity = Gravity.CENTER
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.parseColor("#334155"))
-      }
+      background = makeGlassDrawable(
+        fillColor = Color.parseColor("#1F232D"),
+        strokeColor = Color.argb(38, 255, 255, 255),
+        oval = true,
+      )
     }
     fallbackContainer.addView(
       fallbackInitialText,
-      FrameLayout.LayoutParams(dp(156), dp(156), Gravity.CENTER)
+      FrameLayout.LayoutParams(dp(144), dp(144), Gravity.CENTER).apply {
+        bottomMargin = dp(48)
+      }
     )
     rootLayout.addView(
       fallbackContainer,
@@ -418,8 +562,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
     )
 
+    // Deep obsidian veil matching CallFullScreenBackdrop.overallDim: rgba(10, 12, 16, 0.56)
     dimOverlay = View(this).apply {
-      setBackgroundColor(Color.argb(122, 0, 0, 0))
+      setBackgroundColor(Color.argb(143, 10, 12, 16))
     }
     rootLayout.addView(
       dimOverlay,
@@ -440,19 +585,44 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
     )
 
-    // 3. Draggable rounded corner PiP self-preview / swapped peer tile
+    // Subtle top & bottom gradient scrims over live video so glass pills stay crisp over bright scenes
+    videoTopScrim = View(this).apply {
+      visibility = View.GONE
+      background = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(Color.argb(150, 9, 10, 13), Color.TRANSPARENT)
+      )
+    }
+    rootLayout.addView(
+      videoTopScrim,
+      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(190), Gravity.TOP)
+    )
+
+    videoBottomScrim = View(this).apply {
+      visibility = View.GONE
+      background = GradientDrawable(
+        GradientDrawable.Orientation.BOTTOM_TOP,
+        intArrayOf(Color.argb(165, 9, 10, 13), Color.TRANSPARENT)
+      )
+    }
+    rootLayout.addView(
+      videoBottomScrim,
+      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(180), Gravity.BOTTOM)
+    )
+
+    // 3. Draggable 4-corner rounded PiP self-preview / swapped peer tile (matches ActiveCallView.tsx)
     pipContainer = FrameLayout(this).apply {
       visibility = View.GONE
-      background = GradientDrawable().apply {
-        setColor(Color.parseColor("#111827"))
-        cornerRadius = dpF(16f)
-        setStroke(dp(1), Color.argb(90, 255, 255, 255))
-      }
+      background = makeGlassDrawable(
+        fillColor = Color.parseColor("#12151C"),
+        cornerRadiusDp = 18f,
+        strokeColor = Color.argb(62, 255, 255, 255),
+      )
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-        elevation = dpF(12f)
+        elevation = dpF(10f)
         outlineProvider = object : ViewOutlineProvider() {
           override fun getOutline(view: View, outline: Outline) {
-            outline.setRoundRect(0, 0, view.width, view.height, dpF(16f))
+            outline.setRoundRect(0, 0, view.width, view.height, dpF(18f))
           }
         }
         clipToOutline = true
@@ -464,91 +634,150 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
     )
     attachPipDragAndSwap(pipContainer)
-    rootLayout.addView(pipContainer, FrameLayout.LayoutParams(dp(112), dp(160)))
+    rootLayout.addView(pipContainer, FrameLayout.LayoutParams(dp(108), dp(156)))
 
-    // 4. Top header overlay (Minimize/PiP button + Signal bars + Status/Timer + Name)
+    // 4. Top overlay: Corner utility buttons (Minimize left, Flip Camera right) + Liquid Glass header
     topOverlay = FrameLayout(this)
 
+    topCornerRow = FrameLayout(this)
     minimizeBtn = FrameLayout(this).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.argb(95, 15, 23, 42))
-      }
+      background = makeGlassDrawable(
+        fillColor = COLOR_GLASS_PILL,
+        strokeColor = Color.argb(42, 255, 255, 255),
+        oval = true,
+      )
       isClickable = true
       isFocusable = true
-      setOnClickListener { enterNativePip() }
+      setOnClickListener {
+        it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        enterNativePip()
+      }
     }
-    val minIcon = ControlIconView(this, ControlIconView.Kind.MINIMIZE, Color.WHITE)
-    minimizeBtn.addView(minIcon, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-    topOverlay.addView(
+    attachSpringPress(minimizeBtn, 0.90f)
+    minimizeBtn.addView(
+      ControlIconView(this, ControlIconView.Kind.MINIMIZE, Color.WHITE),
+      FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER),
+    )
+    topCornerRow.addView(
       minimizeBtn,
-      FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.START).apply {
-        leftMargin = dp(18)
-        topMargin = dp(14)
+      FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.START),
+    )
+
+    topFlipBtn = FrameLayout(this).apply {
+      background = makeGlassDrawable(
+        fillColor = COLOR_GLASS_PILL,
+        strokeColor = Color.argb(42, 255, 255, 255),
+        oval = true,
+      )
+      isClickable = true
+      isFocusable = true
+      visibility = View.GONE
+      setOnClickListener {
+        it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        NativeLiveKitEngine.switchCamera()
+        resetAutoHideTimer()
+      }
+    }
+    attachSpringPress(topFlipBtn, 0.90f)
+    topFlipBtn.addView(
+      ControlIconView(this, ControlIconView.Kind.FLIP_CAMERA, Color.WHITE),
+      FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER),
+    )
+    topCornerRow.addView(
+      topFlipBtn,
+      FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.END),
+    )
+
+    topOverlay.addView(
+      topCornerRow,
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        Gravity.TOP,
+      ).apply {
+        leftMargin = dp(16)
+        rightMargin = dp(16)
+        topMargin = dp(10)
       }
     )
 
-    val centerHeader = LinearLayout(this).apply {
+    // Centered Liquid Glass Status Capsule + Participant Name + Contextual Badge (matches CallFullScreenBackdrop.tsx)
+    centerHeader = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER_HORIZONTAL
     }
 
-    val statusRow = LinearLayout(this).apply {
+    val statusGlassPill = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER
+      setPadding(dp(13), dp(6), dp(13), dp(6))
+      background = makeGlassDrawable(
+        fillColor = COLOR_GLASS_PILL,
+        cornerRadiusDp = 999f,
+        strokeColor = Color.argb(42, 255, 255, 255),
+      )
     }
     signalBarsView = SignalQualityBarsView(this)
     statusText = TextView(this).apply {
       text = "Connecting..."
-      setTextColor(Color.argb(225, 255, 255, 255))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+      setTextColor(Color.argb(236, 255, 255, 255))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
       typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-      setShadowLayer(dpF(4f), 0f, dpF(1f), Color.argb(128, 0, 0, 0))
+      letterSpacing = 0.01f
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        fontFeatureSettings = "tnum"
+      }
     }
-    statusRow.addView(signalBarsView, LinearLayout.LayoutParams(dp(15), dp(12)).apply {
-      marginEnd = dp(8)
-    })
-    statusRow.addView(statusText, LinearLayout.LayoutParams(
-      LinearLayout.LayoutParams.WRAP_CONTENT,
-      LinearLayout.LayoutParams.WRAP_CONTENT,
-    ))
-    centerHeader.addView(statusRow)
+    statusGlassPill.addView(
+      signalBarsView,
+      LinearLayout.LayoutParams(dp(14), dp(11)).apply { marginEnd = dp(8) }
+    )
+    statusGlassPill.addView(
+      statusText,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+    )
+    centerHeader.addView(
+      statusGlassPill,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+    )
 
     nameText = TextView(this).apply {
       text = snapshot.peerName
       setTextColor(Color.WHITE)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
-      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+      typeface = Typeface.create("sans-serif", Typeface.BOLD)
+      letterSpacing = -0.02f
       gravity = Gravity.CENTER
       maxLines = 1
       ellipsize = TextUtils.TruncateAt.END
-      setShadowLayer(dpF(8f), 0f, dpF(2f), Color.argb(140, 0, 0, 0))
+      setShadowLayer(dpF(8f), 0f, dpF(2f), Color.argb(120, 0, 0, 0))
     }
-    centerHeader.addView(nameText, LinearLayout.LayoutParams(
-      LinearLayout.LayoutParams.MATCH_PARENT,
-      LinearLayout.LayoutParams.WRAP_CONTENT,
-    ).apply {
-      topMargin = dp(4)
-    })
+    centerHeader.addView(
+      nameText,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        topMargin = dp(10)
+      }
+    )
 
-    remoteMutedPill = TextView(this).apply {
-      text = "Muted"
-      setTextColor(Color.WHITE)
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+    badgePill = TextView(this).apply {
+      text = "Microphone muted"
+      setTextColor(Color.parseColor("#FECACA"))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
       typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
       setPadding(dp(12), dp(4), dp(12), dp(4))
-      background = GradientDrawable().apply {
-        setColor(Color.argb(135, 15, 23, 42))
-        cornerRadius = dpF(20f)
-      }
+      background = makeGlassDrawable(
+        fillColor = Color.argb(74, 239, 68, 68),
+        cornerRadiusDp = 999f,
+        strokeColor = Color.argb(90, 248, 113, 113),
+      )
       visibility = View.GONE
     }
-    centerHeader.addView(remoteMutedPill, LinearLayout.LayoutParams(
-      LinearLayout.LayoutParams.WRAP_CONTENT,
-      LinearLayout.LayoutParams.WRAP_CONTENT,
-    ).apply {
-      topMargin = dp(8)
-    })
+    centerHeader.addView(
+      badgePill,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        topMargin = dp(10)
+      }
+    )
 
     topOverlay.addView(
       centerHeader,
@@ -557,9 +786,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
         FrameLayout.LayoutParams.WRAP_CONTENT,
         Gravity.TOP or Gravity.CENTER_HORIZONTAL,
       ).apply {
-        leftMargin = dp(66)
-        rightMargin = dp(66)
-        topMargin = dp(16)
+        leftMargin = dp(24)
+        rightMargin = dp(24)
+        topMargin = dp(58)
       }
     )
 
@@ -607,81 +836,173 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       }
     )
 
-    // 6. Bottom frosted dark pill control dock
+    // 6. Bottom Controls Wrapper — swaps cleanly between 3x2 Voice Console and 4-Button Video Pill
     bottomBarWrapper = FrameLayout(this).apply {
-      setPadding(dp(20), 0, dp(20), dp(34))
+      setPadding(dp(16), 0, dp(16), dp(28))
     }
-    val pillDock = LinearLayout(this).apply {
+
+    // 6A. Voice Call: 3x2 Frosted Obsidian Liquid Glass Console (exact match to ActiveCallView.tsx)
+    val consoleWidthPx = minOf(screenWidthPx - dp(32), dp(348))
+    voiceConsoleBox = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER_HORIZONTAL
+      setPadding(dp(14), dp(20), dp(14), dp(20))
+      background = makeGlassDrawable(
+        fillColor = COLOR_GLASS_CONSOLE,
+        cornerRadiusDp = 34f,
+        strokeColor = COLOR_GLASS_RIM,
+      )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        elevation = dpF(8f)
+      }
+    }
+
+    val row1 = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER
-      setPadding(dp(14), dp(12), dp(14), dp(12))
-      background = GradientDrawable().apply {
-        setColor(Color.argb(210, 17, 24, 39))
-        cornerRadius = dpF(40f)
-        setStroke(dp(1), Color.argb(40, 255, 255, 255))
+    }
+    val row2 = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER
+    }
+
+    val (vSpkCol, vSpkBtn, vSpkIc, _) = makeConsoleItem(ControlIconView.Kind.SPEAKER_OFF, "Speaker") {
+      NativeLiveKitEngine.toggleSpeaker()
+    }
+    voiceSpeakerBtn = vSpkBtn
+    voiceSpeakerIcon = vSpkIc
+
+    val (vVidCol, vVidBtn, vVidIc, _) = makeConsoleItem(ControlIconView.Kind.VIDEO_OFF, "Video") {
+      onCameraButtonClicked()
+    }
+    voiceVideoBtn = vVidBtn
+    voiceVideoIcon = vVidIc
+
+    val (vMicCol, vMicBtn, vMicIc, _) = makeConsoleItem(ControlIconView.Kind.MIC_ON, "Mute") {
+      NativeLiveKitEngine.toggleMic()
+    }
+    voiceMicBtn = vMicBtn
+    voiceMicIcon = vMicIc
+
+    val (vChatCol, vChatBtn, _, _) = makeConsoleItem(ControlIconView.Kind.CHAT, "Chat") {
+      enterNativePip()
+    }
+    voiceChatBtn = vChatBtn
+
+    val (vEndCol, vEndBtn, _, _) = makeConsoleItem(
+      kind = ControlIconView.Kind.END_CALL,
+      label = "End",
+      bgColor = COLOR_END_RED,
+      strokeColor = COLOR_END_RIM,
+    ) {
+      NativeLiveKitEngine.endCall(this, notifyRemote = true, reason = "ended")
+    }
+    voiceEndBtn = vEndBtn
+
+    val (vFlipCol, vFlipBtn, vFlipIc, vFlipLbl) = makeConsoleItem(ControlIconView.Kind.FLIP_CAMERA, "Flip") {
+      if (!snapshot.isCameraOff) {
+        NativeLiveKitEngine.switchCamera()
       }
+    }
+    voiceFlipBtn = vFlipBtn
+    voiceFlipIcon = vFlipIc
+    voiceFlipLabel = vFlipLbl
+
+    val colLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    row1.addView(vSpkCol, LinearLayout.LayoutParams(colLp))
+    row1.addView(vVidCol, LinearLayout.LayoutParams(colLp))
+    row1.addView(vMicCol, LinearLayout.LayoutParams(colLp))
+
+    row2.addView(vChatCol, LinearLayout.LayoutParams(colLp))
+    row2.addView(vEndCol, LinearLayout.LayoutParams(colLp))
+    row2.addView(vFlipCol, LinearLayout.LayoutParams(colLp))
+
+    voiceConsoleBox.addView(
+      row1,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+    )
+    voiceConsoleBox.addView(
+      row2,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        topMargin = dp(18)
+      }
+    )
+
+    bottomBarWrapper.addView(
+      voiceConsoleBox,
+      FrameLayout.LayoutParams(
+        consoleWidthPx,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+      )
+    )
+
+    // 6B. Video Call: Sleek 4-Button Frosted Liquid Glass Pill (Video, Speaker, Mute, End — zero overflow!)
+    // Responsive sizing ensures clean fit on 320dp-480dp+ devices (max width ~288dp)
+    val compactScreen = screenWidthPx < dp(360)
+    val pillBtnSize = dp(if (compactScreen) 50 else 56)
+    val pillGap = dp(if (compactScreen) 10 else 13)
+    val pillPadH = dp(if (compactScreen) 10 else 12)
+    val pillPadV = dp(if (compactScreen) 8 else 10)
+
+    videoPillDock = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER
+      setPadding(pillPadH, pillPadV, pillPadH, pillPadV)
+      background = makeGlassDrawable(
+        fillColor = COLOR_GLASS_CONSOLE,
+        cornerRadiusDp = 999f,
+        strokeColor = COLOR_GLASS_RIM,
+      )
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-        elevation = dpF(10f)
+        elevation = dpF(8f)
       }
     }
 
-    val (flipWrap, flipIc) = makeControlButton(ControlIconView.Kind.FLIP_CAMERA) {
-      NativeLiveKitEngine.switchCamera()
-      resetAutoHideTimer()
+    val (pCamBtn, pCamIc) = makeCircleControlButton(ControlIconView.Kind.VIDEO_ON, iconSizeDp = 23) {
+      onCameraButtonClicked()
     }
-    flipBtn = flipWrap
-    flipIcon = flipIc
+    videoCamBtn = pCamBtn
+    videoCamIcon = pCamIc
 
-    val (videoWrap, videoIc) = makeControlButton(ControlIconView.Kind.VIDEO_ON) {
-      if (snapshot.isCameraOff && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
-      ) {
-        requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERMISSION)
-      } else {
-        NativeLiveKitEngine.toggleCamera()
-      }
-      resetAutoHideTimer()
-    }
-    videoBtn = videoWrap
-    videoIcon = videoIc
-
-    val (speakerWrap, speakerIc) = makeControlButton(ControlIconView.Kind.SPEAKER_ON) {
+    val (pSpkBtn, pSpkIc) = makeCircleControlButton(ControlIconView.Kind.SPEAKER_ON, iconSizeDp = 23) {
       NativeLiveKitEngine.toggleSpeaker()
       resetAutoHideTimer()
     }
-    speakerBtn = speakerWrap
-    speakerIcon = speakerIc
+    videoSpeakerBtn = pSpkBtn
+    videoSpeakerIcon = pSpkIc
 
-    val (micWrap, micIc) = makeControlButton(ControlIconView.Kind.MIC_ON) {
+    val (pMicBtn, pMicIc) = makeCircleControlButton(ControlIconView.Kind.MIC_ON, iconSizeDp = 23) {
       NativeLiveKitEngine.toggleMic()
       resetAutoHideTimer()
     }
-    micBtn = micWrap
-    micIcon = micIc
+    videoMicBtn = pMicBtn
+    videoMicIcon = pMicIc
 
-    val (endWrap, _) = makeControlButton(ControlIconView.Kind.END_CALL, bgColor = Color.parseColor("#FF3B30")) {
+    val (pEndBtn, _) = makeCircleControlButton(
+      kind = ControlIconView.Kind.END_CALL,
+      iconSizeDp = 23,
+      bgColor = COLOR_END_RED,
+      strokeColor = COLOR_END_RIM,
+    ) {
       NativeLiveKitEngine.endCall(this, notifyRemote = true, reason = "ended")
     }
-    endBtn = endWrap
+    videoEndBtn = pEndBtn
 
-    val btnLp = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
-      marginStart = dp(6)
-      marginEnd = dp(6)
-    }
-    pillDock.addView(flipBtn, btnLp)
-    pillDock.addView(videoBtn, LinearLayout.LayoutParams(btnLp))
-    pillDock.addView(speakerBtn, LinearLayout.LayoutParams(btnLp))
-    pillDock.addView(micBtn, LinearLayout.LayoutParams(btnLp))
-    pillDock.addView(endBtn, LinearLayout.LayoutParams(btnLp))
+    videoPillDock.addView(videoCamBtn, LinearLayout.LayoutParams(pillBtnSize, pillBtnSize))
+    videoPillDock.addView(videoSpeakerBtn, LinearLayout.LayoutParams(pillBtnSize, pillBtnSize).apply { marginStart = pillGap })
+    videoPillDock.addView(videoMicBtn, LinearLayout.LayoutParams(pillBtnSize, pillBtnSize).apply { marginStart = pillGap })
+    videoPillDock.addView(videoEndBtn, LinearLayout.LayoutParams(pillBtnSize, pillBtnSize).apply { marginStart = pillGap })
 
     bottomBarWrapper.addView(
-      pillDock,
+      videoPillDock,
       FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.WRAP_CONTENT,
         FrameLayout.LayoutParams.WRAP_CONTENT,
         Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
       )
     )
+
     rootLayout.addView(
       bottomBarWrapper,
       FrameLayout.LayoutParams(
@@ -696,8 +1017,8 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       topInsetPx = insets.systemWindowInsetTop
       @Suppress("DEPRECATION")
       bottomInsetPx = insets.systemWindowInsetBottom
-      topOverlay.setPadding(0, topInsetPx + dp(12), 0, 0)
-      bottomBarWrapper.setPadding(dp(20), 0, dp(20), bottomInsetPx + dp(28))
+      topOverlay.setPadding(0, topInsetPx + dp(6), 0, 0)
+      bottomBarWrapper.setPadding(dp(16), 0, dp(16), bottomInsetPx + dp(22))
       if (!pipInitializedPos && rootLayout.width > 0) {
         positionPipDefault()
       }
@@ -714,33 +1035,120 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     renderState()
   }
 
-  private fun makeControlButton(
+  private data class ConsoleItemViews(
+    val column: LinearLayout,
+    val button: FrameLayout,
+    val icon: ControlIconView,
+    val label: TextView,
+  )
+
+  private fun makeConsoleItem(
     kind: ControlIconView.Kind,
-    bgColor: Int = Color.argb(60, 255, 255, 255),
+    label: String,
+    bgColor: Int = COLOR_BTN_IDLE,
+    strokeColor: Int = COLOR_GLASS_RIM_SOFT,
+    onClick: () -> Unit,
+  ): ConsoleItemViews {
+    val col = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER_HORIZONTAL
+    }
+    val (btn, ic) = makeCircleControlButton(
+      kind = kind,
+      iconSizeDp = 23,
+      bgColor = bgColor,
+      strokeColor = strokeColor,
+      onClick = onClick,
+    )
+    val btnSize = dp(60)
+    col.addView(btn, LinearLayout.LayoutParams(btnSize, btnSize))
+
+    val lbl = TextView(this).apply {
+      text = label
+      setTextColor(Color.argb(238, 255, 255, 255))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+      gravity = Gravity.CENTER
+      maxLines = 1
+    }
+    col.addView(
+      lbl,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        topMargin = dp(7)
+      }
+    )
+    return ConsoleItemViews(col, btn, ic, lbl)
+  }
+
+  private fun makeCircleControlButton(
+    kind: ControlIconView.Kind,
+    iconSizeDp: Int = 23,
+    bgColor: Int = COLOR_BTN_IDLE,
+    strokeColor: Int = COLOR_GLASS_RIM_SOFT,
     onClick: () -> Unit,
   ): Pair<FrameLayout, ControlIconView> {
     val icon = ControlIconView(this, kind, Color.WHITE)
     val btn = FrameLayout(this).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(bgColor)
-      }
+      background = makeGlassDrawable(fillColor = bgColor, strokeColor = strokeColor, oval = true)
       isClickable = true
       isFocusable = true
-      setOnClickListener { onClick() }
+      setOnClickListener {
+        it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        onClick()
+      }
     }
-    btn.addView(icon, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+    attachSpringPress(btn, 0.90f)
+    btn.addView(icon, FrameLayout.LayoutParams(dp(iconSizeDp), dp(iconSizeDp), Gravity.CENTER))
     return Pair(btn, icon)
   }
 
-  private fun styleToggleButton(btn: FrameLayout, icon: ControlIconView, activeHighlight: Boolean) {
+  private fun styleToggleButton(
+    btn: FrameLayout,
+    icon: ControlIconView,
+    activeHighlight: Boolean,
+    disabled: Boolean = false,
+  ) {
+    btn.isEnabled = !disabled
     val bg = btn.background as? GradientDrawable
-    if (activeHighlight) {
-      bg?.setColor(Color.WHITE)
-      icon.setTint(Color.parseColor("#0F172A"))
-    } else {
-      bg?.setColor(Color.argb(54, 255, 255, 255))
-      icon.setTint(Color.WHITE)
+    when {
+      disabled -> {
+        bg?.setColor(COLOR_BTN_DISABLED)
+        bg?.setStroke(hairlinePx(), COLOR_BTN_RIM_DISABLED)
+        icon.setTint(Color.argb(96, 255, 255, 255))
+      }
+      activeHighlight -> {
+        bg?.setColor(Color.WHITE)
+        bg?.setStroke(hairlinePx(), Color.WHITE)
+        icon.setTint(COLOR_ACTIVE_INK)
+      }
+      else -> {
+        bg?.setColor(COLOR_BTN_IDLE)
+        bg?.setStroke(hairlinePx(), COLOR_GLASS_RIM_SOFT)
+        icon.setTint(Color.WHITE)
+      }
+    }
+  }
+
+  private fun animateBarVisibility(view: View, show: Boolean, slideYDp: Float) {
+    view.animate().cancel()
+    if (show) {
+      if (view.visibility != View.VISIBLE) {
+        view.alpha = 0f
+        view.translationY = dpF(slideYDp)
+        view.visibility = View.VISIBLE
+      }
+      view.animate().alpha(1f).translationY(0f).setDuration(190L).start()
+    } else if (view.visibility == View.VISIBLE) {
+      view.animate()
+        .alpha(0f)
+        .translationY(dpF(slideYDp))
+        .setDuration(170L)
+        .withEndAction {
+          if (!controlsVisible || isInPipMode) {
+            view.visibility = View.GONE
+          }
+        }
+        .start()
     }
   }
 
@@ -756,31 +1164,92 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     }
 
     signalBarsView.setQuality(s.connectionQuality, s.status)
-    remoteMutedPill.visibility = if (s.remoteAudioMuted && !isInPipMode) View.VISIBLE else View.GONE
 
-    // Update control icons & active states
-    flipBtn.visibility = if (!s.isCameraOff) View.VISIBLE else View.GONE
-    videoIcon.setKind(if (s.isCameraOff) ControlIconView.Kind.VIDEO_OFF else ControlIconView.Kind.VIDEO_ON)
-    styleToggleButton(videoBtn, videoIcon, activeHighlight = s.isCameraOff && s.callType == "video")
+    // Contextual badge pill (On Hold > Microphone muted)
+    when {
+      isInPipMode -> badgePill.visibility = View.GONE
+      s.isOnExternalHold -> {
+        badgePill.text = "On hold"
+        badgePill.setTextColor(Color.parseColor("#FEF3C7"))
+        badgePill.background = makeGlassDrawable(
+          fillColor = Color.argb(74, 245, 158, 11),
+          cornerRadiusDp = 999f,
+          strokeColor = Color.argb(108, 251, 191, 36),
+        )
+        badgePill.visibility = View.VISIBLE
+      }
+      s.remoteAudioMuted -> {
+        badgePill.text = "Microphone muted"
+        badgePill.setTextColor(Color.parseColor("#FECACA"))
+        badgePill.background = makeGlassDrawable(
+          fillColor = Color.argb(74, 239, 68, 68),
+          cornerRadiusDp = 999f,
+          strokeColor = Color.argb(90, 248, 113, 113),
+        )
+        badgePill.visibility = View.VISIBLE
+      }
+      else -> badgePill.visibility = View.GONE
+    }
 
-    speakerIcon.setKind(if (s.isSpeakerOn) ControlIconView.Kind.SPEAKER_ON else ControlIconView.Kind.SPEAKER_OFF)
-    styleToggleButton(speakerBtn, speakerIcon, activeHighlight = s.isSpeakerOn)
+    val hasAnyVideo = primaryRenderer.visibility == View.VISIBLE
+    val isVoiceLayout = s.callType == "voice" && !hasAnyVideo
 
-    micIcon.setKind(if (s.isMicMuted) ControlIconView.Kind.MIC_OFF else ControlIconView.Kind.MIC_ON)
-    styleToggleButton(micBtn, micIcon, activeHighlight = s.isMicMuted)
+    // Switch cleanly between 3x2 Voice Console and 4-Button Video Pill
+    voiceConsoleBox.visibility = if (isVoiceLayout) View.VISIBLE else View.GONE
+    videoPillDock.visibility = if (isVoiceLayout) View.GONE else View.VISIBLE
+
+    // Top-right Flip Camera button shown on video calls whenever local camera is active
+    topFlipBtn.visibility = if (!isVoiceLayout && !s.isCameraOff) View.VISIBLE else View.GONE
+
+    // Sync Voice Console button states
+    voiceSpeakerIcon.setKind(if (s.isSpeakerOn) ControlIconView.Kind.SPEAKER_ON else ControlIconView.Kind.SPEAKER_OFF)
+    styleToggleButton(voiceSpeakerBtn, voiceSpeakerIcon, activeHighlight = s.isSpeakerOn)
+
+    voiceVideoIcon.setKind(if (s.isCameraOff) ControlIconView.Kind.VIDEO_OFF else ControlIconView.Kind.VIDEO_ON)
+    styleToggleButton(voiceVideoBtn, voiceVideoIcon, activeHighlight = !s.isCameraOff)
+
+    voiceMicIcon.setKind(if (s.isMicMuted) ControlIconView.Kind.MIC_OFF else ControlIconView.Kind.MIC_ON)
+    styleToggleButton(voiceMicBtn, voiceMicIcon, activeHighlight = s.isMicMuted)
+
+    styleToggleButton(voiceFlipBtn, voiceFlipIcon, activeHighlight = false, disabled = s.isCameraOff)
+    voiceFlipLabel.setTextColor(
+      if (s.isCameraOff) Color.argb(102, 255, 255, 255) else Color.argb(238, 255, 255, 255)
+    )
+
+    // Sync Video Pill button states
+    videoCamIcon.setKind(if (s.isCameraOff) ControlIconView.Kind.VIDEO_OFF else ControlIconView.Kind.VIDEO_ON)
+    styleToggleButton(videoCamBtn, videoCamIcon, activeHighlight = s.isCameraOff)
+
+    videoSpeakerIcon.setKind(if (s.isSpeakerOn) ControlIconView.Kind.SPEAKER_ON else ControlIconView.Kind.SPEAKER_OFF)
+    styleToggleButton(videoSpeakerBtn, videoSpeakerIcon, activeHighlight = s.isSpeakerOn)
+
+    videoMicIcon.setKind(if (s.isMicMuted) ControlIconView.Kind.MIC_OFF else ControlIconView.Kind.MIC_ON)
+    styleToggleButton(videoMicBtn, videoMicIcon, activeHighlight = s.isMicMuted)
 
     // System PiP vs full-screen visibility
-    val hasAnyVideo = primaryRenderer.visibility == View.VISIBLE
     if (isInPipMode) {
+      topOverlay.animate().cancel()
+      bottomBarWrapper.animate().cancel()
       topOverlay.visibility = View.GONE
       bottomBarWrapper.visibility = View.GONE
+      videoTopScrim.visibility = View.GONE
+      videoBottomScrim.visibility = View.GONE
       pipContainer.visibility = View.GONE
       pipCompactOverlay.visibility = if (hasAnyVideo) View.GONE else View.VISIBLE
+      lastBarsShown = false
     } else {
       pipCompactOverlay.visibility = View.GONE
       val showBars = controlsVisible || !shouldAllowAutoHideControls()
-      topOverlay.visibility = if (showBars) View.VISIBLE else View.GONE
-      bottomBarWrapper.visibility = if (showBars) View.VISIBLE else View.GONE
+      if (showBars != lastBarsShown) {
+        lastBarsShown = showBars
+        animateBarVisibility(topOverlay, showBars, -10f)
+        animateBarVisibility(bottomBarWrapper, showBars, 14f)
+      } else {
+        topOverlay.visibility = if (showBars) View.VISIBLE else View.GONE
+        bottomBarWrapper.visibility = if (showBars) View.VISIBLE else View.GONE
+      }
+      videoTopScrim.visibility = if (hasAnyVideo && showBars) View.VISIBLE else View.GONE
+      videoBottomScrim.visibility = if (hasAnyVideo && showBars) View.VISIBLE else View.GONE
       pipContainer.visibility = if (boundPipTrack != null) View.VISIBLE else View.GONE
     }
 
@@ -797,7 +1266,30 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     } else {
       uiHandler.removeCallbacks(autoHideControlsRunnable)
     }
+    syncScreenOnFlag()
     syncProximityWakeLock()
+  }
+
+  private fun isVideoCallActive(): Boolean {
+    return snapshot.callType == "video" ||
+      (this::primaryRenderer.isInitialized && primaryRenderer.visibility == View.VISIBLE)
+  }
+
+  private fun syncScreenOnFlag() {
+    val shouldKeepOn = snapshot.active && (
+      isVideoCallActive() ||
+        snapshot.status == "calling" ||
+        snapshot.status == "ringing" ||
+        snapshot.status == "connecting"
+    )
+    try {
+      if (shouldKeepOn) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      } else {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      }
+    } catch (_: Throwable) {
+    }
   }
 
   private fun syncProximityWakeLock() {
@@ -856,6 +1348,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   private fun updateStatusAndTimerText() {
     val s = snapshot
     val label = when {
+      s.isOnExternalHold -> "On hold"
       s.status == "connected" && s.connectedAtMs > 0L -> {
         val elapsedSec = ((System.currentTimeMillis() - s.connectedAtMs) / 1000L).coerceAtLeast(0L)
         val mins = elapsedSec / 60L
@@ -930,59 +1423,77 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       }
     }
 
+    val activeRoomId = NativeLiveKitEngine.getActiveRoomIdentity()
+
     // Bind primary renderer
-    if (boundPrimaryTrack !== desiredPrimary) {
+    if (boundPrimaryTrack !== desiredPrimary || (desiredPrimary != null && primaryRendererRoomId != activeRoomId)) {
       try {
         boundPrimaryTrack?.removeRenderer(primaryRenderer)
       } catch (_: Throwable) {
       }
-      boundPrimaryTrack = desiredPrimary
+      boundPrimaryTrack = null
       if (desiredPrimary != null) {
-        if (!primaryRendererInited) {
-          primaryRendererInited = NativeLiveKitEngine.initVideoRenderer(primaryRenderer)
-          if (primaryRendererInited) {
+        if (primaryRendererRoomId != 0 && primaryRendererRoomId != activeRoomId) {
+          primaryRendererRoomId = 0
+          try {
+            primaryRenderer.release()
+          } catch (_: Throwable) {
+          }
+        }
+        if (primaryRendererRoomId == 0) {
+          primaryRendererRoomId = NativeLiveKitEngine.initVideoRenderer(primaryRenderer)
+          if (primaryRendererRoomId != 0) {
             primaryRenderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
           }
         }
-        if (primaryRendererInited) {
+        if (primaryRendererRoomId != 0) {
           try {
             desiredPrimary.addRenderer(primaryRenderer)
+            boundPrimaryTrack = desiredPrimary
           } catch (_: Throwable) {
           }
         }
       }
     }
-    if (primaryRendererInited) {
+    if (primaryRendererRoomId != 0) {
       primaryRenderer.setMirror(primaryMirror)
     }
-    primaryRenderer.visibility = if (desiredPrimary != null) View.VISIBLE else View.GONE
+    primaryRenderer.visibility = if (boundPrimaryTrack != null) View.VISIBLE else View.GONE
 
     // Bind corner PiP renderer
-    if (boundPipTrack !== desiredPip) {
+    if (boundPipTrack !== desiredPip || (desiredPip != null && pipRendererRoomId != activeRoomId)) {
       try {
         boundPipTrack?.removeRenderer(pipRenderer)
       } catch (_: Throwable) {
       }
-      boundPipTrack = desiredPip
+      boundPipTrack = null
       if (desiredPip != null) {
-        if (!pipRendererInited) {
-          pipRendererInited = NativeLiveKitEngine.initVideoRenderer(pipRenderer)
-          if (pipRendererInited) {
+        if (pipRendererRoomId != 0 && pipRendererRoomId != activeRoomId) {
+          pipRendererRoomId = 0
+          try {
+            pipRenderer.release()
+          } catch (_: Throwable) {
+          }
+        }
+        if (pipRendererRoomId == 0) {
+          pipRendererRoomId = NativeLiveKitEngine.initVideoRenderer(pipRenderer)
+          if (pipRendererRoomId != 0) {
             pipRenderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
           }
         }
-        if (pipRendererInited) {
+        if (pipRendererRoomId != 0) {
           try {
             desiredPip.addRenderer(pipRenderer)
+            boundPipTrack = desiredPip
           } catch (_: Throwable) {
           }
         }
       }
     }
-    if (pipRendererInited) {
+    if (pipRendererRoomId != 0) {
       pipRenderer.setMirror(pipMirror)
     }
-    pipContainer.visibility = if (desiredPip != null && !isInPipMode) View.VISIBLE else View.GONE
+    pipContainer.visibility = if (boundPipTrack != null && !isInPipMode) View.VISIBLE else View.GONE
   }
 
   private fun detachAllRenderers() {
@@ -1004,12 +1515,13 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     if (parentW <= 0 || parentH <= 0) return
     pipInitializedPos = true
     val margin = dp(16)
-    val pipW = dp(112)
-    val pipH = dp(160)
+    val pipW = dp(108)
+    val pipH = dp(156)
     pipContainer.x = (parentW - pipW - margin).toFloat()
-    pipContainer.y = (parentH - pipH - bottomInsetPx - dp(126)).coerceAtLeast(topInsetPx + dp(96)).toFloat()
+    pipContainer.y = (parentH - pipH - bottomInsetPx - dp(122)).coerceAtLeast(topInsetPx + dp(112)).toFloat()
   }
 
+  @SuppressLint("ClickableViewAccessibility")
   private fun attachPipDragAndSwap(target: View) {
     var downRawX = 0f
     var downRawY = 0f
@@ -1034,22 +1546,21 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
             moved = true
           }
           val maxX = (rootLayout.width - v.width - dp(12)).coerceAtLeast(dp(12)).toFloat()
-          val maxY = (rootLayout.height - v.height - bottomInsetPx - dp(112)).coerceAtLeast(topInsetPx + dp(72)).toFloat()
+          val maxY = (rootLayout.height - v.height - bottomInsetPx - dp(110)).coerceAtLeast(topInsetPx + dp(72)).toFloat()
           v.x = (startX + dx).coerceIn(dp(12).toFloat(), maxX)
           v.y = (startY + dy).coerceIn((topInsetPx + dp(72)).toFloat(), maxY)
           true
         }
         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
           if (!moved) {
-            // Tap to swap local and remote video
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             isSwapped = !isSwapped
             bindVideoRenderers()
           } else {
-            // Snap smoothly to nearest corner
             val margin = dp(16).toFloat()
             val maxX = (rootLayout.width - v.width - margin).coerceAtLeast(margin)
-            val minY = (topInsetPx + dp(88)).toFloat()
-            val maxY = (rootLayout.height - v.height - bottomInsetPx - dp(122)).toFloat().coerceAtLeast(minY)
+            val minY = (topInsetPx + dp(104)).toFloat()
+            val maxY = (rootLayout.height - v.height - bottomInsetPx - dp(120)).toFloat().coerceAtLeast(minY)
             val snapX = if (v.x + v.width / 2f < rootLayout.width / 2f) margin else maxX
             val snapY = if (v.y + v.height / 2f < rootLayout.height / 2f) minY else maxY
             v.animate().x(snapX).y(snapY).setDuration(180L).start()
@@ -1103,7 +1614,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
     builder.setActions(listOf(micAction, endAction))
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      builder.setAutoEnterEnabled(true)
+      builder.setAutoEnterEnabled(isVideoCallActive())
       builder.setSeamlessResizeEnabled(true)
     }
     return builder.build()
@@ -1119,7 +1630,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   }
 
   private fun enterNativePip() {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    if (isVideoCallActive() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       try {
         val params = buildPipParams() ?: return
         enterPictureInPictureMode(params)
@@ -1228,7 +1739,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       val heights = floatArrayOf(0.45f, 0.72f, 1.0f)
       var x = 0f
       for (i in heights.indices) {
-        paint.color = if (i < activeBars) activeColor else Color.argb(75, 255, 255, 255)
+        paint.color = if (i < activeBars) activeColor else Color.argb(72, 255, 255, 255)
         val bh = h * heights[i]
         canvas.drawRoundRect(RectF(x, h - bh, x + barW, h), r, r, paint)
         x += barW + gap
@@ -1236,6 +1747,11 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     }
   }
 
+  /**
+   * Pixel-exact Lucide 24x24 vector icon renderer using AndroidX [PathParser] with the verbatim
+   * `lucide-react-native` SVG path definitions used across the rest of the Chatter app.
+   * Paths are parsed once and cached in [pathCache] for zero allocations in [onDraw].
+   */
   private class ControlIconView(
     context: Context,
     private var kind: Kind,
@@ -1246,8 +1762,63 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       SPEAKER_ON, SPEAKER_OFF,
       VIDEO_ON, VIDEO_OFF,
       FLIP_CAMERA,
+      CHAT,
       END_CALL,
       MINIMIZE,
+    }
+
+    companion object {
+      private val pathCache = HashMap<String, Path>()
+
+      private fun cachedPath(d: String): Path {
+        return synchronized(pathCache) {
+          pathCache.getOrPut(d) {
+            try {
+              PathParser.createPathFromPathData(d)
+            } catch (_: Throwable) {
+              Path()
+            }
+          }
+        }
+      }
+
+      // Exact lucide-react-native SVG paths (with spaced numbers for guaranteed Android PathParser compatibility)
+      private const val MIC_STEM = "M 12 19 v 3"
+      private const val MIC_CRADLE = "M 19 10 v 2 a 7 7 0 0 1 -14 0 v -2"
+
+      private const val MIC_OFF_TOP = "M 15 9.34 V 5 a 3 3 0 0 0 -5.68 -1.33"
+      private const val MIC_OFF_CRADLE_L = "M 16.95 16.95 A 7 7 0 0 1 5 12 v -2"
+      private const val MIC_OFF_CRADLE_R = "M 18.89 13.23 A 7 7 0 0 0 19 12 v -2"
+      private const val MIC_OFF_BOTTOM = "M 9 9 v 3 a 3 3 0 0 0 5.12 2.12"
+      private const val SLASH_TL_BR = "M 2 2 L 22 22"
+
+      private const val VOL_BODY =
+        "M 11 4.702 a 0.705 0.705 0 0 0 -1.203 -0.498 L 6.413 7.587 A 1.4 1.4 0 0 1 5.416 8 H 3 a 1 1 0 0 0 -1 1 v 6 a 1 1 0 0 0 1 1 h 2.416 a 1.4 1.4 0 0 1 0.997 0.413 l 3.383 3.384 A 0.705 0.705 0 0 0 11 19.298 Z"
+      private const val VOL_WAVE_1 = "M 16 9 a 5 5 0 0 1 0 6"
+      private const val VOL_WAVE_2 = "M 19.364 18.364 a 9 9 0 0 0 0 -12.728"
+
+      private const val VIDEO_LENS =
+        "M 16 13 l 5.223 3.482 a 0.5 0.5 0 0 0 0.777 -0.416 V 7.87 a 0.5 0.5 0 0 0 -0.752 -0.432 L 16 10.5"
+      private const val VIDEO_OFF_TOP =
+        "M 10.66 6 H 14 a 2 2 0 0 1 2 2 v 2.5 l 5.248 -3.062 A 0.5 0.5 0 0 1 22 7.87 v 8.196"
+      private const val VIDEO_OFF_BOT = "M 16 16 a 2 2 0 0 1 -2 2 H 4 a 2 2 0 0 1 -2 -2 V 8 a 2 2 0 0 1 2 -2 h 2"
+
+      private const val SWITCH_CAM_L = "M 11 19 H 4 a 2 2 0 0 1 -2 -2 V 7 a 2 2 0 0 1 2 -2 h 5"
+      private const val SWITCH_CAM_R = "M 13 5 h 7 a 2 2 0 0 1 2 2 v 10 a 2 2 0 0 1 -2 2 h -5"
+      private const val SWITCH_CAM_ARR_B = "M 18 22 l -3 -3 l 3 -3"
+      private const val SWITCH_CAM_ARR_T = "M 6 2 l 3 3 l -3 3"
+
+      private const val CHAT_BUBBLE =
+        "M 22 17 a 2 2 0 0 1 -2 2 H 6.828 a 2 2 0 0 0 -1.414 0.586 l -2.202 2.202 A 0.71 0.71 0 0 1 2 21.286 V 5 a 2 2 0 0 1 2 -2 h 16 a 2 2 0 0 1 2 2 Z"
+
+      // Exact Lucide PhoneOff (slash runs top-right (22,2) -> bottom-left (2,22)!)
+      private const val PHONE_OFF_LOWER =
+        "M 10.1 13.9 a 14 14 0 0 0 3.732 2.668 a 1 1 0 0 0 1.213 -0.303 l 0.355 -0.465 A 2 2 0 0 1 17 15 h 3 a 2 2 0 0 1 2 2 v 3 a 2 2 0 0 1 -2 2 a 18 18 0 0 1 -12.728 -5.272"
+      private const val PHONE_OFF_UPPER =
+        "M 4.76 13.582 A 18 18 0 0 1 2 4 a 2 2 0 0 1 2 -2 h 3 a 2 2 0 0 1 2 2 v 3 a 2 2 0 0 1 -0.8 1.6 l -0.468 0.351 a 1 1 0 0 0 -0.292 1.233 a 14 14 0 0 0 0.244 0.473"
+      private const val PHONE_OFF_SLASH = "M 22 2 L 2 22"
+
+      private const val CHEVRON_DOWN = "M 6 9 l 6 6 l 6 -6"
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1257,6 +1828,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       strokeJoin = Paint.Join.ROUND
       strokeWidth = 2.0f
     }
+
+    private val micRect = RectF(9f, 2f, 15f, 15f)
+    private val videoRect = RectF(2f, 6f, 16f, 18f)
 
     fun setKind(next: Kind) {
       if (kind != next) {
@@ -1281,82 +1855,63 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       canvas.scale(scale, scale)
 
       when (kind) {
-        Kind.MIC_ON, Kind.MIC_OFF -> {
-          canvas.drawRoundRect(RectF(9f, 2f, 15f, 13f), 3f, 3f, strokePaint)
-          canvas.drawArc(RectF(5f, 6f, 19f, 18f), 0f, 180f, false, strokePaint)
-          canvas.drawLine(12f, 18f, 12f, 22f, strokePaint)
-          canvas.drawLine(8f, 22f, 16f, 22f, strokePaint)
-          if (kind == Kind.MIC_OFF) {
-            canvas.drawLine(3f, 3f, 21f, 21f, strokePaint)
-          }
+        Kind.MIC_ON -> {
+          canvas.drawRoundRect(micRect, 3f, 3f, strokePaint)
+          canvas.drawPath(cachedPath(MIC_CRADLE), strokePaint)
+          canvas.drawPath(cachedPath(MIC_STEM), strokePaint)
         }
 
-        Kind.SPEAKER_ON, Kind.SPEAKER_OFF -> {
-          val p = Path().apply {
-            moveTo(11f, 5f)
-            lineTo(6f, 9f)
-            lineTo(2f, 9f)
-            lineTo(2f, 15f)
-            lineTo(6f, 15f)
-            lineTo(11f, 19f)
-            close()
-          }
-          canvas.drawPath(p, strokePaint)
-          if (kind == Kind.SPEAKER_ON) {
-            canvas.drawArc(RectF(12f, 8.5f, 16.5f, 15.5f), -50f, 100f, false, strokePaint)
-            canvas.drawArc(RectF(14.5f, 5.5f, 21f, 18.5f), -50f, 100f, false, strokePaint)
-          } else {
-            canvas.drawArc(RectF(12f, 9f, 16f, 15f), -45f, 90f, false, strokePaint)
-          }
+        Kind.MIC_OFF -> {
+          canvas.drawPath(cachedPath(MIC_STEM), strokePaint)
+          canvas.drawPath(cachedPath(MIC_OFF_TOP), strokePaint)
+          canvas.drawPath(cachedPath(MIC_OFF_CRADLE_L), strokePaint)
+          canvas.drawPath(cachedPath(MIC_OFF_CRADLE_R), strokePaint)
+          canvas.drawPath(cachedPath(MIC_OFF_BOTTOM), strokePaint)
+          canvas.drawPath(cachedPath(SLASH_TL_BR), strokePaint)
         }
 
-        Kind.VIDEO_ON, Kind.VIDEO_OFF -> {
-          canvas.drawRoundRect(RectF(2f, 6f, 15.5f, 18f), 2.5f, 2.5f, strokePaint)
-          val lens = Path().apply {
-            moveTo(15.5f, 10f)
-            lineTo(21.5f, 6.8f)
-            lineTo(21.5f, 17.2f)
-            lineTo(15.5f, 14f)
-          }
-          canvas.drawPath(lens, strokePaint)
-          if (kind == Kind.VIDEO_OFF) {
-            canvas.drawLine(3f, 3f, 21f, 21f, strokePaint)
-          }
+        Kind.SPEAKER_ON -> {
+          canvas.drawPath(cachedPath(VOL_BODY), strokePaint)
+          canvas.drawPath(cachedPath(VOL_WAVE_1), strokePaint)
+          canvas.drawPath(cachedPath(VOL_WAVE_2), strokePaint)
+        }
+
+        Kind.SPEAKER_OFF -> {
+          canvas.drawPath(cachedPath(VOL_BODY), strokePaint)
+          canvas.drawPath(cachedPath(VOL_WAVE_1), strokePaint)
+        }
+
+        Kind.VIDEO_ON -> {
+          canvas.drawRoundRect(videoRect, 2f, 2f, strokePaint)
+          canvas.drawPath(cachedPath(VIDEO_LENS), strokePaint)
+        }
+
+        Kind.VIDEO_OFF -> {
+          canvas.drawPath(cachedPath(VIDEO_OFF_TOP), strokePaint)
+          canvas.drawPath(cachedPath(VIDEO_OFF_BOT), strokePaint)
+          canvas.drawPath(cachedPath(SLASH_TL_BR), strokePaint)
         }
 
         Kind.FLIP_CAMERA -> {
-          canvas.drawArc(RectF(4f, 4f, 20f, 20f), 20f, 140f, false, strokePaint)
-          canvas.drawArc(RectF(4f, 4f, 20f, 20f), 200f, 140f, false, strokePaint)
-          // Arrow heads
-          canvas.drawLine(19f, 10f, 21.5f, 13.5f, strokePaint)
-          canvas.drawLine(19f, 10f, 15.8f, 12.2f, strokePaint)
-          canvas.drawLine(5f, 14f, 2.5f, 10.5f, strokePaint)
-          canvas.drawLine(5f, 14f, 8.2f, 11.8f, strokePaint)
+          canvas.drawPath(cachedPath(SWITCH_CAM_L), strokePaint)
+          canvas.drawPath(cachedPath(SWITCH_CAM_R), strokePaint)
+          canvas.drawCircle(12f, 12f, 3f, strokePaint)
+          canvas.drawPath(cachedPath(SWITCH_CAM_ARR_B), strokePaint)
+          canvas.drawPath(cachedPath(SWITCH_CAM_ARR_T), strokePaint)
+        }
+
+        Kind.CHAT -> {
+          canvas.drawPath(cachedPath(CHAT_BUBBLE), strokePaint)
         }
 
         Kind.END_CALL -> {
-          // Horizontal hang-up handset
-          val p = Path().apply {
-            moveTo(3f, 14.2f)
-            quadTo(12f, 7.5f, 21f, 14.2f)
-            lineTo(19.2f, 16.5f)
-            quadTo(16.8f, 14.6f, 15.2f, 14.3f)
-            lineTo(14.5f, 12.3f)
-            quadTo(12f, 11.7f, 9.5f, 12.3f)
-            lineTo(8.8f, 14.3f)
-            quadTo(7.2f, 14.6f, 4.8f, 16.5f)
-            close()
-          }
-          canvas.drawPath(p, strokePaint)
+          canvas.drawPath(cachedPath(PHONE_OFF_LOWER), strokePaint)
+          canvas.drawPath(cachedPath(PHONE_OFF_UPPER), strokePaint)
+          canvas.drawPath(cachedPath(PHONE_OFF_SLASH), strokePaint)
         }
 
         Kind.MINIMIZE -> {
-          val p = Path().apply {
-            moveTo(6f, 9f)
-            lineTo(12f, 15f)
-            lineTo(18f, 9f)
-          }
-          canvas.drawPath(p, strokePaint)
+          canvas.drawPath(cachedPath(CHEVRON_DOWN), strokePaint)
         }
       }
 

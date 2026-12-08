@@ -23,6 +23,7 @@ import {
 import {
   acceptNativeIncomingCall,
   endNativeCall,
+  handleNativeCallHandledElsewhere,
   handleNativeRemoteCancelled,
   isNativeCallEngineAvailable,
   prewarmNativeIncomingCall,
@@ -33,6 +34,7 @@ import {
   startNativeOutgoingCall,
   stopNativeCallForegroundService,
   updateNativeCallPipState,
+  type NativeCallStateEvent,
 } from '../lib/callPush';
 import type { ConnectionQualityLevel } from '../components/call/SignalBars';
 
@@ -153,6 +155,7 @@ interface CallState {
   prewarmIncomingCall: (data: any) => void;
   clearPreConnectCall: (roomName?: string | null) => void;
   handleRemoteCallCancelled: (roomName?: string | null, forceIfConnecting?: boolean) => void;
+  syncNativeCallState: (event: NativeCallStateEvent) => void;
   handleNativeCallEnded: (event: { roomName: string; peerId: string; notifyRemote: boolean; reason: string }) => void;
   receivePushCall: (data: any, autoAccept?: boolean) => Promise<void>;
   answerCall: () => Promise<void>;
@@ -399,7 +402,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     socket.off('callHold');
 
     socket.on('incomingCall', (data: any) => {
-      const { callActive, caller, roomName, preConnectCall } = get();
+      const { callActive, nativeCallActive, caller, roomName, preConnectCall } = get();
 
       if (
         (roomName && data.roomName && roomName === data.roomName) ||
@@ -408,7 +411,7 @@ export const useCallStore = create<CallState>((set, get) => ({
         return;
       }
 
-      if (callActive && caller && caller.toString() !== data.from?.toString()) {
+      if ((callActive || nativeCallActive) && caller && caller.toString() !== data.from?.toString()) {
         socket.emit('userBusy', { to: data.from, roomName: data.roomName || '' });
         return;
       }
@@ -636,7 +639,8 @@ export const useCallStore = create<CallState>((set, get) => ({
       // Never cancel if THIS device is currently accepting or already in the call!
       if (callActive || nativeCallActive || callAccepted) return;
       if (isNativeCallEngineAvailable) {
-        handleNativeRemoteCancelled(data?.roomName || roomName);
+        // Only tear down an unaccepted prewarm — NEVER kill an active native call accepted on this device!
+        handleNativeCallHandledElsewhere(data?.roomName || roomName);
       }
       if (preConnectCall) {
         get().clearPreConnectCall();
@@ -1079,6 +1083,47 @@ export const useCallStore = create<CallState>((set, get) => ({
     set({ preConnectCall: null });
   },
 
+  syncNativeCallState: (event) => {
+    if (event.active) {
+      stopCallSounds();
+      const mappedStatus: CallState['callStatus'] =
+        event.status === 'calling' ||
+        event.status === 'ringing' ||
+        event.status === 'connecting' ||
+        event.status === 'connected'
+          ? event.status
+          : 'connecting';
+      set({
+        nativeCallActive: true,
+        callActive: false,
+        receivingCall: false,
+        roomName: event.roomName || get().roomName,
+        caller: event.peerId || get().caller,
+        callerName: event.peerName || get().callerName,
+        callerAvatar: event.peerAvatar || get().callerAvatar,
+        callType: event.callType,
+        isCaller: event.isCaller,
+        callAccepted: event.callAccepted,
+        callStatus: mappedStatus,
+      });
+    } else if (get().nativeCallActive && (!event.roomName || !get().roomName || get().roomName === event.roomName)) {
+      set({
+        nativeCallActive: false,
+        callAccepted: false,
+        receivingCall: false,
+        roomName: null,
+        preparedToken: null,
+        preparedUrl: null,
+        pendingSignalToken: null,
+        caller: null,
+        callerName: '',
+        callerAvatar: '',
+        targetUser: null,
+        callStatus: 'idle',
+      });
+    }
+  },
+
   handleNativeCallEnded: (event) => {
     const { roomName, peerId, notifyRemote, reason } = event;
     const state = get();
@@ -1282,12 +1327,12 @@ export const useCallStore = create<CallState>((set, get) => ({
 
   answerCall: async () => {
     stopCallSounds();
-    dismissIncomingCallNotifications();
 
     const { roomName, caller, callerName, callerAvatar, callType, preparedToken, preparedUrl, pendingSignalToken, targetUser } = get();
     if (!roomName) return;
 
     // Pure Native A1 fast-path: accept directly into Kotlin NativeLiveKitEngine + ActiveCallActivity!
+    // (acceptNativeIncomingCall cancels the incoming notification & promotes FGS in-place without stopping it)
     if (isNativeCallEngineAvailable && caller) {
       const socket = useAuthStore.getState().socket;
       if (socket?.connected) {
@@ -1313,6 +1358,8 @@ export const useCallStore = create<CallState>((set, get) => ({
       });
       return;
     }
+
+    dismissIncomingCallNotifications();
 
     // Mark callAccepted synchronously BEFORE async permission checks so our own server's
     // `callHandledElsewhere` event can NEVER wipe roomName while we're awaiting permissions!

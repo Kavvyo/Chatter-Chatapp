@@ -73,10 +73,11 @@ export const MessageInput: React.FC = React.memo(() => {
   const recordPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const dotPulse = useRef(new Animated.Value(1)).current;
 
-  // Recover Android ImagePicker result if OS recreated Activity while external gallery/camera ran
+  // Recover Android ImagePicker result if OS recreated Activity while external gallery/camera ran.
+  // Deferred until after chat slide-in transition finishes so mount makes 0 unnecessary native bridge calls.
   useEffect(() => {
     let active = true;
-    (async () => {
+    const timer = setTimeout(async () => {
       try {
         await AsyncStorage.removeItem(PENDING_PICKER_CHAT_KEY).catch(() => {});
         const pending = await ImagePicker.getPendingResultAsync();
@@ -91,9 +92,10 @@ export const MessageInput: React.FC = React.memo(() => {
       } catch {
         // Ignore if no pending picker result
       }
-    })();
+    }, 360);
     return () => {
       active = false;
+      clearTimeout(timer);
     };
   }, []);
 

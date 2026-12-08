@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import {
-  AudioPresets,
   Room,
   RoomEvent,
   Track,
@@ -28,6 +27,7 @@ function createOptimizedRoom() {
       noiseSuppression: true,
       autoGainControl: true,
       channelCount: 1,
+      sampleRate: 48000,
     },
     videoCaptureDefaults: {
       resolution: VideoPresets.h720.resolution,
@@ -38,9 +38,9 @@ function createOptimizedRoom() {
       simulcast: true, // Smooth 180p/360p fallback protects cellular peers while keeping HD on Wi-Fi
       videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
       dtx: false,
-      red: true,
+      red: false,
       audioPreset: {
-        maxBitrate: AudioPresets.speech.maxBitrate,
+        maxBitrate: 40_000,
         priority: "high",
       },
       videoCodec: "h264",
@@ -682,9 +682,9 @@ export const useCallStore = create((set, get) => ({
           source: Track.Source.Microphone,
           simulcast: false,
           dtx: false,
-          red: true,
+          red: false,
           audioPreset: {
-            maxBitrate: AudioPresets.speech.maxBitrate,
+            maxBitrate: 40_000,
             priority: "high",
           },
         })

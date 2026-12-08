@@ -205,6 +205,61 @@ export function handleNativeRemoteCancelled(roomName?: string | null): void {
   }
 }
 
+export function handleNativeCallHandledElsewhere(roomName?: string | null): void {
+  if (!nativeModule?.handleNativeCallHandledElsewhere) return;
+  try {
+    nativeModule.handleNativeCallHandledElsewhere(roomName || '');
+  } catch {
+    // ignore
+  }
+}
+
+export interface NativeCallStateEvent {
+  active: boolean;
+  roomName: string;
+  peerId: string;
+  peerName: string;
+  peerAvatar: string;
+  callType: 'voice' | 'video';
+  isCaller: boolean;
+  callAccepted: boolean;
+  status: string;
+  connectedAtMs: number;
+  isMicMuted: boolean;
+  isCameraOff: boolean;
+  isSpeakerOn: boolean;
+}
+
+export function subscribeNativeCallStateChanged(
+  listener: (event: NativeCallStateEvent) => void
+): () => void {
+  if (!emitter) return () => {};
+  const sub = emitter.addListener('onNativeCallStateChanged', (payload: any) => {
+    listener({
+      active: Boolean(payload?.active),
+      roomName: typeof payload?.roomName === 'string' ? payload.roomName : '',
+      peerId: typeof payload?.peerId === 'string' ? payload.peerId : '',
+      peerName: typeof payload?.peerName === 'string' ? payload.peerName : '',
+      peerAvatar: typeof payload?.peerAvatar === 'string' ? payload.peerAvatar : '',
+      callType: payload?.callType === 'voice' || payload?.callType === 'audio' ? 'voice' : 'video',
+      isCaller: Boolean(payload?.isCaller),
+      callAccepted: Boolean(payload?.callAccepted),
+      status: typeof payload?.status === 'string' ? payload.status : 'idle',
+      connectedAtMs: typeof payload?.connectedAtMs === 'number' ? payload.connectedAtMs : 0,
+      isMicMuted: Boolean(payload?.isMicMuted),
+      isCameraOff: Boolean(payload?.isCameraOff),
+      isSpeakerOn: Boolean(payload?.isSpeakerOn),
+    });
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // ignore
+    }
+  };
+}
+
 export interface NativeCallEndedEvent {
   roomName: string;
   peerId: string;

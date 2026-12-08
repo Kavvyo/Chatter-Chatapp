@@ -2,6 +2,7 @@ package com.kavindu.chatter
 
 import android.content.Context
 import android.os.PowerManager
+import android.util.Log
 import com.google.firebase.messaging.RemoteMessage
 import expo.modules.notifications.service.ExpoFirebaseMessagingService
 import org.json.JSONObject
@@ -29,6 +30,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
 
       if (type == "call_ended" || type == "call_cancelled") {
         val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
+        Log.i("ChatterCall", "FCM $type received: callId=$callId")
         CallPushBridge.dismissIncomingCall(applicationContext, callId, markCancelled = true)
         NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId)
         CallPushBridge.emitIncomingCallToJs(
@@ -41,6 +43,15 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             callId = callId.orEmpty(),
           )
         )
+        return
+      }
+
+      if (type == "missed_call") {
+        val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
+        Log.i("ChatterCall", "FCM missed_call received: callId=$callId (clearing any active ring)")
+        CallPushBridge.dismissIncomingCall(applicationContext, callId, markCancelled = true)
+        NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId)
+        super.onMessageReceived(remoteMessage)
         return
       }
 
@@ -77,9 +88,15 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             signalToken = signalToken,
           )
 
-          // Immediately warm LiveKit DNS + TLS + Cloud regional edge while ringing (even if app is killed)
+          // Immediately warm LiveKit DNS + TLS on cached regional edge (never compete on /settings/regions
+          // during an active killed-app FCM wake when a regional edge is already persisted!)
           if (livekitUrl.isNotEmpty()) {
-            CallPushBridge.prewarmLiveKitEndpoint(livekitUrl, token)
+            CallPushBridge.prewarmLiveKitEndpoint(
+              context = applicationContext,
+              livekitUrl = livekitUrl,
+              token = token,
+              skipRegionRefreshIfCached = true,
+            )
           }
 
           val normalizedType = if (callType == "audio" || callType == "voice") "voice" else "video"
@@ -97,33 +114,37 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             signalToken = signalToken,
           )
 
-          // Pure Native A1 pre-connect WHILE RINGING (works even on a completely killed app
-          // with ZERO Hermes/React Native boot! Completes single-PeerConnection ICE+DTLS+TURN
-          // before the user even taps Accept).
-          NativeLiveKitEngine.prewarmIncoming(applicationContext, ringPayload)
+          Log.i("ChatterCall", "FCM incoming_call received: callId=$callId from=$callerId type=$normalizedType")
 
-          if (CallPushBridge.isMainActivityInForeground()) {
-            val deliveredToJs = CallPushBridge.emitIncomingCallToJs(ringPayload)
-            if (deliveredToJs) {
-              return
-            }
+          // Kick off async native WebRTC pre-connect on Dispatchers.IO BEFORE showing the notification
+          // so Room creation + TLS/WS connect overlap in parallel with NotificationManager/FGS Binder IPC
+          // (full try/catch isolation guarantees incoming call ringing is never delayed or blocked).
+          try {
+            NativeLiveKitEngine.prewarmIncoming(applicationContext, ringPayload)
+          } catch (t: Throwable) {
+            Log.e("ChatterCall", "FCM prewarmIncoming failed", t)
           }
 
-          // Background / locked / killed: show native Android CallStyle + IncomingCallActivity immediately!
-          // NativeLiveKitEngine is already pre-connecting LiveKit in pure Kotlin while ringing.
-          CallPushBridge.showIncomingCall(
-            context = applicationContext,
-            callerId = callerId,
-            callerName = callerName,
-            callerAvatar = callerAvatar,
-            callType = callType,
-            callId = callId,
-            token = token,
-            livekitUrl = livekitUrl,
-            sentAtMs = sentAtMs,
-            callerScreenshotPrivacy = callerScreenshotPrivacy,
-            signalToken = signalToken,
-          )
+          var shownInForegroundJs = false
+          if (CallPushBridge.isMainActivityInForeground()) {
+            shownInForegroundJs = CallPushBridge.emitIncomingCallToJs(ringPayload)
+          }
+
+          if (!shownInForegroundJs) {
+            CallPushBridge.showIncomingCall(
+              context = applicationContext,
+              callerId = callerId,
+              callerName = callerName,
+              callerAvatar = callerAvatar,
+              callType = callType,
+              callId = callId,
+              token = token,
+              livekitUrl = livekitUrl,
+              sentAtMs = sentAtMs,
+              callerScreenshotPrivacy = callerScreenshotPrivacy,
+              signalToken = signalToken,
+            )
+          }
           return
         }
         return

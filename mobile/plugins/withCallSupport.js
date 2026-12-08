@@ -228,6 +228,64 @@ function findClosingBrace(source, openIdx) {
   return -1;
 }
 
+/**
+ * Avoids an R8 duplicate-class collision when both `io.livekit:livekit-android` (pure native engine)
+ * and `@livekit/react-native-webrtc` are in the same Android build. Both ship their own
+ * `livekit.org.webrtc.Camera1Helper` and `livekit.org.webrtc.Camera2Helper` package-private bridges
+ * (with different bytecode: Kotlin companion object vs Java static methods). Renaming the two helper
+ * classes inside `@livekit/react-native-webrtc` keeps both SDKs 100% functional with zero R8 conflict.
+ */
+function patchLiveKitRnWebRtcCameraHelpers(projectRoot) {
+  let pkgDir;
+  try {
+    pkgDir = path.dirname(
+      require.resolve('@livekit/react-native-webrtc/package.json', {
+        paths: [projectRoot, __dirname],
+      })
+    );
+  } catch {
+    pkgDir = path.join(projectRoot, 'node_modules', '@livekit', 'react-native-webrtc');
+  }
+
+  const javaRoot = path.join(pkgDir, 'android', 'src', 'main', 'java');
+  const webrtcPkgDir = path.join(javaRoot, 'livekit', 'org', 'webrtc');
+  const controllerPath = path.join(
+    javaRoot,
+    'io',
+    'livekit',
+    'reactnative',
+    'webrtc',
+    'CameraCaptureController.java'
+  );
+
+  const renames = [
+    ['Camera1Helper', 'RnCamera1Helper'],
+    ['Camera2Helper', 'RnCamera2Helper'],
+  ];
+
+  for (const [oldName, newName] of renames) {
+    const oldFile = path.join(webrtcPkgDir, `${oldName}.java`);
+    const newFile = path.join(webrtcPkgDir, `${newName}.java`);
+    if (fs.existsSync(oldFile)) {
+      const updated = fs
+        .readFileSync(oldFile, 'utf8')
+        .replace(new RegExp(`\\b${oldName}\\b`, 'g'), newName);
+      fs.writeFileSync(newFile, updated, 'utf8');
+      fs.unlinkSync(oldFile);
+    }
+  }
+
+  if (fs.existsSync(controllerPath)) {
+    const original = fs.readFileSync(controllerPath, 'utf8');
+    const updated = original
+      .replace(/\bCamera1Helper\b/g, 'RnCamera1Helper')
+      .replace(/\bCamera2Helper\b/g, 'RnCamera2Helper');
+    if (updated !== original) {
+      fs.writeFileSync(controllerPath, updated, 'utf8');
+    }
+  }
+}
+
 module.exports = function withCallSupport(config) {
   config = AndroidConfig.Permissions.withPermissions(config, REQUIRED_PERMISSIONS);
 
@@ -267,13 +325,12 @@ module.exports = function withCallSupport(config) {
 
     ensureActivity(application, '.ActiveCallActivity', {
       'android:exported': 'false',
-      'android:launchMode': 'singleTask',
+      'android:launchMode': 'singleTop',
       'android:showWhenLocked': 'true',
       'android:turnScreenOn': 'true',
       'android:supportsPictureInPicture': 'true',
       'android:resizeableActivity': 'true',
       'android:screenOrientation': 'portrait',
-      'android:taskAffinity': '',
       'android:configChanges': 'keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode',
       'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
     });
@@ -375,6 +432,8 @@ module.exports = function withCallSupport(config) {
       );
       fs.mkdirSync(path.dirname(filePathsDest), { recursive: true });
       fs.writeFileSync(filePathsDest, FILE_PATHS_XML, 'utf8');
+
+      patchLiveKitRnWebRtcCameraHelpers(cfg.modRequest.projectRoot);
       return cfg;
     },
   ]);
@@ -402,7 +461,12 @@ module.exports = function withCallSupport(config) {
     if (!contents.includes('LowLatencyWebRtcConfig.apply(this)')) {
       contents = contents.replace(
         'ApplicationLifecycleDispatcher.onApplicationCreate(this)',
-        'ApplicationLifecycleDispatcher.onApplicationCreate(this)\n    LowLatencyWebRtcConfig.apply(this)'
+        'ApplicationLifecycleDispatcher.onApplicationCreate(this)\n    LowLatencyWebRtcConfig.apply(this)\n    NativeLiveKitEngine.warmUpWebRtc(this)'
+      );
+    } else if (!contents.includes('NativeLiveKitEngine.warmUpWebRtc(this)')) {
+      contents = contents.replace(
+        'LowLatencyWebRtcConfig.apply(this)',
+        'LowLatencyWebRtcConfig.apply(this)\n    NativeLiveKitEngine.warmUpWebRtc(this)'
       );
     }
     cfg.modResults.contents = contents;

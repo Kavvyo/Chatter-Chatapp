@@ -1,7 +1,10 @@
 package com.kavindu.chatter
 
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -20,12 +23,16 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.PathParser
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -33,6 +40,15 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
+/**
+ * Pure Native Android Incoming Call Screen (Lockscreen / Full-Screen Intent).
+ *
+ * Matches Chatter's Obsidian Liquid Glass design system (`IncomingCallModal.tsx` + `CallFullScreenBackdrop.tsx`):
+ * - Deep neutral obsidian canvas (#0B0D12) with full-bleed darkened caller portrait backdrop
+ * - Frosted Liquid Glass status capsule ("Incoming Audio Call" / "Incoming Video Call") + bold name
+ * - Frosted Obsidian Liquid Glass bottom dock with Decline (#FF3B30) & pulsing Accept (#22C55E) controls
+ * - Crisp Lucide-matched vector glyphs with razor-thin glass hairlines & spring press feedback
+ */
 class IncomingCallActivity : Activity() {
   private var callerId: String = ""
   private var callerName: String = "Incoming Caller"
@@ -45,6 +61,8 @@ class IncomingCallActivity : Activity() {
   private var sentAtMs: Long = 0L
   private var callerScreenshotPrivacy: Boolean = true
   private var actionHandled: Boolean = false
+
+  private var acceptPulseAnimator: AnimatorSet? = null
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val autoDismissRunnable = Runnable {
@@ -77,12 +95,22 @@ class IncomingCallActivity : Activity() {
   }
 
   override fun onDestroy() {
+    stopAcceptPulse()
     mainHandler.removeCallbacks(autoDismissRunnable)
     CallPushBridge.clearActiveIncomingActivity(this)
     super.onDestroy()
   }
 
+  private fun stopAcceptPulse() {
+    try {
+      acceptPulseAnimator?.cancel()
+    } catch (_: Throwable) {
+    }
+    acceptPulseAnimator = null
+  }
+
   fun finishAndRemoveTaskSafely() {
+    stopAcceptPulse()
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         finishAndRemoveTask()
@@ -119,7 +147,6 @@ class IncomingCallActivity : Activity() {
     )
     window.statusBarColor = Color.TRANSPARENT
     window.navigationBarColor = Color.TRANSPARENT
-    // Always protect incoming call screens from screenshots, screen recording, and screen sharing
     window.setFlags(
       WindowManager.LayoutParams.FLAG_SECURE,
       WindowManager.LayoutParams.FLAG_SECURE
@@ -158,42 +185,78 @@ class IncomingCallActivity : Activity() {
       resources.displayMetrics
     )
 
-  /**
-   * Mirrors `IncomingCallModal.tsx` + `CallFullScreenBackdrop.tsx`:
-   * full-bleed darkened caller portrait backdrop, centered top header ("Chatter Audio/Video..." + Name),
-   * and bottom left/right circular Decline (#ff3b30) & Accept (#34c759) controls.
-   */
+  private fun hairlinePx(): Int = maxOf(1, dpF(0.75f).toInt())
+
+  private fun makeGlassDrawable(
+    fillColor: Int,
+    cornerRadiusDp: Float = 999f,
+    strokeColor: Int = Color.argb(38, 255, 255, 255),
+    oval: Boolean = false,
+  ): GradientDrawable {
+    return GradientDrawable().apply {
+      if (oval) {
+        shape = GradientDrawable.OVAL
+      } else {
+        cornerRadius = dpF(cornerRadiusDp)
+      }
+      setColor(fillColor)
+      setStroke(hairlinePx(), strokeColor)
+    }
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private fun attachSpringPress(view: View) {
+    view.setOnTouchListener { v, event ->
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          v.animate().cancel()
+          v.animate().scaleX(0.90f).scaleY(0.90f).setDuration(90L).start()
+        }
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          v.animate().cancel()
+          v.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+        }
+      }
+      false
+    }
+  }
+
   private fun buildUi() {
+    stopAcceptPulse()
+    val screenWidthPx = resources.displayMetrics.widthPixels
+
     val root = FrameLayout(this).apply {
-      setBackgroundColor(Color.parseColor("#111827"))
+      setBackgroundColor(Color.parseColor("#0B0D12"))
     }
 
-    // Subtle portrait silhouette/initial placeholder while remote avatar loads (or if user has no avatar)
+    // 1. Obsidian portrait backdrop fallback
     val fallbackContainer = FrameLayout(this).apply {
       background = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
         intArrayOf(
-          Color.parseColor("#1F2937"),
-          Color.parseColor("#111827"),
-          Color.parseColor("#0B1120")
+          Color.parseColor("#181B22"),
+          Color.parseColor("#0F1117"),
+          Color.parseColor("#090A0D"),
         )
       )
     }
     val fallbackAvatarCircle = TextView(this).apply {
       text = callerName.trim().take(1).uppercase().ifEmpty { "?" }
-      setTextColor(Color.argb(185, 255, 255, 255))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 64f)
-      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+      setTextColor(Color.argb(215, 241, 242, 244))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 58f)
+      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
       gravity = Gravity.CENTER
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.parseColor("#334155"))
-      }
+      background = makeGlassDrawable(
+        fillColor = Color.parseColor("#1F232D"),
+        strokeColor = Color.argb(38, 255, 255, 255),
+        oval = true,
+      )
     }
-    val emblemSize = dp(156)
     fallbackContainer.addView(
       fallbackAvatarCircle,
-      FrameLayout.LayoutParams(emblemSize, emblemSize, Gravity.CENTER)
+      FrameLayout.LayoutParams(dp(144), dp(144), Gravity.CENTER).apply {
+        bottomMargin = dp(48)
+      }
     )
     root.addView(
       fallbackContainer,
@@ -203,7 +266,7 @@ class IncomingCallActivity : Activity() {
       )
     )
 
-    // Full-screen cover portrait matching CallFullScreenBackdrop
+    // 2. Full-screen cover portrait matching CallFullScreenBackdrop
     val backdropImage = ImageView(this).apply {
       scaleType = ImageView.ScaleType.CENTER_CROP
       alpha = 0f
@@ -220,9 +283,9 @@ class IncomingCallActivity : Activity() {
       loadFullScreenAvatar(callerAvatar, backdropImage)
     }
 
-    // Uniform 50% black dim overlay matching styles.overallDim
+    // Deep obsidian veil matching CallFullScreenBackdrop.overallDim: rgba(10, 12, 16, 0.56)
     val overallDim = View(this).apply {
-      setBackgroundColor(Color.argb(128, 0, 0, 0))
+      setBackgroundColor(Color.argb(143, 10, 12, 16))
     }
     root.addView(
       overallDim,
@@ -234,35 +297,40 @@ class IncomingCallActivity : Activity() {
 
     val isVoiceCall = callType == "audio" || callType == "voice"
 
-    // Centered top header matching CallFullScreenBackdrop.topHeader (top: 66dp, horizontal: 28dp)
+    // 3. Top Header: Frosted Liquid Glass Status Capsule + Bold Participant Name
     val topHeader = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER_HORIZONTAL
     }
 
-    val subtitleRow = LinearLayout(this).apply {
+    val statusGlassPill = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER
+      setPadding(dp(13), dp(6), dp(13), dp(6))
+      background = makeGlassDrawable(
+        fillColor = Color.argb(150, 16, 19, 25),
+        cornerRadiusDp = 999f,
+        strokeColor = Color.argb(42, 255, 255, 255),
+      )
     }
     val signalView = SignalBarsIconView(this)
     val subtitleText = TextView(this).apply {
-      text = if (isVoiceCall) "Chatter Audio..." else "Chatter Video..."
-      setTextColor(Color.argb(209, 255, 255, 255))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+      text = if (isVoiceCall) "Incoming Audio Call" else "Incoming Video Call"
+      setTextColor(Color.argb(236, 255, 255, 255))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
       typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
       letterSpacing = 0.01f
       maxLines = 1
       ellipsize = TextUtils.TruncateAt.END
-      setShadowLayer(dpF(4f), 0f, dpF(1f), Color.argb(115, 0, 0, 0))
     }
-    subtitleRow.addView(signalView, LinearLayout.LayoutParams(dp(15), dp(12)).apply {
+    statusGlassPill.addView(signalView, LinearLayout.LayoutParams(dp(14), dp(11)).apply {
       marginEnd = dp(8)
     })
-    subtitleRow.addView(subtitleText, LinearLayout.LayoutParams(
+    statusGlassPill.addView(subtitleText, LinearLayout.LayoutParams(
       LinearLayout.LayoutParams.WRAP_CONTENT,
       LinearLayout.LayoutParams.WRAP_CONTENT
     ))
-    topHeader.addView(subtitleRow, LinearLayout.LayoutParams(
+    topHeader.addView(statusGlassPill, LinearLayout.LayoutParams(
       LinearLayout.LayoutParams.WRAP_CONTENT,
       LinearLayout.LayoutParams.WRAP_CONTENT
     ))
@@ -271,17 +339,18 @@ class IncomingCallActivity : Activity() {
       text = callerName
       setTextColor(Color.WHITE)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
-      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+      typeface = Typeface.create("sans-serif", Typeface.BOLD)
+      letterSpacing = -0.02f
       gravity = Gravity.CENTER
       maxLines = 1
       ellipsize = TextUtils.TruncateAt.END
-      setShadowLayer(dpF(8f), 0f, dpF(2f), Color.argb(128, 0, 0, 0))
+      setShadowLayer(dpF(8f), 0f, dpF(2f), Color.argb(120, 0, 0, 0))
     }
     topHeader.addView(nameText, LinearLayout.LayoutParams(
       LinearLayout.LayoutParams.MATCH_PARENT,
       LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply {
-      topMargin = dp(6)
+      topMargin = dp(12)
     })
 
     val topHeaderLp = FrameLayout.LayoutParams(
@@ -289,26 +358,46 @@ class IncomingCallActivity : Activity() {
       FrameLayout.LayoutParams.WRAP_CONTENT,
       Gravity.TOP
     ).apply {
-      leftMargin = dp(28)
-      rightMargin = dp(28)
-      topMargin = dp(66)
+      leftMargin = dp(24)
+      rightMargin = dp(24)
+      topMargin = dp(74)
     }
     root.addView(topHeader, topHeaderLp)
 
-    // Bottom action area matching IncomingCallModal.bottomArea (horizontal: 46dp, bottom: 56dp)
+    // 4. Bottom Frosted Obsidian Liquid Glass Console Dock (exact match to IncomingCallModal.tsx)
     val bottomArea = FrameLayout(this).apply {
-      setPadding(dp(46), 0, dp(46), dp(56))
+      setPadding(dp(22), 0, dp(22), dp(36))
+      clipChildren = false
+      clipToPadding = false
+    }
+
+    val consoleWidthPx = minOf(screenWidthPx - dp(44), dp(340))
+    val glassConsole = FrameLayout(this).apply {
+      setPadding(dp(30), dp(22), dp(30), dp(22))
+      background = makeGlassDrawable(
+        fillColor = Color.argb(190, 16, 19, 25),
+        cornerRadiusDp = 34f,
+        strokeColor = Color.argb(38, 255, 255, 255),
+      )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        elevation = dpF(8f)
+      }
+      clipChildren = false
+      clipToPadding = false
     }
 
     val primaryRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
+      clipChildren = false
+      clipToPadding = false
     }
 
     val declineCol = createCallActionButton(
       iconMode = CallButtonIconView.Mode.DECLINE,
       label = "Decline",
-      bgHex = "#FF3B30"
+      bgHex = "#FF3B30",
+      withPulseRing = false,
     ) {
       onDeclineClicked()
     }
@@ -316,20 +405,27 @@ class IncomingCallActivity : Activity() {
     val acceptCol = createCallActionButton(
       iconMode = if (isVoiceCall) CallButtonIconView.Mode.ACCEPT_AUDIO else CallButtonIconView.Mode.ACCEPT_VIDEO,
       label = "Accept",
-      bgHex = "#34C759"
+      bgHex = "#22C55E",
+      withPulseRing = true,
     ) {
       onAcceptClicked()
     }
 
-    val colWidth = dp(78)
+    val colWidth = dp(86)
     primaryRow.addView(declineCol, LinearLayout.LayoutParams(colWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
     primaryRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
     primaryRow.addView(acceptCol, LinearLayout.LayoutParams(colWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-    bottomArea.addView(primaryRow, FrameLayout.LayoutParams(
+    glassConsole.addView(primaryRow, FrameLayout.LayoutParams(
       FrameLayout.LayoutParams.MATCH_PARENT,
       FrameLayout.LayoutParams.WRAP_CONTENT,
-      Gravity.BOTTOM
+      Gravity.CENTER
+    ))
+
+    bottomArea.addView(glassConsole, FrameLayout.LayoutParams(
+      consoleWidthPx,
+      FrameLayout.LayoutParams.WRAP_CONTENT,
+      Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
     ))
 
     root.addView(bottomArea, FrameLayout.LayoutParams(
@@ -344,9 +440,9 @@ class IncomingCallActivity : Activity() {
       val topInset = insets.systemWindowInsetTop
       @Suppress("DEPRECATION")
       val bottomInset = insets.systemWindowInsetBottom
-      topHeaderLp.topMargin = dp(48) + topInset
+      topHeaderLp.topMargin = maxOf(topInset + dp(56), dp(74))
       topHeader.layoutParams = topHeaderLp
-      bottomArea.setPadding(dp(46), 0, dp(46), dp(56) + bottomInset)
+      bottomArea.setPadding(dp(22), 0, dp(22), maxOf(bottomInset, dp(18)) + dp(22))
       insets
     }
 
@@ -357,47 +453,97 @@ class IncomingCallActivity : Activity() {
     iconMode: CallButtonIconView.Mode,
     label: String,
     bgHex: String,
+    withPulseRing: Boolean,
     onClick: () -> Unit,
   ): LinearLayout {
     val col = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER_HORIZONTAL
+      clipChildren = false
+      clipToPadding = false
+    }
+
+    val btnSize = dp(68)
+    val wrapSize = dp(74)
+    val btnWrap = FrameLayout(this).apply {
+      clipChildren = false
+      clipToPadding = false
+    }
+
+    if (withPulseRing) {
+      val pulseRing = View(this).apply {
+        background = GradientDrawable().apply {
+          shape = GradientDrawable.OVAL
+          setColor(Color.parseColor("#22C55E"))
+        }
+        alpha = 0f
+      }
+      btnWrap.addView(pulseRing, FrameLayout.LayoutParams(btnSize, btnSize, Gravity.CENTER))
+      startAcceptPulse(pulseRing)
+    }
+
+    val circleFrame = FrameLayout(this).apply {
+      background = makeGlassDrawable(
+        fillColor = Color.parseColor(bgHex),
+        strokeColor = Color.argb(56, 255, 255, 255),
+        oval = true,
+      )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        elevation = dpF(6f)
+      }
       isClickable = true
       isFocusable = true
-      setOnClickListener { onClick() }
-    }
-    val btnSize = dp(70)
-    val circleFrame = FrameLayout(this).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.parseColor(bgHex))
+      setOnClickListener {
+        it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        onClick()
       }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-        elevation = dpF(10f)
-      }
-      isClickable = false
     }
-    val iconSize = dp(28)
+    attachSpringPress(circleFrame)
+
+    val iconSize = dp(27)
     val iconView = CallButtonIconView(this, iconMode)
     circleFrame.addView(iconView, FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER))
 
+    btnWrap.addView(circleFrame, FrameLayout.LayoutParams(btnSize, btnSize, Gravity.CENTER))
+    col.addView(btnWrap, LinearLayout.LayoutParams(wrapSize, wrapSize))
+
     val caption = TextView(this).apply {
       text = label
-      setTextColor(Color.WHITE)
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+      setTextColor(Color.argb(240, 255, 255, 255))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
       typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+      letterSpacing = 0.01f
       gravity = Gravity.CENTER
-      setShadowLayer(dpF(3f), 0f, dpF(1f), Color.argb(115, 0, 0, 0))
     }
-
-    col.addView(circleFrame, LinearLayout.LayoutParams(btnSize, btnSize))
     col.addView(caption, LinearLayout.LayoutParams(
       LinearLayout.LayoutParams.WRAP_CONTENT,
       LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply {
-      topMargin = dp(10)
+      topMargin = dp(8)
     })
     return col
+  }
+
+  private fun startAcceptPulse(ringView: View) {
+    val scaleX = ObjectAnimator.ofFloat(ringView, View.SCALE_X, 1f, 1.38f).apply {
+      duration = 1250L
+      repeatCount = ValueAnimator.INFINITE
+      interpolator = DecelerateInterpolator(1.6f)
+    }
+    val scaleY = ObjectAnimator.ofFloat(ringView, View.SCALE_Y, 1f, 1.38f).apply {
+      duration = 1250L
+      repeatCount = ValueAnimator.INFINITE
+      interpolator = DecelerateInterpolator(1.6f)
+    }
+    val fade = ObjectAnimator.ofFloat(ringView, View.ALPHA, 0.42f, 0f).apply {
+      duration = 1250L
+      repeatCount = ValueAnimator.INFINITE
+      interpolator = DecelerateInterpolator(1.2f)
+    }
+    acceptPulseAnimator = AnimatorSet().apply {
+      playTogether(scaleX, scaleY, fade)
+      start()
+    }
   }
 
   private fun onDeclineClicked() {
@@ -447,8 +593,6 @@ class IncomingCallActivity : Activity() {
       signalToken = signalToken,
     )
     if (callerId.isNotEmpty() && callId.isNotEmpty()) {
-      // Pure Native A1: promote pre-connected LiveKit room + FGS + native HTTP accept
-      // and open ActiveCallActivity directly (~50ms, ZERO React Native / Hermes boot!)
       NativeLiveKitEngine.acceptIncomingCall(applicationContext, acceptPayload)
     }
     finishAndRemoveTaskSafely()
@@ -478,7 +622,6 @@ class IncomingCallActivity : Activity() {
           target.setImageBitmap(cachedBmp)
           target.alpha = 1f
           renderedCached = true
-          // Fresh cache (<24h) -> 0ms instant portrait, zero network needed!
           if (System.currentTimeMillis() - cacheFile.lastModified() < 24L * 60L * 60L * 1000L) {
             return
           }
@@ -531,7 +674,7 @@ class IncomingCallActivity : Activity() {
       val gap = barW * 0.65f
       val r = barW / 2f
 
-      paint.color = Color.argb(230, 52, 211, 153)
+      paint.color = Color.argb(235, 52, 211, 153)
       val heights = floatArrayOf(0.45f, 0.72f, 1.0f)
       var x = 0f
       for (ratio in heights) {
@@ -542,6 +685,11 @@ class IncomingCallActivity : Activity() {
     }
   }
 
+  /**
+   * Pixel-exact Lucide 24x24 icons (Phone, PhoneOff, Video) via AndroidX [PathParser], matching
+   * `IncomingCallModal.tsx`'s `lucide-react-native` icons verbatim (including PhoneOff's
+   * top-right -> bottom-left `M 22 2 L 2 22` slash).
+   */
   private class CallButtonIconView(context: Context, private val mode: Mode) : View(context) {
     enum class Mode {
       DECLINE,
@@ -549,71 +697,67 @@ class IncomingCallActivity : Activity() {
       ACCEPT_VIDEO,
     }
 
+    companion object {
+      private val pathCache = HashMap<String, Path>()
+
+      private fun cachedPath(d: String): Path {
+        return synchronized(pathCache) {
+          pathCache.getOrPut(d) {
+            try {
+              PathParser.createPathFromPathData(d)
+            } catch (_: Throwable) {
+              Path()
+            }
+          }
+        }
+      }
+
+      private const val PHONE =
+        "M 13.832 16.568 a 1 1 0 0 0 1.213 -0.303 l 0.355 -0.465 A 2 2 0 0 1 17 15 h 3 a 2 2 0 0 1 2 2 v 3 a 2 2 0 0 1 -2 2 A 18 18 0 0 1 2 4 a 2 2 0 0 1 2 -2 h 3 a 2 2 0 0 1 2 2 v 3 a 2 2 0 0 1 -0.8 1.6 l -0.468 0.351 a 1 1 0 0 0 -0.292 1.233 a 14 14 0 0 0 6.392 6.384"
+
+      private const val PHONE_OFF_LOWER =
+        "M 10.1 13.9 a 14 14 0 0 0 3.732 2.668 a 1 1 0 0 0 1.213 -0.303 l 0.355 -0.465 A 2 2 0 0 1 17 15 h 3 a 2 2 0 0 1 2 2 v 3 a 2 2 0 0 1 -2 2 a 18 18 0 0 1 -12.728 -5.272"
+      private const val PHONE_OFF_UPPER =
+        "M 4.76 13.582 A 18 18 0 0 1 2 4 a 2 2 0 0 1 2 -2 h 3 a 2 2 0 0 1 2 2 v 3 a 2 2 0 0 1 -0.8 1.6 l -0.468 0.351 a 1 1 0 0 0 -0.292 1.233 a 14 14 0 0 0 0.244 0.473"
+      private const val PHONE_OFF_SLASH = "M 22 2 L 2 22"
+
+      private const val VIDEO_LENS =
+        "M 16 13 l 5.223 3.482 a 0.5 0.5 0 0 0 0.777 -0.416 V 7.87 a 0.5 0.5 0 0 0 -0.752 -0.432 L 16 10.5"
+    }
+
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.WHITE
       style = Paint.Style.STROKE
       strokeCap = Paint.Cap.ROUND
       strokeJoin = Paint.Join.ROUND
+      strokeWidth = 2.0f
     }
+
+    private val videoRect = RectF(2f, 6f, 16f, 18f)
 
     override fun onDraw(canvas: Canvas) {
       super.onDraw(canvas)
       val s = minOf(width, height).toFloat()
+      if (s <= 0f) return
       val scale = s / 24f
-      strokePaint.strokeWidth = 2.0f
 
       canvas.save()
       canvas.scale(scale, scale)
 
-      val drawPhonePath = {
-        val phone = Path().apply {
-          moveTo(22f, 16.92f)
-          lineTo(22f, 19.92f)
-          quadTo(22f, 21.92f, 19.8f, 21.92f)
-          cubicTo(11.3f, 21.1f, 3.9f, 13.7f, 2.08f, 4.2f)
-          quadTo(2.08f, 2f, 4.08f, 2f)
-          lineTo(7.08f, 2f)
-          quadTo(8.95f, 2f, 9.25f, 3.72f)
-          cubicTo(9.45f, 4.9f, 9.8f, 6.02f, 10.22f, 7.05f)
-          quadTo(10.65f, 8.15f, 9.8f, 9.0f)
-          lineTo(8.5f, 10.3f)
-          cubicTo(9.95f, 12.85f, 12.15f, 15.05f, 14.7f, 16.5f)
-          lineTo(16f, 15.2f)
-          quadTo(16.85f, 14.35f, 17.95f, 14.78f)
-          cubicTo(18.98f, 15.2f, 20.1f, 15.55f, 21.28f, 15.75f)
-          quadTo(22.15f, 15.9f, 22f, 16.92f)
-          close()
-        }
-        canvas.drawPath(phone, strokePaint)
-      }
-
       when (mode) {
         Mode.ACCEPT_AUDIO -> {
-          drawPhonePath()
+          canvas.drawPath(cachedPath(PHONE), strokePaint)
         }
 
         Mode.ACCEPT_VIDEO -> {
-          val body = RectF(2f, 6f, 16f, 18f)
-          canvas.drawRoundRect(body, 2f, 2f, strokePaint)
-          val lens = Path().apply {
-            moveTo(16f, 10.1f)
-            lineTo(21.3f, 6.8f)
-            quadTo(22f, 6.4f, 22f, 7.2f)
-            lineTo(22f, 16.8f)
-            quadTo(22f, 17.6f, 21.3f, 17.2f)
-            lineTo(16f, 13.9f)
-          }
-          canvas.drawPath(lens, strokePaint)
+          canvas.drawRoundRect(videoRect, 2f, 2f, strokePaint)
+          canvas.drawPath(cachedPath(VIDEO_LENS), strokePaint)
         }
 
         Mode.DECLINE -> {
-          drawPhonePath()
-          val gapPaint = Paint(strokePaint).apply {
-            color = Color.parseColor("#FF3B30")
-            strokeWidth = 4.4f
-          }
-          canvas.drawLine(2f, 2f, 22f, 22f, gapPaint)
-          canvas.drawLine(2f, 2f, 22f, 22f, strokePaint)
+          canvas.drawPath(cachedPath(PHONE_OFF_LOWER), strokePaint)
+          canvas.drawPath(cachedPath(PHONE_OFF_UPPER), strokePaint)
+          canvas.drawPath(cachedPath(PHONE_OFF_SLASH), strokePaint)
         }
       }
 

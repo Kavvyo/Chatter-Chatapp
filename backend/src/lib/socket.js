@@ -385,9 +385,8 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
         return { ok: true, ended: false };
     }
 
-    dismissPendingCallPush(cId, tId, { notifyCancel: false });
-
     if (action === "accept") {
+        dismissPendingCallPush(cId, tId, { notifyCancel: false });
         // Reject stale accept on an already-ended call so callee NEVER gets stuck on "Connecting..."!
         if (!matched?.session) {
             io.to(tId).emit("callEnded", { roomName: roomName || "", reason: "ended" });
@@ -406,6 +405,7 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
         return { ok: true, ended: false };
     }
     if (action === "decline") {
+        dismissPendingCallPush(cId, tId, { notifyCancel: false });
         const session = matched?.session || null;
         const resolvedRoom = matched?.roomName || roomName || null;
         if (resolvedRoom) clearCallSession(resolvedRoom);
@@ -425,6 +425,7 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
         return { ok: true, ended: false };
     }
     if (action === "busy") {
+        dismissPendingCallPush(cId, tId, { notifyCancel: false });
         const session = matched?.session || null;
         const resolvedRoom = matched?.roomName || roomName || null;
         if (resolvedRoom) clearCallSession(resolvedRoom);
@@ -445,6 +446,9 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
     if (action === "end") {
         const session = matched?.session || null;
         const resolvedRoom = matched?.roomName || roomName || null;
+        const wasUnansweredCallerCancel = Boolean(
+            session && !session.answered && session.callerId === tId
+        );
         if (resolvedRoom) clearCallSession(resolvedRoom);
         if (session) {
             const durSec = session.answered && session.answeredAt
@@ -463,9 +467,39 @@ export function handleCallSignalAction({ callerId, calleeId, roomName, action })
             io.to(session.callerId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
             io.to(session.calleeId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
             if (!session.answered) {
-                dismissPendingCallPush(session.callerId, session.calleeId, { notifyCancel: true });
+                const pushed = dismissPendingCallPush(session.callerId, session.calleeId, { notifyCancel: true });
+                if (wasUnansweredCallerCancel) {
+                    if (pushed) {
+                        sendMissedCallPush(pushed);
+                    } else if (session.targetPushToken || session.targetFcmToken) {
+                        sendCallCancelledPush({
+                            expoPushToken: session.targetPushToken,
+                            fcmToken: session.targetFcmToken,
+                            callerId: session.callerId,
+                            roomName: resolvedRoom || "",
+                        });
+                        sendMissedCallPush({
+                            expoPushToken: session.targetPushToken,
+                            fcmToken: session.targetFcmToken,
+                            callerId: session.callerId,
+                            callerName: session.callerName || "Incoming Caller",
+                            callType: session.callType || "video",
+                            roomName: resolvedRoom || "",
+                        });
+                    }
+                } else if (!pushed && (session.targetPushToken || session.targetFcmToken)) {
+                    sendCallCancelledPush({
+                        expoPushToken: session.targetPushToken,
+                        fcmToken: session.targetFcmToken,
+                        callerId: session.callerId,
+                        roomName: resolvedRoom || "",
+                    });
+                }
             }
         } else {
+            // Even if session was already cleared, dismiss any pending push in either peer direction
+            dismissPendingCallPush(cId, tId, { notifyCancel: true }) ||
+                dismissPendingCallPush(tId, cId, { notifyCancel: true });
             io.to(cId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
             io.to(tId).emit("callEnded", { roomName: resolvedRoom || "", reason: "ended" });
         }

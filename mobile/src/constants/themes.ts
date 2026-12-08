@@ -125,28 +125,50 @@ function buildTheme(t: BaseThemeInput): ThemeColors {
     bubbleOutgoingText: t.bubbleOutgoingText ?? t.primaryContent,
     bubbleIncoming: t.bubbleIncoming ?? (dark ? t.surfaceRaised ?? t.base300 : '#FFFFFF'),
     bubbleIncomingText: t.bubbleIncomingText ?? t.baseContent,
-    bubbleOutgoingGlass: dark
-      ? {
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: 'rgba(255, 255, 255, 0.12)',
-          boxShadow: 'inset 0 1px 1.5px rgba(255, 255, 255, 0.18)',
-        }
-      : {
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: 'rgba(255, 255, 255, 0.22)',
-          boxShadow: 'inset 0 1px 2px rgba(255, 255, 255, 0.36)',
-        },
-    bubbleIncomingGlass: dark
-      ? {
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: 'rgba(255, 255, 255, 0.055)',
-          boxShadow: 'inset 0 1px 1.5px rgba(255, 255, 255, 0.075)',
-        }
-      : {
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: 'rgba(15, 23, 42, 0.045)',
-          boxShadow: 'inset 0 1px 2px rgba(255, 255, 255, 0.90), 0 1px 3px rgba(15, 23, 42, 0.06)',
-        },
+    // Keep subtle glassy perimeter bevel on BOTH Android and iOS; avoid Android BlurMaskFilter
+    // `inset` boxShadow passes on every chat bubble (which stall GPU during chat open & 120fps scroll).
+    bubbleOutgoingGlass: IS_ANDROID
+      ? dark
+        ? {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(255, 255, 255, 0.14)',
+          }
+        : {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(255, 255, 255, 0.28)',
+          }
+      : dark
+        ? {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(255, 255, 255, 0.12)',
+            boxShadow: 'inset 0 1px 1.5px rgba(255, 255, 255, 0.18)',
+          }
+        : {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(255, 255, 255, 0.22)',
+            boxShadow: 'inset 0 1px 2px rgba(255, 255, 255, 0.36)',
+          },
+    bubbleIncomingGlass: IS_ANDROID
+      ? dark
+        ? {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(255, 255, 255, 0.08)',
+          }
+        : {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(15, 23, 42, 0.075)',
+          }
+      : dark
+        ? {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(255, 255, 255, 0.055)',
+            boxShadow: 'inset 0 1px 1.5px rgba(255, 255, 255, 0.075)',
+          }
+        : {
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: 'rgba(15, 23, 42, 0.045)',
+            boxShadow: 'inset 0 1px 2px rgba(255, 255, 255, 0.90), 0 1px 3px rgba(15, 23, 42, 0.06)',
+          },
     readReceipt: t.readReceipt ?? (dark ? '#38BDF8' : '#007AFF'),
     readReceiptBubble: t.readReceiptBubble ?? '#091426',
     ink: t.ink ?? (dark ? '#F1F2F4' : '#111318'),

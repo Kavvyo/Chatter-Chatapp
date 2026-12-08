@@ -48,10 +48,21 @@ const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 
 interface ChatTimelineRow {
   message: Message;
+  formattedTime: string;
   showDateDivider: boolean;
   dateLabel: string;
   isFirstInGroup: boolean;
   isLastInGroup: boolean;
+}
+
+function formatMessageTimeFromDate(d: Date | null): string {
+  if (!d) return '';
+  const hours24 = d.getHours();
+  if (Number.isNaN(hours24)) return '';
+  const mins = d.getMinutes();
+  const suffix = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 || 12;
+  return `${hours12 < 10 ? '0' : ''}${hours12}:${mins < 10 ? '0' : ''}${mins} ${suffix}`;
 }
 
 function getMessageDayKey(d: Date): string {
@@ -77,7 +88,7 @@ export default function ChatConversationScreen() {
   const insets = useSafeAreaInsets();
   const theme = useThemeStore((s) => s.theme);
   const authUser = useAuthStore((s) => s.authUser);
-  const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
+  const isPeerBlocked = useAuthStore((s) => Boolean(id && s.blockedPeerIds.includes(String(id))));
   const messages = useChatStore((s) => s.messages);
   const getMessages = useChatStore((s) => s.getMessages);
   const loadOlderMessages = useChatStore((s) => s.loadOlderMessages);
@@ -96,14 +107,11 @@ export default function ChatConversationScreen() {
   const markMessageAsRead = useChatStore((s) => s.markMessageAsRead);
   const currentDisappearMs = useChatStore((s) => (id ? s.disappearAfterMsByUser[id] || 0 : 0));
   const setDisappearingTimer = useChatStore((s) => s.setDisappearingTimer);
-  const users = useChatStore((s) => s.users);
   const getUsers = useChatStore((s) => s.getUsers);
-  const friends = useFriendsStore((s) => s.friends);
   const unfriendUser = useFriendsStore((s) => s.unfriendUser);
-  const hiddenChats = usePrivacyStore((s) => s.hiddenChats);
   const hideChatWithPin = usePrivacyStore((s) => s.hideChatWithPin);
   const unhideChat = usePrivacyStore((s) => s.unhideChat);
-  const isChatHidden = Boolean(id && hiddenChats[String(id)]);
+  const isChatHidden = usePrivacyStore((s) => Boolean(id && s.hiddenChats[String(id)]));
   const showAlert = useToastStore((s) => s.showAlert);
   const showToast = useToastStore((s) => s.showToast);
   const [menuVisible, setMenuVisible] = useState(false);
@@ -195,6 +203,7 @@ export default function ChatConversationScreen() {
 
       out[outIdx] = {
         message: item,
+        formattedTime: formatMessageTimeFromDate(parsedDates[i]),
         showDateDivider,
         dateLabel,
         isFirstInGroup,
@@ -209,20 +218,22 @@ export default function ChatConversationScreen() {
 
   // Automatically close chat screen if peer becomes mutually blocked
   useEffect(() => {
-    if (id && blockedPeerIds.includes(String(id))) {
+    if (isPeerBlocked) {
       setSelectedUser(null);
       router.back();
     }
-  }, [id, blockedPeerIds, setSelectedUser, router]);
+  }, [isPeerBlocked, setSelectedUser, router]);
 
-  // Sync selected user from id if missing
+  // Sync selected user from id if missing (reads store imperatively to avoid subscribing to full arrays)
   useEffect(() => {
     if (!id) return;
 
-    if (!selectedUser || selectedUser._id !== id) {
+    const currentSelected = useChatStore.getState().selectedUser;
+    if (!currentSelected || currentSelected._id !== id) {
       const found =
-        friends.find((f) => f._id === id) ||
-        users.find((u) => u._id === id);
+        useFriendsStore.getState().friends.find((f) => f._id === id) ||
+        useChatStore.getState().users.find((u) => u._id === id) ||
+        useChatStore.getState().conversationPeers[id];
 
       if (found) {
         setSelectedUser(found);
@@ -234,7 +245,7 @@ export default function ChatConversationScreen() {
         });
       }
     }
-  }, [id, friends, users]);
+  }, [id, getUsers, setSelectedUser]);
 
   // Load cached messages immediately + run silent delta sync AFTER navigation transition settles
   // so tapping a chat slides in at locked 60/120fps without competing network/purge work mid-animation.
@@ -301,7 +312,8 @@ export default function ChatConversationScreen() {
     return () => clearTimeout(timer);
   }, [messages]);
 
-  // Capture the first unread message on initial 1st view only, then mark as read
+  // Capture the first unread message on initial 1st view only, then defer markMessageAsRead
+  // until AFTER the slide-in transition finishes so Zustand + AsyncStorage never stall mid-animation.
   useEffect(() => {
     if (!unreadEvaluatedRef.current && messages.length > 0 && id) {
       unreadEvaluatedRef.current = true;
@@ -323,10 +335,18 @@ export default function ChatConversationScreen() {
       const unreadIds = unreadIncoming
         .map((m) => m._id)
         .filter((mid) => !mid.startsWith('temp_'));
-      markMessageAsRead(id, unreadIds.length > 0 ? unreadIds : undefined);
       initialUnreadCountRef.current = 0;
+
+      const peerIdToMark = String(id);
+      const timer = setTimeout(() => {
+        if (useChatStore.getState().selectedUser?._id === peerIdToMark) {
+          markMessageAsRead(peerIdToMark, unreadIds.length > 0 ? unreadIds : undefined);
+        }
+      }, 260);
+      return () => clearTimeout(timer);
     }
-  }, [messages, id, authUser]);
+    return undefined;
+  }, [messages, id, authUser, markMessageAsRead]);
 
   // Track newest live message; scroll to bottom ONLY if user was scrolled up (never jitter at offset 0)
   const newestItem = reversedRows[0]?.message;
@@ -569,14 +589,12 @@ export default function ChatConversationScreen() {
 
   const selectedUserRef = useRef(selectedUser);
   selectedUserRef.current = selectedUser;
-  const blockedPeerIdsRef = useRef(blockedPeerIds);
-  blockedPeerIdsRef.current = blockedPeerIds;
 
   const handlePressCallLog = useCallback(
     (callType: 'voice' | 'video') => {
       const target = selectedUserRef.current;
       if (!target) return;
-      if (blockedPeerIdsRef.current.includes(String(target._id))) {
+      if (useAuthStore.getState().blockedPeerIds.includes(String(target._id))) {
         showToast('Unblock this user to start a call', 'error');
         return;
       }
@@ -587,7 +605,7 @@ export default function ChatConversationScreen() {
 
   const renderItem = useCallback(
     ({ item: row }: { item: ChatTimelineRow }) => {
-      const { message: item, showDateDivider, dateLabel, isFirstInGroup, isLastInGroup } = row;
+      const { message: item, formattedTime, showDateDivider, dateLabel, isFirstInGroup, isLastInGroup } = row;
       const isFirstUnread = item._id === firstUnreadId;
 
       return (
@@ -633,6 +651,8 @@ export default function ChatConversationScreen() {
 
           <MessageBubble
             message={item}
+            theme={theme}
+            formattedTime={formattedTime}
             isSender={item.senderId === authUser?._id}
             senderAvatar={selectedUser?.profilePic}
             peerName={selectedUser?.fullName}
@@ -713,12 +733,11 @@ export default function ChatConversationScreen() {
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
       >
-        {/* Subtle tiled chat wallpaper (GPU hardware-cached once on Android) */}
+        {/* Subtle tiled chat wallpaper (BitmapShader repeat — zero offscreen FBO allocation on mount) */}
         <Image
           source={CHAT_BG_TILE}
           resizeMode="repeat"
           fadeDuration={0}
-          renderToHardwareTextureAndroid
           pointerEvents="none"
           style={[
             styles.chatBgPattern,
@@ -767,11 +786,11 @@ export default function ChatConversationScreen() {
               data={reversedRows}
               keyExtractor={keyExtractor}
               renderItem={renderItem}
-              initialNumToRender={10}
-              maxToRenderPerBatch={6}
-              updateCellsBatchingPeriod={24}
-              windowSize={7}
-              removeClippedSubviews={false}
+              initialNumToRender={8}
+              maxToRenderPerBatch={5}
+              updateCellsBatchingPeriod={16}
+              windowSize={5}
+              removeClippedSubviews={Platform.OS === 'android'}
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
               contentContainerStyle={styles.listContent}

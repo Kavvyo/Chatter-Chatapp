@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
@@ -43,8 +44,11 @@ class CallForegroundService : Service() {
     const val EXTRA_CONNECTED_AT_MS = "fgs_connected_at_ms"
     const val EXTRA_SILENT_INCOMING = "fgs_silent_incoming"
 
+    private const val TAG = "ChatterCall"
     private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L // 4-hour safety cap
     private const val INCOMING_RING_TIMEOUT_MS = 55_000L
+
+    private val awaitingStartForeground = AtomicBoolean(false)
 
     @Volatile
     var isRunning: Boolean = false
@@ -141,13 +145,17 @@ class CallForegroundService : Service() {
         putExtra(EXTRA_SILENT_INCOMING, silentIncoming)
       }
       return try {
+        awaitingStartForeground.set(true)
         ContextCompat.startForegroundService(appCtx, intent)
         true
-      } catch (_: Throwable) {
+      } catch (t: Throwable) {
+        awaitingStartForeground.set(false)
+        Log.w(TAG, "startIncomingCall startForegroundService failed, trying startService: ${t.message}")
         try {
           appCtx.startService(intent)
           true
-        } catch (_: Throwable) {
+        } catch (t2: Throwable) {
+          Log.e(TAG, "startIncomingCall startService also failed", t2)
           isIncomingMode = false
           false
         }
@@ -163,14 +171,18 @@ class CallForegroundService : Service() {
         nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
       } catch (_: Throwable) {
       }
-      if (!wasIncoming && !isRunning) return
+      // Never kill an active ongoing call FGS; only stop when ringing or idle/starting-incoming
+      if (isOngoingForegroundActive || NativeLiveKitEngine.isCallActive()) return
+      if (!wasIncoming && !isRunning && !awaitingStartForeground.get()) return
+      Log.i(TAG, "stopIncomingIfRinging: dismissing incoming FGS (wasIncoming=$wasIncoming isRunning=$isRunning)")
       try {
         val intent = Intent(appCtx, CallForegroundService::class.java).apply {
           action = ACTION_STOP_INCOMING
         }
         appCtx.startService(intent)
-      } catch (_: Throwable) {
-        if (wasIncoming) {
+      } catch (t: Throwable) {
+        Log.w(TAG, "stopIncomingIfRinging startService failed: ${t.message}")
+        if (!awaitingStartForeground.get()) {
           try {
             appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
           } catch (_: Throwable) {
@@ -202,9 +214,12 @@ class CallForegroundService : Service() {
         if (isRunning) {
           appCtx.startService(intent)
         } else {
+          awaitingStartForeground.set(true)
           ContextCompat.startForegroundService(appCtx, intent)
         }
-      } catch (_: Throwable) {
+      } catch (t: Throwable) {
+        awaitingStartForeground.set(false)
+        Log.w(TAG, "startOrUpdate startForegroundService failed, trying startService: ${t.message}")
         try {
           appCtx.startService(intent)
         } catch (_: Throwable) {
@@ -214,12 +229,27 @@ class CallForegroundService : Service() {
 
     fun stop(context: Context) {
       val appCtx = context.applicationContext
+      val needsContractFulfillment = awaitingStartForeground.get() && !isRunning
       isRunning = false
       isIncomingMode = false
       isOngoingForegroundActive = false
       try {
-        appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+        if (needsContractFulfillment) {
+          // On Android 12–15, calling stopService() before a queued startForegroundService()
+          // executes startForeground() throws ForegroundServiceDidNotStartInTimeException.
+          // Route through ACTION_STOP so onStartCommand satisfies startForeground() first, then stops.
+          val stopIntent = Intent(appCtx, CallForegroundService::class.java).apply {
+            action = ACTION_STOP
+          }
+          appCtx.startService(stopIntent)
+        } else {
+          appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+        }
       } catch (_: Throwable) {
+        try {
+          appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
+        } catch (_: Throwable) {
+        }
       }
       try {
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -243,6 +273,9 @@ class CallForegroundService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent == null || intent.action == ACTION_STOP) {
+      if (awaitingStartForeground.getAndSet(false)) {
+        promoteMinimalSilentForeground()
+      }
       stopSelfSafely()
       return START_NOT_STICKY
     }
@@ -254,7 +287,10 @@ class CallForegroundService : Service() {
         nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
       } catch (_: Throwable) {
       }
-      if (!isOngoingForegroundActive && (!isRunning || isIncomingMode)) {
+      if (!isOngoingForegroundActive && !NativeLiveKitEngine.isCallActive()) {
+        if (awaitingStartForeground.getAndSet(false)) {
+          promoteMinimalSilentForeground()
+        }
         stopSelfSafely()
       }
       return START_NOT_STICKY
@@ -276,24 +312,10 @@ class CallForegroundService : Service() {
       val silentIncoming = intent.getBooleanExtra(EXTRA_SILENT_INCOMING, false)
 
       // If caller already hung up while startForegroundService() was queued, satisfy Android's
-      // mandatory startForeground() contract with a silent notification and immediately stop!
+      // mandatory startForeground() contract on the silent ongoing channel (zero ring/heads-up flash!)
+      // and immediately stop the service.
       if (!isIncomingMode || CallPushBridge.isCallCancelled(callId)) {
-        val silentNotif = CallPushBridge.buildIncomingCallNotification(
-          context = this,
-          callerId = callerId,
-          callerName = callerName,
-          callerAvatar = callerAvatar,
-          callType = callType,
-          callId = callId,
-          token = token,
-          livekitUrl = livekitUrl,
-          sentAtMs = sentAtMs,
-          callerScreenshotPrivacy = callerScreenshotPrivacy,
-          signalToken = signalToken,
-          useCallStyle = false,
-          silent = true,
-        )
-        promoteIncomingToForeground(silentNotif, silentNotif)
+        promoteMinimalSilentForeground()
         stopSelfSafely()
         return START_NOT_STICKY
       }
@@ -374,20 +396,62 @@ class CallForegroundService : Service() {
     return START_NOT_STICKY
   }
 
+  private fun promoteMinimalSilentForeground() {
+    ensureOngoingChannel()
+    val smallIcon = applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.stat_sys_phone_call
+    val notif = NotificationCompat.Builder(this, ONGOING_CALL_CHANNEL_ID)
+      .setSmallIcon(smallIcon)
+      .setContentTitle("Chatter")
+      .setContentText("Ending call...")
+      .setCategory(NotificationCompat.CATEGORY_CALL)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setSilent(true)
+      .setOngoing(true)
+      .build()
+    val hasRecordAudio = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val masks = mutableListOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+      if (hasRecordAudio) masks.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+      masks.add(0)
+      for (mask in masks.distinct()) {
+        try {
+          ServiceCompat.startForeground(this, ONGOING_CALL_NOTIFICATION_ID, notif, mask)
+          awaitingStartForeground.set(false)
+          return
+        } catch (_: Throwable) {
+        }
+      }
+    }
+    try {
+      startForeground(ONGOING_CALL_NOTIFICATION_ID, notif)
+      awaitingStartForeground.set(false)
+    } catch (_: Throwable) {
+    }
+  }
+
   private fun promoteIncomingToForeground(primary: Notification, fallback: Notification) {
     val notifCandidates = listOf(primary, fallback)
+    val hasRecordAudio = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      val masks = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL, 0)
-      } else {
-        listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL, 0)
+      val masks = mutableListOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+      if (hasRecordAudio) {
+        masks.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
       }
+      masks.add(0)
       for (notif in notifCandidates) {
-        for (mask in masks) {
+        for (mask in masks.distinct()) {
           try {
             ServiceCompat.startForeground(this, CallPushBridge.CALL_NOTIFICATION_ID, notif, mask)
+            awaitingStartForeground.set(false)
             return
-          } catch (_: Throwable) {
+          } catch (t: Throwable) {
+            Log.w(TAG, "promoteIncomingToForeground mask=$mask failed: ${t.javaClass.simpleName}: ${t.message}")
           }
         }
       }
@@ -395,10 +459,13 @@ class CallForegroundService : Service() {
     for (notif in notifCandidates) {
       try {
         startForeground(CallPushBridge.CALL_NOTIFICATION_ID, notif)
+        awaitingStartForeground.set(false)
         return
-      } catch (_: Throwable) {
+      } catch (t: Throwable) {
+        Log.w(TAG, "promoteIncomingToForeground legacy startForeground failed: ${t.message}")
       }
     }
+    awaitingStartForeground.set(false)
     // Last-resort direct notify if OEM blocked foreground promotion
     try {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -466,8 +533,10 @@ class CallForegroundService : Service() {
       for (mask in candidates.distinct()) {
         try {
           ServiceCompat.startForeground(this, ONGOING_CALL_NOTIFICATION_ID, notification, mask)
+          awaitingStartForeground.set(false)
           return
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+          Log.w(TAG, "promoteToForeground mask=$mask failed: ${t.javaClass.simpleName}: ${t.message}")
           // Try next narrower valid foreground service type mask
         }
       }
@@ -475,7 +544,10 @@ class CallForegroundService : Service() {
 
     try {
       startForeground(ONGOING_CALL_NOTIFICATION_ID, notification)
-    } catch (_: Throwable) {
+      awaitingStartForeground.set(false)
+    } catch (t: Throwable) {
+      awaitingStartForeground.set(false)
+      Log.e(TAG, "promoteToForeground legacy startForeground failed", t)
     }
   }
 

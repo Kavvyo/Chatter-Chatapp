@@ -33,6 +33,7 @@ import {
   X,
 } from 'lucide-react-native';
 import { Message, ReplyToSnapshot } from '../../store/useChatStore';
+import type { ThemeColors } from '../../constants/themes';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useStickerStore } from '../../store/useStickerStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -43,8 +44,10 @@ import type { MessageAnchorRect } from './MessageActionModal';
 const EMOJI_CLUSTER_RE =
   /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?))*)/gu;
 
+const ASCII_ONLY_RE = /^[\x00-\x7F]+$/;
+
 function getEmojiOnlyCount(raw?: string | null): number {
-  if (!raw) return 0;
+  if (!raw || raw.length > 64 || ASCII_ONLY_RE.test(raw)) return 0;
   const compact = raw.replace(/\s+/g, '');
   if (!compact || compact.length > 48) return 0;
   try {
@@ -242,6 +245,8 @@ const StickerPreviewModal: React.FC<StickerPreviewModalProps> = ({
 
 interface MessageBubbleProps {
   message: Message;
+  theme: ThemeColors;
+  formattedTime?: string;
   isSender: boolean;
   senderAvatar?: string | null;
   peerName?: string;
@@ -326,6 +331,8 @@ function claimMessageEntryAnimation(key: string, clientCreatedAt?: number): bool
 export const MessageBubble = React.memo<MessageBubbleProps>(
   ({
     message,
+    theme,
+    formattedTime: formattedTimeProp,
     isSender,
     senderAvatar,
     peerName,
@@ -338,7 +345,6 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     onRetry,
     onPressCallLog,
   }) => {
-    const theme = useThemeStore((s) => s.theme);
     const [imageModalVisible, setImageModalVisible] = useState(false);
     const [stickerModalVisible, setStickerModalVisible] = useState(false);
     const [isSwiping, setIsSwiping] = useState(false);
@@ -547,7 +553,10 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       [isHighlighted]
     );
 
-    const formattedTime = useMemo(() => formatTime(message.createdAt), [message.createdAt]);
+    const formattedTime = useMemo(
+      () => formattedTimeProp ?? formatTime(message.createdAt),
+      [formattedTimeProp, message.createdAt]
+    );
 
     useEffect(() => {
       if (!shouldAnimateOnMount || !enterProgress) return;

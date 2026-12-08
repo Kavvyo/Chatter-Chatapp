@@ -1185,6 +1185,7 @@ interface ChatState {
   hydrateFromCache: (userId: string) => Promise<void>;
   getUsers: (silent?: boolean) => Promise<void>;
   getMessages: (userId: string, forceFull?: boolean) => Promise<void>;
+  prewarmRecentChatsFromCache: (peerIds: string[]) => Promise<void>;
   loadOlderMessages: (userId: string) => Promise<void>;
   sendMessage: (messageData: {
     text?: string;
@@ -4444,6 +4445,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
     socket.off('allConversationsCleared');
     socket.off('typing');
     socket.off('stopTyping');
+  },
+
+  prewarmRecentChatsFromCache: async (peerIds: string[]) => {
+    const myId = useAuthStore.getState().authUser?._id;
+    if (!myId || peerIds.length === 0) return;
+    const currentMap = get().messagesByUser;
+    const missing = peerIds
+      .filter((pid) => pid && (!currentMap[pid] || currentMap[pid].length === 0))
+      .slice(0, 5);
+    if (missing.length === 0) return;
+
+    const loaded: Record<string, Message[]> = {};
+    for (const pid of missing) {
+      try {
+        const disk = await getCachedMessages<Message>(myId, pid);
+        if (disk && disk.length > 0) {
+          const valid = filterExpiredMessages(disk);
+          if (valid.length > 0) {
+            loaded[pid] = valid;
+          }
+        }
+      } catch {
+        // ignore cache read error
+      }
+    }
+    const keys = Object.keys(loaded);
+    if (keys.length === 0) return;
+    set((state) => {
+      const nextByUser = { ...state.messagesByUser };
+      let changed = false;
+      for (const pid of keys) {
+        if (!nextByUser[pid] || nextByUser[pid].length === 0) {
+          nextByUser[pid] = loaded[pid];
+          changed = true;
+        }
+      }
+      return changed ? { messagesByUser: nextByUser } : state;
+    });
   },
 
   setSelectedUser: (selectedUser) => {

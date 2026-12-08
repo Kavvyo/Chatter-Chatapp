@@ -117,6 +117,11 @@ object CallPushBridge {
   const val KEY_PENDING_BG_VOICES = "pending_bg_voices_json"
   const val KEY_PENDING_BG_MESSAGES = "pending_bg_messages_json"
   const val KEY_NOTIF_HISTORY_PREFIX = "notif_hist_"
+  const val KEY_LAST_KNOWN_LK_URL = "last_known_livekit_url"
+  const val KEY_REGIONAL_LK_RAW = "regional_lk_raw_url"
+  const val KEY_REGIONAL_LK_URL = "regional_lk_edge_url"
+  const val KEY_REGIONAL_LK_TS = "regional_lk_ts_ms"
+  const val KEY_REGIONAL_LK_TRANSPORT = "regional_lk_transport"
   const val VOICE_CHANNEL_ID = "chat_messages"
   const val CHAT_MESSAGES_CHANNEL_ID = "chat_messages"
   const val EXTRA_OPEN_CHAT_PEER_ID = "chatter_open_chat_peer_id"
@@ -133,13 +138,19 @@ object CallPushBridge {
   const val EXTRA_CALLER_SCREENSHOT_PRIVACY = "chatter_caller_screenshot_privacy"
   const val EXTRA_CALL_SIGNAL_TOKEN = "chatter_call_signal_token"
 
+  private data class CachedRegionalEntry(
+    val url: String,
+    val cachedAtMs: Long,
+    val transport: String,
+  )
+
   private val pendingActions = ConcurrentLinkedQueue<NativeCallActionPayload>()
   private val recentlyCancelledCallIds = ConcurrentHashMap<String, Long>()
-  private val resolvedRegionalUrls = ConcurrentHashMap<String, Pair<String, Long>>()
+  private val resolvedRegionalUrls = ConcurrentHashMap<String, CachedRegionalEntry>()
   private val activeListeners = AtomicInteger(0)
   private val networkExecutor = Executors.newCachedThreadPool()
 
-  private const val REGIONAL_URL_CACHE_TTL_MS = 15L * 60L * 1000L
+  private const val REGIONAL_URL_CACHE_TTL_MS = 6L * 60L * 60L * 1000L
 
   @Volatile
   private var pendingPrewarmCall: NativeCallActionPayload? = null
@@ -686,11 +697,15 @@ object CallPushBridge {
       val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
           when (intent?.action) {
-            Intent.ACTION_SCREEN_OFF -> emitScreenStateToJs(true)
+            Intent.ACTION_SCREEN_OFF -> {
+              NativeLiveKitEngine.setCameraAutoPaused(true)
+              emitScreenStateToJs(true)
+            }
             Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
               val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
               val stillLocked = km?.isKeyguardLocked == true
               if (!stillLocked || intent.action == Intent.ACTION_USER_PRESENT) {
+                NativeLiveKitEngine.setCameraAutoPaused(false)
                 emitScreenStateToJs(false)
               }
             }
@@ -739,9 +754,11 @@ object CallPushBridge {
           }
         }
 
-        val shouldHold = isCallActiveForPip && (modeIsExternalCall || micSilencedByOtherApp)
+        val isAnyCallActive = isCallActiveForPip || NativeLiveKitEngine.isCallActive()
+        val shouldHold = isAnyCallActive && (modeIsExternalCall || micSilencedByOtherApp)
         if (shouldHold != isLocalExternalHoldActive) {
           isLocalExternalHoldActive = shouldHold
+          NativeLiveKitEngine.setExternalCallHold(shouldHold)
           emitCallHoldToJs(shouldHold)
         }
       }
@@ -785,7 +802,7 @@ object CallPushBridge {
               lastActiveNetworkHandle = handle
               lastNetworkTransport = transport
               if (switched) {
-                resolvedRegionalUrls.clear()
+                clearRegionalUrlCache(appCtx)
                 NativeLiveKitEngine.onNetworkChanged(available = true, transport = transport, switched = true)
                 emitNetworkChangedToJs(available = true, transport = transport, switched = true)
               }
@@ -800,7 +817,7 @@ object CallPushBridge {
               lastActiveNetworkHandle = handle
               lastNetworkTransport = transport
               if (switched) {
-                resolvedRegionalUrls.clear()
+                clearRegionalUrlCache(appCtx)
                 NativeLiveKitEngine.onNetworkChanged(available = true, transport = transport, switched = true)
                 emitNetworkChangedToJs(available = true, transport = transport, switched = true)
               }
@@ -854,6 +871,41 @@ object CallPushBridge {
         }
       } catch (_: Throwable) {
       }
+    }
+  }
+
+  /**
+   * Starts/stops Wi-Fi<->4G network handoff, GSM/SIM call hold, and screen-off camera monitors
+   * for Pure Native LiveKit calls (which do not mount JS ActiveCallView).
+   */
+  fun setNativeCallMonitorsActive(context: Context, active: Boolean) {
+    val appCtx = context.applicationContext
+    if (active) {
+      if (callActiveStartedAtMs == 0L) {
+        callActiveStartedAtMs = System.currentTimeMillis()
+      }
+      updateActiveCallSystemMonitors(appCtx, true)
+    } else if (!isCallActiveForPip) {
+      callActiveStartedAtMs = 0L
+      updateActiveCallSystemMonitors(appCtx, false)
+    }
+  }
+
+  @Volatile
+  private var lastKnownLiveKitUrl: String = ""
+
+  fun getLastKnownLiveKitUrl(context: Context? = null): String {
+    val inMem = lastKnownLiveKitUrl.ifEmpty { resolvedRegionalUrls.keys.firstOrNull().orEmpty() }
+    if (inMem.isNotEmpty()) return inMem
+    val ctx = context ?: reactContextRef ?: return ""
+    return try {
+      val saved = prefs(ctx).getString(KEY_LAST_KNOWN_LK_URL, "").orEmpty().trim().trimEnd('/')
+      if (saved.isNotEmpty()) {
+        lastKnownLiveKitUrl = saved
+      }
+      saved
+    } catch (_: Throwable) {
+      ""
     }
   }
 
@@ -1141,6 +1193,7 @@ object CallPushBridge {
   }
 
   fun shouldBypassInitialBiometricLock(): Boolean {
+    if (NativeLiveKitEngine.isCallActive() || NativeLiveKitEngine.wasRecentlyInCall()) return true
     val now = System.currentTimeMillis()
     if (now - lastAcceptActionAtMs in 0..12_000L) return true
     return pendingActions.any { it.action == "accept" && now - it.timestampMs <= 75_000L }
@@ -1190,15 +1243,99 @@ object CallPushBridge {
     }
   }
 
-  fun getCachedRegionalUrl(rawUrl: String?): String {
+  fun cacheRegionalUrl(context: Context?, rawUrl: String, regionalWsUrl: String) {
+    val key = rawUrl.trim().trimEnd('/')
+    val value = regionalWsUrl.trim().trimEnd('/')
+    if (key.isEmpty() || value.isEmpty()) return
+    val ctx = context?.applicationContext ?: reactContextRef?.applicationContext
+    val transport = if (ctx != null) getCurrentNetworkTransport(ctx) else "unknown"
+    val now = System.currentTimeMillis()
+    lastKnownLiveKitUrl = key
+    resolvedRegionalUrls[key] = CachedRegionalEntry(url = value, cachedAtMs = now, transport = transport)
+    if (ctx != null) {
+      try {
+        prefs(ctx).edit()
+          .putString(KEY_LAST_KNOWN_LK_URL, key)
+          .putString(KEY_REGIONAL_LK_RAW, key)
+          .putString(KEY_REGIONAL_LK_URL, value)
+          .putLong(KEY_REGIONAL_LK_TS, now)
+          .putString(KEY_REGIONAL_LK_TRANSPORT, transport)
+          .apply()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun clearRegionalUrlCache(context: Context? = null) {
+    resolvedRegionalUrls.clear()
+    val ctx = context?.applicationContext ?: reactContextRef?.applicationContext ?: return
+    try {
+      prefs(ctx).edit()
+        .remove(KEY_REGIONAL_LK_RAW)
+        .remove(KEY_REGIONAL_LK_URL)
+        .remove(KEY_REGIONAL_LK_TS)
+        .remove(KEY_REGIONAL_LK_TRANSPORT)
+        .apply()
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun getCachedRegionalAgeMs(context: Context?, rawUrl: String?): Long {
+    val key = rawUrl?.trim()?.trimEnd('/').orEmpty()
+    if (key.isEmpty()) return Long.MAX_VALUE
+    val now = System.currentTimeMillis()
+    val mem = resolvedRegionalUrls[key]
+    if (mem != null && mem.cachedAtMs > 0L) {
+      return (now - mem.cachedAtMs).coerceAtLeast(0L)
+    }
+    val ctx = context?.applicationContext ?: reactContextRef?.applicationContext ?: return Long.MAX_VALUE
+    return try {
+      val p = prefs(ctx)
+      val savedRaw = p.getString(KEY_REGIONAL_LK_RAW, "").orEmpty().trim().trimEnd('/')
+      val savedTs = p.getLong(KEY_REGIONAL_LK_TS, 0L)
+      if (savedRaw == key && savedTs > 0L) (now - savedTs).coerceAtLeast(0L) else Long.MAX_VALUE
+    } catch (_: Throwable) {
+      Long.MAX_VALUE
+    }
+  }
+
+  fun getCachedRegionalUrl(rawUrl: String?): String = getCachedRegionalUrl(reactContextRef, rawUrl)
+
+  fun getCachedRegionalUrl(context: Context?, rawUrl: String?): String {
     val key = rawUrl?.trim()?.trimEnd('/').orEmpty()
     if (key.isEmpty()) return ""
-    val entry = resolvedRegionalUrls[key] ?: return ""
-    if (System.currentTimeMillis() - entry.second > REGIONAL_URL_CACHE_TTL_MS) {
+    val ctx = context?.applicationContext ?: reactContextRef?.applicationContext
+    val curTransport = if (ctx != null) getCurrentNetworkTransport(ctx) else "unknown"
+    val now = System.currentTimeMillis()
+
+    val mem = resolvedRegionalUrls[key]
+    if (mem != null) {
+      val transportOk = curTransport == "unknown" || curTransport == "none" ||
+        mem.transport == "unknown" || mem.transport == curTransport
+      if (now - mem.cachedAtMs <= REGIONAL_URL_CACHE_TTL_MS && transportOk) {
+        return mem.url
+      }
       resolvedRegionalUrls.remove(key)
-      return ""
     }
-    return entry.first
+
+    if (ctx == null) return ""
+    return try {
+      val p = prefs(ctx)
+      val savedRaw = p.getString(KEY_REGIONAL_LK_RAW, "").orEmpty().trim().trimEnd('/')
+      val savedUrl = p.getString(KEY_REGIONAL_LK_URL, "").orEmpty().trim().trimEnd('/')
+      val savedTs = p.getLong(KEY_REGIONAL_LK_TS, 0L)
+      val savedTransport = p.getString(KEY_REGIONAL_LK_TRANSPORT, "unknown").orEmpty()
+      val transportOk = curTransport == "unknown" || curTransport == "none" ||
+        savedTransport == "unknown" || savedTransport == curTransport
+      if (savedRaw == key && savedUrl.isNotEmpty() && savedTs > 0L && now - savedTs <= REGIONAL_URL_CACHE_TTL_MS && transportOk) {
+        resolvedRegionalUrls[key] = CachedRegionalEntry(url = savedUrl, cachedAtMs = savedTs, transport = savedTransport)
+        savedUrl
+      } else {
+        ""
+      }
+    } catch (_: Throwable) {
+      ""
+    }
   }
 
   fun consumePendingCallActions(): WritableArray {
@@ -1298,65 +1435,30 @@ object CallPushBridge {
   }
 
   /**
-   * Pre-warms LiveKit Cloud DNS, 4G radio RRC state, TLS session cache, and regional edge routing
-   * right when an incoming_call FCM push arrives (even when the app process is killed/cold).
+   * Pre-warms LiveKit Cloud DNS, 4G radio RRC state, TLS 1.3 session cache, and regional edge routing
+   * inside [NativeLiveKitEngine]'s shared OkHttpClient pool (even when the app process is killed/cold).
    */
   fun prewarmLiveKitEndpoint(livekitUrl: String, token: String) {
-    val raw = livekitUrl.trim()
+    prewarmLiveKitEndpoint(reactContextRef, livekitUrl, token, skipRegionRefreshIfCached = false)
+  }
+
+  fun prewarmLiveKitEndpoint(
+    context: Context?,
+    livekitUrl: String,
+    token: String,
+    skipRegionRefreshIfCached: Boolean = false,
+  ) {
+    val raw = livekitUrl.trim().trimEnd('/')
     if (raw.isEmpty()) return
-    networkExecutor.execute {
+    lastKnownLiveKitUrl = raw
+    val ctx = context?.applicationContext ?: reactContextRef?.applicationContext
+    if (ctx != null) {
       try {
-        val httpBase = when {
-          raw.startsWith("wss://", ignoreCase = true) -> "https://" + raw.substring(6)
-          raw.startsWith("ws://", ignoreCase = true) -> "http://" + raw.substring(5)
-          raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true) -> raw
-          else -> "https://$raw"
-        }.trimEnd('/')
-
-        val parsed = URL(httpBase)
-        // 1. Warm base LiveKit host DNS + TLS socket pool
-        try {
-          val headConn = (URL(httpBase).openConnection() as HttpURLConnection).apply {
-            requestMethod = "HEAD"
-            connectTimeout = 3500
-            readTimeout = 3500
-          }
-          headConn.responseCode
-          headConn.disconnect()
-        } catch (_: Throwable) {
-        }
-
-        // 2. If LiveKit Cloud, also warm & cache regional routing config endpoint
-        if (parsed.host.endsWith(".livekit.cloud", ignoreCase = true) && token.isNotBlank()) {
-          try {
-            val regConn = (URL("$httpBase/settings/regions").openConnection() as HttpURLConnection).apply {
-              requestMethod = "GET"
-              connectTimeout = 3500
-              readTimeout = 3500
-              setRequestProperty("Authorization", "Bearer $token")
-            }
-            val code = regConn.responseCode
-            if (code in 200..299) {
-              val body = regConn.inputStream.bufferedReader().use { it.readText() }
-              val regions = JSONObject(body).optJSONArray("regions")
-              val firstUrl = regions?.optJSONObject(0)?.optString("url").orEmpty().trim()
-              if (firstUrl.startsWith("wss://", ignoreCase = true) || firstUrl.startsWith("https://", ignoreCase = true)) {
-                val wsUrl = if (firstUrl.startsWith("https://", ignoreCase = true)) {
-                  "wss://" + firstUrl.substring(8)
-                } else {
-                  firstUrl
-                }
-                val cacheKey = raw.trimEnd('/')
-                resolvedRegionalUrls[cacheKey] = Pair(wsUrl, System.currentTimeMillis())
-              }
-            }
-            regConn.disconnect()
-          } catch (_: Throwable) {
-          }
-        }
+        prefs(ctx).edit().putString(KEY_LAST_KNOWN_LK_URL, raw).apply()
       } catch (_: Throwable) {
       }
     }
+    NativeLiveKitEngine.warmUpEndpoint(ctx, raw, token, skipRegionRefreshIfCached = skipRegionRefreshIfCached)
   }
 
   fun emitIncomingCallToJs(payload: NativeCallActionPayload): Boolean {

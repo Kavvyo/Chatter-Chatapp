@@ -44,6 +44,7 @@ import {
   subscribeNativeCallControls,
   subscribeNativeCallEnded,
   subscribeNativeCallHold,
+  subscribeNativeCallStateChanged,
   subscribeNativeIncomingCalls,
   subscribeNativeNetworkChanged,
   subscribeOpenChatFromNotification,
@@ -183,8 +184,9 @@ export default function RootLayout() {
   const backgroundedAtRef = useRef<number | null>(null);
   const biometricPromptActiveRef = useRef(false);
   const callActive = useCallStore((s) => s.callActive);
+  const nativeCallActive = useCallStore((s) => s.nativeCallActive);
   const receivingCall = useCallStore((s) => s.receivingCall);
-  const isCallActiveOrRinging = callActive || receivingCall;
+  const isCallActiveOrRinging = callActive || nativeCallActive || receivingCall;
   const isNotesModeActive = Platform.OS === 'android' && appPreset === 'notes';
   const showNotesDisguise = Boolean(
     isNotesModeActive && !notesVaultUnlocked && !isCallActiveOrRinging
@@ -339,7 +341,7 @@ export default function RootLayout() {
         ])
           .then(([pendingChat, bypassCall]) => {
             const liveCall = useCallStore.getState();
-            if (pendingChat || bypassCall || liveCall.callActive || liveCall.receivingCall) {
+            if (pendingChat || bypassCall || liveCall.callActive || liveCall.nativeCallActive || liveCall.receivingCall) {
               return;
             }
             if (isNotesModeActive) {
@@ -501,6 +503,12 @@ export default function RootLayout() {
 
     const unsubNative = subscribeNativeCallActions(handleNativeCallAction);
     const unsubIncoming = subscribeNativeIncomingCalls(handleNativeIncomingCall);
+    const unsubNativeState = subscribeNativeCallStateChanged((event) => {
+      if (event.active) {
+        setIsAppLocked(false);
+      }
+      useCallStore.getState().syncNativeCallState(event);
+    });
     const unsubNativeEnded = subscribeNativeCallEnded((event) => {
       useCallStore.getState().handleNativeCallEnded(event);
     });
@@ -528,6 +536,7 @@ export default function RootLayout() {
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
+      unsubNativeState();
       unsubNativeEnded();
       unsubControls();
       unsubHold();
@@ -645,8 +654,8 @@ export default function RootLayout() {
         <Stack
           screenOptions={{
             headerShown: false,
-            animation: 'slide_from_right',
-            animationDuration: 150,
+            animation: 'ios_from_right',
+            animationDuration: 230,
             freezeOnBlur: true,
             contentStyle: { backgroundColor: showNotesDisguise ? '#ffffff' : theme.base100 },
           }}

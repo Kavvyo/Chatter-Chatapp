@@ -1,6 +1,5 @@
 import { AppState, Platform } from 'react-native';
 import {
-  AudioPresets,
   ConnectionQuality,
   ConnectionState,
   LocalAudioTrack,
@@ -127,12 +126,12 @@ function createCallRoom(transport: NativeNetworkTransport): Room {
       frameRate: videoProfile.maxFramerate,
     },
     publishDefaults: {
-      // Keep DTX off on mobile voice calls so quiet voices and initial syllables are never clipped
-      dtx: false,
-      // Use pure Opus + built-in in-band FEC without RFC 2198 RED delayed-frame overhead
+      // Enable DTX on cellular (~16-20kbps avg wire rate), keep off on Wi-Fi for smooth ambience
+      dtx: transport !== 'wifi',
+      // Rely on Opus built-in In-Band FEC + NACK instead of 2x bandwidth RFC 2198 RED
       red: false,
       audioPreset: {
-        maxBitrate: AudioPresets.speech.maxBitrate,
+        maxBitrate: transport === 'wifi' ? 40_000 : 32_000,
         priority: 'high',
       },
       simulcast: false,
@@ -1340,10 +1339,10 @@ class CallEngine {
           if (micTrack) {
             await room.localParticipant.publishTrack(micTrack, {
               source: Track.Source.Microphone,
-              dtx: false,
+              dtx: this.networkTransport !== 'wifi',
               red: false,
               audioPreset: {
-                maxBitrate: AudioPresets.speech.maxBitrate,
+                maxBitrate: this.networkTransport === 'wifi' ? 40_000 : 32_000,
                 priority: 'high',
               },
             });

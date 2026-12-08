@@ -14,7 +14,8 @@
         "UIBackgroundModes": [
           "audio"
         ]
-      }
+      },
+      "bitcode": false
     },
     "android": {
       "package": "com.kavindu.chatter",
@@ -23,26 +24,27 @@
       "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "resize",
       "permissions": [
-        "CAMERA",
-        "RECORD_AUDIO",
-        "VIBRATE",
-        "INTERNET",
-        "MODIFY_AUDIO_SETTINGS",
-        "ACCESS_NETWORK_STATE",
-        "WAKE_LOCK",
-        "BLUETOOTH",
-        "BLUETOOTH_CONNECT",
-        "POST_NOTIFICATIONS",
-        "USE_FULL_SCREEN_INTENT",
-        "FOREGROUND_SERVICE",
-        "FOREGROUND_SERVICE_PHONE_CALL",
-        "FOREGROUND_SERVICE_MICROPHONE",
-        "FOREGROUND_SERVICE_CAMERA",
-        "MANAGE_OWN_CALLS",
-        "USE_BIOMETRIC",
-        "USE_FINGERPRINT",
-        "SYSTEM_ALERT_WINDOW",
-        "REQUEST_INSTALL_PACKAGES"
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.VIBRATE",
+        "android.permission.INTERNET",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.WAKE_LOCK",
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+        "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+        "android.permission.FOREGROUND_SERVICE_CAMERA",
+        "android.permission.MANAGE_OWN_CALLS",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.REQUEST_INSTALL_PACKAGES",
+        "com.whatsapp.sticker.READ"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#000000",
@@ -79,7 +81,7 @@
             "gifEnabled": false,
             "webpEnabled": false,
             "networkInspector": false,
-            "extraProguardRules": "-dontwarn **\n-keep class expo.modules.callaudio.** { *; }\n-keep class expo.modules.notifications.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.CallForegroundService { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.ActiveCallActivity { *; }\n-keep class com.kavindu.chatter.NativeLiveKitEngine { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }\n-keep class com.kavindu.chatter.LowLatencyWebRtcConfig { *; }\n-keep class com.kavindu.chatter.ChatterTextureVideoView* { *; }\n-keep class com.livekit.** { *; }\n-keep class io.livekit.android.** { *; }\n-keep class io.livekit.reactnative.** { *; }\n-keep class livekit.LivekitModels** { *; }\n-keep class livekit.LivekitRtc** { *; }\n-keep class livekit.org.webrtc.** { *; }\n-keep class livekit.org.jni_zero.** { *; }\n-keep class com.twilio.audioswitch.** { *; }"
+            "extraProguardRules": "-dontwarn **\n-keepattributes *Annotation*, InnerClasses\n-keep class expo.modules.callaudio.** { *; }\n-keep class expo.modules.notifications.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.CallForegroundService { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.ActiveCallActivity { *; }\n-keep class com.kavindu.chatter.NativeLiveKitEngine { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }\n-keep class com.kavindu.chatter.LowLatencyWebRtcConfig { *; }\n-keep class com.kavindu.chatter.ChatterTextureVideoView* { *; }\n-keep class com.livekit.** { *; }\n-keep class io.livekit.** { *; }\n-keep class uniffi.** { *; }\n-keep class livekit.** { *; }\n-keep class com.twilio.audioswitch.** { *; }\n-keep class com.sun.jna.** { *; }\n-keep class * extends com.sun.jna.* { *; }\n-keepclassmembers class * extends com.sun.jna.* { public *; }\n-keep class android.gov.nist.javax.sdp.** { *; }\n-keep class android.javax.sdp.** { *; }\n-keep class kotlinx.serialization.json.** { *; }\n-keep,includedescriptorclasses class io.livekit.android.**$$serializer { *; }\n-keepclasseswithmembernames,includedescriptorclasses class livekit.org.webrtc.** { native <methods>; }\n-keepclasseswithmembers,includedescriptorclasses class * { @livekit.**.CalledByNative <methods>; }\n-keepclasseswithmembers,includedescriptorclasses class * { @livekit.**.CalledByNativeUnchecked <methods>; }"
           }
         }
       ],
@@ -118,7 +120,7 @@
         "enforceContrast": false
       },
       "eas": {
-        "projectId": "cfd1c5ef-a9d1-4274-b742-7bea41fcc694"
+        "projectId": "f0cbd88f-33ba-40c0-8a20-9c0e28f5c9fa"
       }
     }
   }

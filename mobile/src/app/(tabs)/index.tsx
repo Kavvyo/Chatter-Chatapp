@@ -63,6 +63,9 @@ interface ConversationItem {
   sortTimeMs: number;
 }
 
+const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 function formatConversationTime(iso?: string | null): string {
   if (!iso) return '';
   const date = new Date(iso);
@@ -70,23 +73,29 @@ function formatConversationTime(iso?: string | null): string {
   if (Number.isNaN(ts)) return '';
 
   const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const nowYear = now.getFullYear();
+  const startOfToday = new Date(nowYear, now.getMonth(), now.getDate()).getTime();
   const startOfMsgDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
   const diffDays = Math.round((startOfToday - startOfMsgDay) / 86400000);
 
   if (diffDays === 0) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const h24 = date.getHours();
+    const mins = date.getMinutes();
+    const suffix = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 || 12;
+    return `${h12 < 10 ? '0' : ''}${h12}:${mins < 10 ? '0' : ''}${mins} ${suffix}`;
   }
   if (diffDays === 1) {
     return 'Yesterday';
   }
   if (diffDays > 1 && diffDays < 7) {
-    return date.toLocaleDateString([], { weekday: 'short' });
+    return WEEKDAYS_SHORT[date.getDay()] || '';
   }
-  if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const monthDay = `${MONTHS_SHORT[date.getMonth()]} ${date.getDate()}`;
+  if (date.getFullYear() === nowYear) {
+    return monthDay;
   }
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
+  return `${monthDay}, ${String(date.getFullYear()).slice(-2)}`;
 }
 
 function getPreviewSummary(
@@ -403,10 +412,14 @@ export default function ChatsTab() {
 
   useFocusEffect(
     useCallback(() => {
-      purgeExpiredLocalMessages();
-      if (Platform.OS === 'android') {
-        setScreenshotProtection(true);
-      }
+      // Defer cleanup/native calls until AFTER the back-swipe transition finishes
+      const timer = setTimeout(() => {
+        purgeExpiredLocalMessages();
+        if (Platform.OS === 'android') {
+          setScreenshotProtection(true);
+        }
+      }, 240);
+      return () => clearTimeout(timer);
     }, [purgeExpiredLocalMessages])
   );
 
@@ -545,6 +558,17 @@ export default function ChatsTab() {
     () => conversations.filter((c) => c.unreadCount > 0).length,
     [conversations]
   );
+
+  // Silently hydrate top 5 recent chats from local AsyncStorage into RAM in the background
+  // so tapping any recent chat opens at t=0ms with ZERO disk wait and ZERO skeleton flash!
+  useEffect(() => {
+    if (!authUser?._id || conversations.length === 0) return undefined;
+    const topIds = conversations.slice(0, 5).map((c) => c.user._id);
+    const timer = setTimeout(() => {
+      useChatStore.getState().prewarmRecentChatsFromCache(topIds).catch(() => {});
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [authUser?._id, conversations]);
 
   const pickerFriends = useMemo(() => {
     const q = friendSearchQuery.toLowerCase().trim();

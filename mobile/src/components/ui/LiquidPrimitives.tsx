@@ -183,7 +183,7 @@ export const SpringPressable = React.memo(function SpringPressable({
   ...rest
 }: SpringPressableProps) {
   const scale = useRef(new Animated.Value(1)).current;
-  const flat = StyleSheet.flatten(style);
+  const flat = style ? (Array.isArray(style) ? StyleSheet.flatten(style) : (style as ViewStyle)) : undefined;
   const outerLayoutStyle: ViewStyle | undefined =
     flat &&
     (flat.flex !== undefined ||
@@ -207,7 +207,7 @@ export const SpringPressable = React.memo(function SpringPressable({
       if (!disabled) {
         Animated.timing(scale, {
           toValue: scaleTo,
-          duration: 50,
+          duration: 60,
           easing: Easing.out(Easing.quad),
           useNativeDriver: true,
         }).start();
@@ -220,10 +220,11 @@ export const SpringPressable = React.memo(function SpringPressable({
 
   const handlePressOut = useCallback(
     (e: any) => {
-      Animated.timing(scale, {
+      Animated.spring(scale, {
         toValue: 1,
-        duration: 85,
-        easing: Easing.out(Easing.cubic),
+        stiffness: 440,
+        damping: 26,
+        mass: 0.6,
         useNativeDriver: true,
       }).start();
       onPressOut?.(e);
@@ -286,10 +287,11 @@ export const SlidingSegmentedControl = React.memo(function SlidingSegmentedContr
 
   useEffect(() => {
     if (segmentWidth <= 0) return;
-    Animated.timing(translateX, {
+    Animated.spring(translateX, {
       toValue: selectedIndex * segmentWidth,
-      duration: 115,
-      easing: Easing.out(Easing.cubic),
+      stiffness: 420,
+      damping: 32,
+      mass: 0.65,
       useNativeDriver: true,
     }).start();
   }, [selectedIndex, segmentWidth, translateX]);

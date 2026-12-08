@@ -1,5 +1,6 @@
 package com.kavindu.chatter
 
+import android.util.Log
 import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.ReactPackage
 import com.facebook.react.bridge.NativeModule
@@ -303,7 +304,8 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
         signalToken = if (data.hasKey("signalToken") && !data.isNull("signalToken")) data.getString("signalToken").orEmpty() else "",
       )
       NativeLiveKitEngine.prewarmIncoming(reactContext, payload)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "prewarmNativeIncomingCall error", t)
     }
   }
 
@@ -328,7 +330,8 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
         signalToken = if (data.hasKey("signalToken") && !data.isNull("signalToken")) data.getString("signalToken").orEmpty() else "",
       )
       NativeLiveKitEngine.acceptIncomingCall(reactContext, payload)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "acceptNativeIncomingCall error", t)
     }
   }
 
@@ -352,7 +355,8 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
         callType = callType,
         callerScreenshotPrivacy = privacy,
       )
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "startNativeOutgoingCall error", t)
     }
   }
 
@@ -362,7 +366,8 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
     try {
       if (roomName.isNullOrBlank() || url.isNullOrBlank() || token.isNullOrBlank()) return
       NativeLiveKitEngine.setOutgoingCredentials(reactContext, roomName, url, token)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "setNativeCallCredentials error", t)
     }
   }
 
@@ -374,7 +379,8 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
         "ringing" -> NativeLiveKitEngine.setRemoteRinging(roomName)
         "accepted" -> NativeLiveKitEngine.setRemoteAccepted(roomName)
       }
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "setNativeCallStatus error", t)
     }
   }
 
@@ -383,7 +389,8 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
   fun endNativeCall(notifyRemote: Boolean, reason: String?) {
     try {
       NativeLiveKitEngine.endCall(reactContext, notifyRemote = notifyRemote, reason = reason ?: "ended")
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "endNativeCall error", t)
     }
   }
 
@@ -392,7 +399,18 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
   fun handleNativeRemoteCancelled(roomName: String?) {
     try {
       NativeLiveKitEngine.handleRemoteCancelled(reactContext, roomName)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "handleNativeRemoteCancelled error", t)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun handleNativeCallHandledElsewhere(roomName: String?) {
+    try {
+      NativeLiveKitEngine.handleCallHandledElsewhere(reactContext, roomName)
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "handleNativeCallHandledElsewhere error", t)
     }
   }
 
@@ -401,7 +419,7 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
   fun prewarmNativeLiveKitRegion(url: String?, token: String?) {
     try {
       if (!url.isNullOrBlank()) {
-        CallPushBridge.prewarmLiveKitEndpoint(url, token.orEmpty())
+        CallPushBridge.prewarmLiveKitEndpoint(reactContext, url, token.orEmpty())
       }
     } catch (_: Throwable) {
     }

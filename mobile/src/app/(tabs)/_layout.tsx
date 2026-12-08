@@ -74,10 +74,11 @@ const LiquidTabBar = React.memo(function LiquidTabBar({
 
   useEffect(() => {
     if (tabWidth <= 0) return;
-    Animated.timing(translateX, {
+    Animated.spring(translateX, {
       toValue: state.index * tabWidth,
-      duration: 120,
-      easing: Easing.out(Easing.cubic),
+      stiffness: 420,
+      damping: 32,
+      mass: 0.65,
       useNativeDriver: true,
     }).start();
   }, [state.index, tabWidth, translateX]);
