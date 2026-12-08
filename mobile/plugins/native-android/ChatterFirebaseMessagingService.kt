@@ -104,7 +104,10 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
           }
 
           // Background / locked / killed: show native Android CallStyle notification immediately,
-          // AND if React JS is alive in background (Recents), silently pre-connect LiveKit ICE+DTLS while ringing!
+          // AND silently pre-connect LiveKit ICE+DTLS while ringing!
+          // If the app process was killed (no ReactInstance yet), stage the prewarm payload and
+          // warm up ReactHost in the background right now so Hermes + JS + LiveKit finish booting
+          // during the 2-6 seconds of ringing BEFORE the user even taps Accept!
           CallPushBridge.showIncomingCall(
             context = applicationContext,
             callerId = callerId,
@@ -118,7 +121,12 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             callerScreenshotPrivacy = callerScreenshotPrivacy,
             signalToken = signalToken,
           )
-          CallPushBridge.emitIncomingCallToJs(ringPayload.copy(action = "prewarm"))
+          val prewarmPayload = ringPayload.copy(action = "prewarm")
+          val deliveredPrewarm = CallPushBridge.emitIncomingCallToJs(prewarmPayload)
+          if (!deliveredPrewarm) {
+            CallPushBridge.stagePrewarmCall(prewarmPayload)
+            CallPushBridge.warmUpReactHostForIncomingCall(applicationContext)
+          }
           return
         }
         return

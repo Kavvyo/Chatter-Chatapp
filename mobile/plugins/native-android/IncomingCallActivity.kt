@@ -433,7 +433,12 @@ class IncomingCallActivity : Activity() {
     actionHandled = true
 
     CallPushBridge.markAcceptInitiated(callId)
-    CallPushBridge.cancelNotificationOnly(this, callId.ifEmpty { null })
+    CallPushBridge.promoteIncomingToActiveFgs(
+      context = applicationContext,
+      callerName = callerName,
+      callType = callType,
+      callId = callId.ifEmpty { null },
+    )
 
     val acceptPayload = NativeCallActionPayload(
       action = "accept",

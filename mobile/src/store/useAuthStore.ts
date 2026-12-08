@@ -83,8 +83,28 @@ let heartbeatWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 let consecutiveHeartbeatFailures = 0;
 let lastPrewarmedLiveKitHost = '';
+let lastRegionPrewarmFetchAt = 0;
 
-function prewarmLiveKitDnsOnce(livekitUrl?: string) {
+function prewarmLiveKitRegionFromBackend(force = false) {
+  const now = Date.now();
+  if (!force && now - lastRegionPrewarmFetchAt < 60_000) return;
+  lastRegionPrewarmFetchAt = now;
+  axiosInstance
+    .get('/livekit/prewarm', { timeout: 4000 })
+    .then((res) => {
+      const url = res?.data?.url;
+      const token = res?.data?.token;
+      if (url && typeof url === 'string') {
+        const { callEngine } = require('../lib/callEngine');
+        callEngine.prewarmLiveKitRegion(url, token || null);
+      }
+    })
+    .catch(() => {
+      // ignore — fallback to direct connect
+    });
+}
+
+function prewarmLiveKitDnsOnce(livekitUrl?: string, prewarmToken?: string | null) {
   if (!livekitUrl || typeof livekitUrl !== 'string') return;
   const trimmed = livekitUrl.trim();
   if (!trimmed) return;
@@ -92,14 +112,27 @@ function prewarmLiveKitDnsOnce(livekitUrl?: string) {
     .replace(/^wss:\/\//i, 'https://')
     .replace(/^ws:\/\//i, 'http://')
     .replace(/\/+$/, '');
-  if (!httpUrl.startsWith('http') || lastPrewarmedLiveKitHost === httpUrl) return;
-  lastPrewarmedLiveKitHost = httpUrl;
-  fetch(httpUrl, { method: 'HEAD' }).catch(() => {
-    lastPrewarmedLiveKitHost = '';
-  });
+  if (!httpUrl.startsWith('http')) return;
+  const hostChanged = lastPrewarmedLiveKitHost !== httpUrl;
+  if (hostChanged) {
+    lastPrewarmedLiveKitHost = httpUrl;
+    fetch(httpUrl, { method: 'HEAD' }).catch(() => {
+      lastPrewarmedLiveKitHost = '';
+    });
+  }
   try {
     const { callEngine } = require('../lib/callEngine');
-    callEngine.prewarmLiveKitRegion(trimmed);
+    callEngine.setRegionPrewarmHandler(() => {
+      if (useAuthStore.getState().authUser) {
+        prewarmLiveKitRegionFromBackend(true);
+      }
+    });
+    if (prewarmToken) {
+      callEngine.prewarmLiveKitRegion(trimmed, prewarmToken);
+    } else if (hostChanged) {
+      callEngine.prewarmLiveKitRegion(trimmed);
+      prewarmLiveKitRegionFromBackend(false);
+    }
   } catch {
     // ignore
   }
@@ -600,11 +633,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
     });
 
-    socket.on('serverConfig', (cfg: { livekitUrl?: string } | null) => {
-      if (cfg?.livekitUrl) {
-        prewarmLiveKitDnsOnce(cfg.livekitUrl);
+    socket.on(
+      'serverConfig',
+      (cfg: { livekitUrl?: string; livekitPrewarmToken?: string | null } | null) => {
+        if (cfg?.livekitUrl) {
+          prewarmLiveKitDnsOnce(cfg.livekitUrl, cfg.livekitPrewarmToken || null);
+        }
       }
-    });
+    );
 
     socket.on('connect', () => {
       consecutiveHeartbeatFailures = 0;

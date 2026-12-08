@@ -32,6 +32,26 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun consumePendingPrewarmCall(promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.consumePendingPrewarmCall())
+    } catch (_: Throwable) {
+      promise.resolve(null)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun getCachedRegionalUrl(rawUrl: String?, promise: Promise) {
+    try {
+      promise.resolve(CallPushBridge.getCachedRegionalUrl(rawUrl))
+    } catch (_: Throwable) {
+      promise.resolve("")
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun shouldBypassInitialBiometricLock(promise: Promise) {
     try {
       promise.resolve(CallPushBridge.shouldBypassInitialBiometricLock())

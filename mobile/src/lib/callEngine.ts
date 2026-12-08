@@ -25,6 +25,7 @@ import {
   startLiveKitCallAudio,
 } from './livekitAudio';
 import {
+  getNativeCachedRegionalUrl,
   getNativeNetworkTransport,
   waitForCallForegroundServiceReady,
   type NativeNetworkChangeEvent,
@@ -211,6 +212,12 @@ class CallEngine {
 
   // Regional URL cache (raw livekit URL -> fastest edge URL)
   private regionalCache = new Map<string, RegionalCacheEntry>();
+  private regionPrewarmHandler: (() => void) | null = null;
+  private lastNetworkRewarmAt = 0;
+
+  setRegionPrewarmHandler(handler: (() => void) | null): void {
+    this.regionPrewarmHandler = handler;
+  }
 
   // Reactive UI media state
   private localVideoRef: LiveTrackRef | null = null;
@@ -314,7 +321,8 @@ class CallEngine {
       const firstUrl = Array.isArray(data?.regions) && data.regions[0]?.url ? String(data.regions[0].url) : '';
       if (firstUrl && (firstUrl.startsWith('wss://') || firstUrl.startsWith('https://'))) {
         const wsUrl = firstUrl.replace(/^https:\/\//i, 'wss://');
-        this.regionalCache.set(rawUrl, {
+        const cleanKey = rawUrl.trim().replace(/\/+$/, '');
+        this.regionalCache.set(cleanKey, {
           resolvedUrl: wsUrl,
           transport: this.networkTransport,
           cachedAt: Date.now(),
@@ -328,9 +336,11 @@ class CallEngine {
   }
 
   private getCachedRegionalUrl(rawUrl: string): string | null {
-    const entry = this.regionalCache.get(rawUrl);
+    const cleanKey = rawUrl.trim().replace(/\/+$/, '');
+    const entry = this.regionalCache.get(cleanKey) || this.regionalCache.get(rawUrl);
     if (!entry) return null;
     if (Date.now() - entry.cachedAt > REGIONAL_CACHE_TTL_MS) {
+      this.regionalCache.delete(cleanKey);
       this.regionalCache.delete(rawUrl);
       return null;
     }
@@ -342,6 +352,72 @@ class CallEngine {
       return null;
     }
     return entry.resolvedUrl;
+  }
+
+  private async resolveCachedRegionalUrl(rawUrl: string): Promise<string | null> {
+    const jsCached = this.getCachedRegionalUrl(rawUrl);
+    if (jsCached) return jsCached;
+    if (Platform.OS !== 'android') return null;
+    const nativeCached = await getNativeCachedRegionalUrl(rawUrl).catch(() => '');
+    if (nativeCached && (nativeCached.startsWith('wss://') || nativeCached.startsWith('https://'))) {
+      const wsUrl = nativeCached.replace(/^https:\/\//i, 'wss://');
+      const cleanKey = rawUrl.trim().replace(/\/+$/, '');
+      this.regionalCache.set(cleanKey, {
+        resolvedUrl: wsUrl,
+        transport: this.networkTransport,
+        cachedAt: Date.now(),
+      });
+      return wsUrl;
+    }
+    return null;
+  }
+
+  private buildConnectOptions(
+    autoSubscribe: boolean,
+    forceRelay = false,
+    fastTimeouts = true
+  ) {
+    return {
+      autoSubscribe,
+      peerConnectionTimeout: fastTimeouts ? 7500 : 12000,
+      websocketTimeout: fastTimeouts ? 7000 : 12000,
+      rtcConfig: {
+        iceCandidatePoolSize: 10,
+        bundlePolicy: 'max-bundle' as const,
+        rtcpMuxPolicy: 'require' as const,
+        ...(forceRelay ? { iceTransportPolicy: 'relay' as const } : {}),
+      },
+    };
+  }
+
+  /**
+   * Establishes the LiveKit Publisher PeerConnection (ICE + CGNAT/TURN + DTLS) WHILE RINGING
+   * without opening the microphone or sending any media/audio to the caller.
+   * When the user taps Accept, publishing mic audio reuses the already-connected Publisher PC (~1 RTT!).
+   */
+  private prewarmPublisherConnection(room: Room, gen: number): void {
+    if (gen !== this.sessionGen || this.room !== room) return;
+    if (room.state !== ConnectionState.Connected) return;
+    try {
+      const engine: any = (room as any).engine;
+      if (typeof engine?.ensurePublisherConnected === 'function') {
+        // DataChannelKind.RELIABLE === 0: creates publisher data channel & runs full ICE+DTLS negotiation
+        engine.ensurePublisherConnected(0).catch(() => {});
+        return;
+      }
+      const selfId = room.localParticipant?.identity;
+      if (selfId) {
+        room.localParticipant
+          .publishData(new Uint8Array([0]), {
+            reliable: true,
+            destinationIdentities: [selfId],
+            topic: '__chatter_prewarm__',
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore — publishTrack will negotiate normally on Accept
+    }
   }
 
   /**
@@ -444,31 +520,45 @@ class CallEngine {
       room.off(RoomEvent.ParticipantDisconnected, onPreConnectCallerLeft);
     };
 
-    const connectUrl = this.getCachedRegionalUrl(url) || url;
-    const connectPromise = room
-      .connect(connectUrl, token, {
-        autoSubscribe: false,
-        rtcConfig: { iceCandidatePoolSize: 6 },
-      })
-      .catch(async () => {
-        if (connectUrl !== url && gen === this.sessionGen && this.room === room) {
-          this.regionalCache.delete(url);
-          await room.connect(url, token, {
-            autoSubscribe: false,
-            rtcConfig: { iceCandidatePoolSize: 6 },
-          });
-        } else {
-          throw new Error('prewarm_failed');
+    const connectPromise = (async (): Promise<Room | null> => {
+      try {
+        const [cachedEdge, detectedTransport] = await Promise.all([
+          this.resolveCachedRegionalUrl(url),
+          this.networkTransport === 'unknown'
+            ? getNativeNetworkTransport().catch(() => 'unknown' as NativeNetworkTransport)
+            : Promise.resolve(this.networkTransport),
+        ]);
+        if (gen !== this.sessionGen || this.room !== room) return null;
+        this.networkTransport = detectedTransport;
+        const connectUrl = cachedEdge || url;
+
+        try {
+          await room.connect(connectUrl, token, this.buildConnectOptions(false, false, true));
+        } catch {
+          if (gen !== this.sessionGen || this.room !== room) return null;
+          if (connectUrl !== url) {
+            this.regionalCache.delete(url.trim().replace(/\/+$/, ''));
+          }
+          // On cellular CGNAT/UDP-blocked carriers, immediately retry with TURN/TLS relay while still ringing!
+          const useRelayFallback = this.networkTransport === 'cellular';
+          if (connectUrl !== url || useRelayFallback) {
+            await room.connect(url, token, this.buildConnectOptions(false, useRelayFallback, true));
+          } else {
+            return null;
+          }
         }
-      })
-      .then(() => {
+
         if (gen === this.sessionGen && this.room === room) {
           this.fetchAndCacheRegionalUrl(url, token).catch(() => {});
+          // Pre-establish Publisher PC (ICE + TURN + DTLS) right now while ringing (zero mic access!)
+          this.prewarmPublisherConnection(room, gen);
           return room;
         }
         return null;
-      })
-      .catch(() => null);
+      } catch {
+        return null;
+      }
+    })();
 
     this.preConnectPromise = connectPromise;
   }
@@ -582,6 +672,20 @@ class CallEngine {
       // Clear cached regional edge so next lookup re-selects optimal edge for new ISP/carrier
       this.regionalCache.clear();
       this.emitSnapshot();
+      const now = Date.now();
+      if (
+        event.available &&
+        !useCallStore.getState().callActive &&
+        this.regionPrewarmHandler &&
+        now - this.lastNetworkRewarmAt > 5000
+      ) {
+        this.lastNetworkRewarmAt = now;
+        try {
+          this.regionPrewarmHandler();
+        } catch {
+          // ignore
+        }
+      }
     }
 
     const live = useCallStore.getState();
@@ -1025,21 +1129,24 @@ class CallEngine {
         })
         .catch(() => this.networkTransport);
 
-      // 1. Ordered Android 14/15 FGS MICROPHONE + AudioSwitch MODE_IN_COMMUNICATION bring-up
+      // 1. Ordered Android 14/15 FGS MICROPHONE + AudioSwitch MODE_IN_COMMUNICATION bring-up.
+      // Incoming Accept already promotes FGS natively at t=0ms (resolving in ~1-5ms), and outgoing
+      // calls pre-start both FGS & AudioSession in callUser(), so keep cap tight at 220ms.
       const audioSessionReady = Promise.race([
         Promise.all([
           Platform.OS === 'android'
-            ? waitForCallForegroundServiceReady(350)
+            ? waitForCallForegroundServiceReady(180)
             : Promise.resolve(true),
           startLiveKitCallAudio(
             latest.isSpeakerOn,
             latest.callType === 'voice' && !latest.isSpeakerOn && !latest.isMinimized && !latest.isSystemPip
           ).catch(() => {}),
         ]).then(() => {}),
-        new Promise<void>((resolve) => setTimeout(resolve, 450)),
+        new Promise<void>((resolve) => setTimeout(resolve, 220)),
       ]);
 
-      // 2. Connect LiveKit room (0ms if pre-connected, cached regional URL fast-path, 3-attempt retry!)
+      // 2. Connect LiveKit room (0ms if pre-connected, native/JS cached regional URL fast-path,
+      // and rapid cellular TURN/TLS relay fallback on attempt 2/3!)
       const ensureRoomConnected = (async () => {
         const isConnectedNow = () => (room.state as ConnectionState) === ConnectionState.Connected;
         if (isConnectedNow()) return;
@@ -1050,17 +1157,22 @@ class CallEngine {
           if (isConnectedNow()) return;
         }
 
-        const cachedEdge = this.getCachedRegionalUrl(rawUrl);
+        const [cachedEdge, detectedTransport] = await Promise.all([
+          this.resolveCachedRegionalUrl(rawUrl),
+          transportPromise,
+        ]);
+        const isCellular = detectedTransport === 'cellular';
+        const cleanRawKey = rawUrl.trim().replace(/\/+$/, '');
         const attempts = cachedEdge
           ? [
-              { url: cachedEdge, delay: 0, isCached: true },
-              { url: rawUrl, delay: 450, isCached: false },
-              { url: rawUrl, delay: 1400, isCached: false },
+              { url: cachedEdge, delay: 0, isCached: true, forceRelay: false, fast: true },
+              { url: rawUrl, delay: 200, isCached: false, forceRelay: isCellular, fast: true },
+              { url: rawUrl, delay: 900, isCached: false, forceRelay: true, fast: false },
             ]
           : [
-              { url: rawUrl, delay: 0, isCached: false },
-              { url: rawUrl, delay: 700, isCached: false },
-              { url: rawUrl, delay: 1800, isCached: false },
+              { url: rawUrl, delay: 0, isCached: false, forceRelay: false, fast: true },
+              { url: rawUrl, delay: 250, isCached: false, forceRelay: isCellular, fast: true },
+              { url: rawUrl, delay: 950, isCached: false, forceRelay: true, fast: false },
             ];
 
         let lastErr: any = null;
@@ -1075,17 +1187,18 @@ class CallEngine {
             }
           }
           try {
-            await room.connect(attempts[i].url, token, {
-              autoSubscribe: true,
-              rtcConfig: { iceCandidatePoolSize: 6 },
-            });
+            await room.connect(
+              attempts[i].url,
+              token,
+              this.buildConnectOptions(true, attempts[i].forceRelay, attempts[i].fast)
+            );
             // Warm regional edge cache in background for instant future calls
             this.fetchAndCacheRegionalUrl(rawUrl, token).catch(() => {});
             return;
           } catch (err) {
             lastErr = err;
             if (attempts[i].isCached) {
-              this.regionalCache.delete(rawUrl);
+              this.regionalCache.delete(cleanRawKey);
             }
             console.warn(`[CallEngine] Connect attempt ${i + 1}/${attempts.length} failed:`, err);
           }
@@ -1755,7 +1868,7 @@ class CallEngine {
         if (peer) {
           this.notifyConnectedOnce(room, gen, peer.identity, peer.name);
         }
-      }, 1600);
+      }, 850);
     }
   }
 

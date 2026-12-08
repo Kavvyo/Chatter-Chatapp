@@ -30,6 +30,7 @@ import {
   consumePendingAutoClearBefore,
   consumePendingCallActions,
   consumePendingOpenChatPeerId,
+  consumePendingPrewarmCall,
   isNativeCallUiAvailable,
   shouldBypassInitialBiometricLock,
   subscribeAutoClearTriggered,
@@ -52,6 +53,54 @@ import { BiometricLockOverlay } from '../components/ui/BiometricLockOverlay';
 import { AppUpdateModal } from '../components/ui/AppUpdateModal';
 import { GoogleKeepNotesApp } from '../components/notes/GoogleKeepNotesApp';
 import { useUpdateStore } from '../store/useUpdateStore';
+
+let rootLayoutMounted = false;
+let headlessPrewarmInitialized = false;
+
+function mapNativePayloadToPushCallData(payload: any) {
+  return {
+    from: payload.callerId,
+    name: payload.callerName,
+    avatar: payload.callerAvatar,
+    callType: (payload.callType === 'audio' || payload.callType === 'voice'
+      ? 'voice'
+      : 'video') as 'voice' | 'video',
+    roomName: payload.callId,
+    token: payload.token || undefined,
+    url: payload.url || undefined,
+    signalToken: payload.signalToken || undefined,
+    sentAt: payload.sentAt || payload.timestampMs,
+    callerScreenshotPrivacy:
+      typeof payload.callerScreenshotPrivacy === 'boolean'
+        ? payload.callerScreenshotPrivacy
+        : true,
+  };
+}
+
+// Killed-app headless prewarm bootstrap:
+// When ChatterFirebaseMessagingService calls reactHost.start() while the phone is ringing
+// (before MainActivity is even opened), Hermes evaluates this module and immediately starts
+// LiveKit pre-connect in the background so the room is ALREADY connected when the user taps Accept.
+if (Platform.OS === 'android' && !headlessPrewarmInitialized) {
+  headlessPrewarmInitialized = true;
+  subscribeNativeIncomingCalls((payload: any) => {
+    if (rootLayoutMounted || !payload) return;
+    if (payload.action === 'cancel_prewarm' || payload.action === 'call_cancelled') {
+      useCallStore.getState().handleRemoteCallCancelled(payload.callId || null);
+      return;
+    }
+    if (payload.action === 'prewarm' && payload.callerId) {
+      useCallStore.getState().prewarmIncomingCall(mapNativePayloadToPushCallData(payload));
+    }
+  });
+  consumePendingPrewarmCall()
+    .then((payload) => {
+      if (payload?.callerId && !useCallStore.getState().callActive) {
+        useCallStore.getState().prewarmIncomingCall(mapNativePayloadToPushCallData(payload));
+      }
+    })
+    .catch(() => {});
+}
 
 export default function RootLayout() {
   const authUser = useAuthStore((s) => s.authUser);
@@ -91,8 +140,11 @@ export default function RootLayout() {
   const segments = useSegments();
   const router = useRouter();
 
-  // Load theme, privacy, stickers, and check authentication, immediately dismissing native splash screen
+  // Load theme, privacy, stickers, and check authentication, immediately dismissing native splash screen.
+  // When cold-booting directly into an accepted call, defer heavy non-call startup work
+  // (stickers, update checks) so CPU, AsyncStorage, and cellular radio stay 100% focused on call connect.
   useEffect(() => {
+    let deferredStartupTimer: ReturnType<typeof setTimeout> | null = null;
     if (Platform.OS === 'android' && getActiveAppPreset() === 'notes') {
       useNotesStore.getState().loadNotes();
       SplashScreen.hideAsync().catch(() => {});
@@ -100,10 +152,39 @@ export default function RootLayout() {
     Promise.all([loadTheme(), loadPrivacy()]).finally(() => {
       SplashScreen.hideAsync().catch(() => {});
     });
-    useStickerStore.getState().hydrateStickers();
-    useUpdateStore.getState().loadInstalledInfo();
-    useUpdateStore.getState().checkForUpdates();
     checkAuth();
+
+    const runDeferredStartup = () => {
+      useStickerStore.getState().hydrateStickers();
+      useUpdateStore.getState().loadInstalledInfo();
+      useUpdateStore.getState().checkForUpdates();
+    };
+
+    const callStateNow = useCallStore.getState();
+    if (Platform.OS === 'android') {
+      shouldBypassInitialBiometricLock()
+        .then((launchingForCall) => {
+          const live = useCallStore.getState();
+          if (launchingForCall || live.callActive || live.receivingCall) {
+            deferredStartupTimer = setTimeout(runDeferredStartup, 4500);
+          } else {
+            runDeferredStartup();
+          }
+        })
+        .catch(() => {
+          runDeferredStartup();
+        });
+    } else if (callStateNow.callActive || callStateNow.receivingCall) {
+      deferredStartupTimer = setTimeout(runDeferredStartup, 4500);
+    } else {
+      runDeferredStartup();
+    }
+
+    return () => {
+      if (deferredStartupTimer) {
+        clearTimeout(deferredStartupTimer);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -313,21 +394,8 @@ export default function RootLayout() {
   // Mount native call & notification listeners IMMEDIATELY at frame 0 (never wait on authUser!)
   // so killed-app cold-start call accepts & background silent pre-connects start with 0ms delay.
   useEffect(() => {
-    const toPushCallData = (payload: any) => ({
-      from: payload.callerId,
-      name: payload.callerName,
-      avatar: payload.callerAvatar,
-      callType: payload.callType === 'audio' || payload.callType === 'voice' ? 'voice' : 'video',
-      roomName: payload.callId,
-      token: payload.token || undefined,
-      url: payload.url || undefined,
-      signalToken: payload.signalToken || undefined,
-      sentAt: payload.sentAt || payload.timestampMs,
-      callerScreenshotPrivacy:
-        typeof payload.callerScreenshotPrivacy === 'boolean'
-          ? payload.callerScreenshotPrivacy
-          : true,
-    });
+    rootLayoutMounted = true;
+    const toPushCallData = mapNativePayloadToPushCallData;
 
     const handleNativeCallAction = (payload: any) => {
       if (!payload?.callerId) return;
@@ -392,6 +460,7 @@ export default function RootLayout() {
     });
 
     return () => {
+      rootLayoutMounted = false;
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
@@ -404,7 +473,19 @@ export default function RootLayout() {
   // Auth-scoped native background message/voice hydration & notification chat deep-links
   useEffect(() => {
     if (!authUser) return;
-    useFriendsStore.getState().getFriends(true).catch(() => {});
+    let deferredHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const runBackgroundHydration = () => {
+      useFriendsStore.getState().getFriends(true).catch(() => {});
+      useChatStore.getState().hydrateBackgroundMessages();
+      useChatStore.getState().hydrateBackgroundVoices();
+    };
+
+    if (useCallStore.getState().callActive) {
+      deferredHydrateTimer = setTimeout(runBackgroundHydration, 3500);
+    } else {
+      runBackgroundHydration();
+    }
 
     const unsubBgMsg = subscribeBackgroundMessageReceived((payload) => {
       useChatStore.getState().ingestNativeBackgroundMessage(payload);
@@ -427,10 +508,11 @@ export default function RootLayout() {
         router.push(`/chat/${peerId}` as any);
       }
     });
-    useChatStore.getState().hydrateBackgroundMessages();
-    useChatStore.getState().hydrateBackgroundVoices();
 
     return () => {
+      if (deferredHydrateTimer) {
+        clearTimeout(deferredHydrateTimer);
+      }
       unsubBgMsg();
       unsubBgVoice();
       unsubOpenChat();

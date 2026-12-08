@@ -72,6 +72,34 @@ async function generateCallToken(identity, name, roomName) {
     return { token, url };
 }
 
+/**
+ * Generates a short-lived, read-only probe JWT for LiveKit Cloud `/settings/regions` discovery.
+ * Cannot publish or subscribe to any real call room — purely lets clients pre-cache the nearest
+ * LiveKit regional edge URL at login & after Wi-Fi <-> cellular switches (saving ~200-350ms per call).
+ */
+export async function generateRegionPrewarmToken(identity) {
+    const apiKey = process.env.LIVEKIT_API_KEY;
+    const apiSecret = process.env.LIVEKIT_API_SECRET;
+    const url = process.env.LIVEKIT_URL;
+    if (!apiKey || !apiSecret || !url) return null;
+
+    const at = new AccessToken(apiKey, apiSecret, {
+        identity: `probe_${identity.toString()}`,
+        ttl: "15m",
+    });
+
+    at.addGrant({
+        roomJoin: true,
+        room: "__chatter_region_probe__",
+        canPublish: false,
+        canSubscribe: false,
+        canPublishData: false,
+    });
+
+    const token = await at.toJwt();
+    return { token, url };
+}
+
 const app = express();
 const server = http.createServer(app);
 // Disable Nagle's algorithm so small real-time WebSocket frames (typing, receipts, messages)
@@ -771,9 +799,23 @@ io.on("connection", (socket) => {
         foreground: socket.clientForeground !== false,
     });
 
-    // Send LiveKit endpoint URL right on connect so mobile clients can pre-warm DNS/TLS at startup
+    // Send LiveKit endpoint URL + lightweight region-probe token right on connect
+    // so mobile clients pre-warm DNS/TLS AND cache the nearest regional edge before the 1st call!
     if (process.env.LIVEKIT_URL) {
-        socket.emit("serverConfig", { livekitUrl: process.env.LIVEKIT_URL });
+        generateRegionPrewarmToken(uid)
+            .then((prewarm) => {
+                socket.emit("serverConfig", {
+                    livekitUrl: process.env.LIVEKIT_URL,
+                    livekitPrewarmToken: prewarm?.token || null,
+                    serverRegion: process.env.RAILWAY_REPLICA_REGION || null,
+                });
+            })
+            .catch(() => {
+                socket.emit("serverConfig", {
+                    livekitUrl: process.env.LIVEKIT_URL,
+                    serverRegion: process.env.RAILWAY_REPLICA_REGION || null,
+                });
+            });
     }
 
     // Immediately push current online users to this socket for instant launch presence

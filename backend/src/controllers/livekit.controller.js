@@ -1,10 +1,32 @@
 import jwt from "jsonwebtoken";
 import { AccessToken } from "livekit-server-sdk";
 import {
+  generateRegionPrewarmToken,
   getCallSessionState,
   handleCallSignalAction,
   initiateCallSession,
 } from "../lib/socket.js";
+
+export const getLiveKitPrewarm = async (req, res) => {
+  try {
+    const userId = req.user?._id?.toString();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
+    const prewarm = await generateRegionPrewarmToken(userId);
+    if (!prewarm) {
+      return res.status(500).json({ message: "LiveKit credentials are not configured on the server" });
+    }
+    return res.status(200).json({
+      url: prewarm.url,
+      token: prewarm.token,
+      region: process.env.RAILWAY_REPLICA_REGION || null,
+    });
+  } catch (error) {
+    console.error("Error generating LiveKit prewarm token:", error?.message || error);
+    return res.status(500).json({ message: "Failed to generate prewarm config" });
+  }
+};
 
 export const getLiveKitToken = async (req, res) => {
   try {

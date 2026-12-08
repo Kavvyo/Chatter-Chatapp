@@ -50,6 +50,26 @@ export async function consumePendingCallActions(): Promise<NativeCallActionPaylo
   }
 }
 
+export async function consumePendingPrewarmCall(): Promise<NativeCallActionPayload | null> {
+  if (!nativeModule?.consumePendingPrewarmCall) return null;
+  try {
+    const item = await nativeModule.consumePendingPrewarmCall();
+    return item && typeof item === 'object' ? (item as NativeCallActionPayload) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getNativeCachedRegionalUrl(rawUrl: string): Promise<string> {
+  if (!nativeModule?.getCachedRegionalUrl || !rawUrl) return '';
+  try {
+    const resolved = await nativeModule.getCachedRegionalUrl(rawUrl);
+    return typeof resolved === 'string' ? resolved : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function shouldBypassInitialBiometricLock(): Promise<boolean> {
   if (!nativeModule?.shouldBypassInitialBiometricLock) return false;
   try {

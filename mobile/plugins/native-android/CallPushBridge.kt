@@ -135,8 +135,17 @@ object CallPushBridge {
 
   private val pendingActions = ConcurrentLinkedQueue<NativeCallActionPayload>()
   private val recentlyCancelledCallIds = ConcurrentHashMap<String, Long>()
+  private val resolvedRegionalUrls = ConcurrentHashMap<String, Pair<String, Long>>()
   private val activeListeners = AtomicInteger(0)
   private val networkExecutor = Executors.newCachedThreadPool()
+
+  private const val REGIONAL_URL_CACHE_TTL_MS = 15L * 60L * 1000L
+
+  @Volatile
+  private var pendingPrewarmCall: NativeCallActionPayload? = null
+
+  @Volatile
+  private var reactHostWarmupRequestedAtMs: Long = 0L
 
   @Volatile
   private var reactContextRef: ReactApplicationContext? = null
@@ -776,6 +785,7 @@ object CallPushBridge {
               lastActiveNetworkHandle = handle
               lastNetworkTransport = transport
               if (switched) {
+                resolvedRegionalUrls.clear()
                 emitNetworkChangedToJs(available = true, transport = transport, switched = true)
               }
             }
@@ -789,6 +799,7 @@ object CallPushBridge {
               lastActiveNetworkHandle = handle
               lastNetworkTransport = transport
               if (switched) {
+                resolvedRegionalUrls.clear()
                 emitNetworkChangedToJs(available = true, transport = transport, switched = true)
               }
             }
@@ -1134,9 +1145,57 @@ object CallPushBridge {
 
   fun stageAcceptedCall(payload: NativeCallActionPayload) {
     markAcceptInitiated(payload.callId)
+    if (pendingPrewarmCall?.callId == payload.callId) {
+      pendingPrewarmCall = null
+    }
     val sig = "${payload.action}:${payload.callerId}:${payload.callId}"
     pendingActions.removeAll { "${it.action}:${it.callerId}:${it.callId}" == sig }
     pendingActions.add(payload)
+  }
+
+  fun stagePrewarmCall(payload: NativeCallActionPayload) {
+    if (payload.callId.isBlank() || isCallCancelled(payload.callId)) return
+    pendingPrewarmCall = payload
+  }
+
+  fun consumePendingPrewarmCall(): WritableMap? {
+    val item = pendingPrewarmCall ?: return null
+    pendingPrewarmCall = null
+    val now = System.currentTimeMillis()
+    if (now - item.timestampMs > 45_000L) return null
+    if (isCallCancelled(item.callId) || isRecentlyAcceptedCall(item.callId)) return null
+    return item.toWritableMap()
+  }
+
+  /**
+   * Boots Hermes + loads the JS bundle in the background while an incoming call is still ringing
+   * on a previously killed app process, so LiveKit pre-connect finishes BEFORE the user taps Accept.
+   */
+  fun warmUpReactHostForIncomingCall(context: Context) {
+    if (isReactContextActive()) return
+    val now = System.currentTimeMillis()
+    if (now - reactHostWarmupRequestedAtMs < 8_000L) return
+    reactHostWarmupRequestedAtMs = now
+    val appCtx = context.applicationContext
+    ringHandler.post {
+      try {
+        if (!isReactContextActive()) {
+          (appCtx as? MainApplication)?.reactHost?.start()
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  fun getCachedRegionalUrl(rawUrl: String?): String {
+    val key = rawUrl?.trim()?.trimEnd('/').orEmpty()
+    if (key.isEmpty()) return ""
+    val entry = resolvedRegionalUrls[key] ?: return ""
+    if (System.currentTimeMillis() - entry.second > REGIONAL_URL_CACHE_TTL_MS) {
+      resolvedRegionalUrls.remove(key)
+      return ""
+    }
+    return entry.first
   }
 
   fun consumePendingCallActions(): WritableArray {
@@ -1264,7 +1323,7 @@ object CallPushBridge {
         } catch (_: Throwable) {
         }
 
-        // 2. If LiveKit Cloud, also warm regional routing config endpoint
+        // 2. If LiveKit Cloud, also warm & cache regional routing config endpoint
         if (parsed.host.endsWith(".livekit.cloud", ignoreCase = true) && token.isNotBlank()) {
           try {
             val regConn = (URL("$httpBase/settings/regions").openConnection() as HttpURLConnection).apply {
@@ -1273,7 +1332,21 @@ object CallPushBridge {
               readTimeout = 3500
               setRequestProperty("Authorization", "Bearer $token")
             }
-            regConn.responseCode
+            val code = regConn.responseCode
+            if (code in 200..299) {
+              val body = regConn.inputStream.bufferedReader().use { it.readText() }
+              val regions = JSONObject(body).optJSONArray("regions")
+              val firstUrl = regions?.optJSONObject(0)?.optString("url").orEmpty().trim()
+              if (firstUrl.startsWith("wss://", ignoreCase = true) || firstUrl.startsWith("https://", ignoreCase = true)) {
+                val wsUrl = if (firstUrl.startsWith("https://", ignoreCase = true)) {
+                  "wss://" + firstUrl.substring(8)
+                } else {
+                  firstUrl
+                }
+                val cacheKey = raw.trimEnd('/')
+                resolvedRegionalUrls[cacheKey] = Pair(wsUrl, System.currentTimeMillis())
+              }
+            }
             regConn.disconnect()
           } catch (_: Throwable) {
           }
@@ -1709,7 +1782,11 @@ object CallPushBridge {
     nm.createNotificationChannel(channel)
   }
 
-  fun cancelNotificationOnly(context: Context, callId: String? = null) {
+  fun cancelNotificationOnly(
+    context: Context,
+    callId: String? = null,
+    stopIncomingFgs: Boolean = true,
+  ) {
     val activeId = activeIncomingCallId
     if (!callId.isNullOrBlank() && !activeId.isNullOrBlank() && callId != activeId) {
       return
@@ -1719,12 +1796,40 @@ object CallPushBridge {
       lastShownCallId = null
     }
     stopIncomingAlerts()
-    CallForegroundService.stopIncomingIfRinging(context)
+    if (stopIncomingFgs) {
+      CallForegroundService.stopIncomingIfRinging(context)
+    }
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(CALL_NOTIFICATION_ID)
     } catch (_: Throwable) {
     }
+  }
+
+  /**
+   * Immediately promotes the incoming call FGS into an active ongoing MICROPHONE/CAMERA call FGS
+   * at Accept tap-time (t=0ms) so Android 14/15 audio capture is already authorized before JS mounts.
+   */
+  fun promoteIncomingToActiveFgs(
+    context: Context,
+    callerName: String,
+    callType: String,
+    callId: String? = null,
+  ) {
+    if (callId.isNullOrBlank() || pendingPrewarmCall?.callId == callId) {
+      pendingPrewarmCall = null
+    }
+    cancelNotificationOnly(context, callId, stopIncomingFgs = false)
+    val normalizedType = if (callType == "audio" || callType == "voice") "voice" else "video"
+    startCallForegroundService(
+      context = context.applicationContext,
+      callerName = callerName.ifBlank { "Chatter Call" },
+      callType = normalizedType,
+      callStatus = "connecting",
+      isMicMuted = false,
+      hasCamera = normalizedType == "video",
+      connectedAtMs = 0L,
+    )
   }
 
   fun dismissIncomingCall(context: Context, callId: String? = null, markCancelled: Boolean = false) {
@@ -1733,6 +1838,9 @@ object CallPushBridge {
       if (!isRecentlyAcceptedCall(callId)) {
         markCallCancelled(callId)
         pendingActions.removeAll { it.callId == callId }
+        if (pendingPrewarmCall?.callId == callId) {
+          pendingPrewarmCall = null
+        }
       }
     }
     val activeId = activeIncomingCallId
@@ -1818,14 +1926,27 @@ object CallPushBridge {
 
     intent.removeExtra(EXTRA_CALL_ACTION)
     val alreadyCancelled = action == "accept" && isCallCancelled(callId) && !isRecentlyAcceptedCall(callId)
-    dismissIncomingCall(context, callId.ifEmpty { null })
     if (alreadyCancelled) {
+      dismissIncomingCall(context, callId.ifEmpty { null })
       return
     }
 
-    // Immediately show MainActivity over the lock screen & notify caller over HTTP at ~60ms
+    // Immediately promote FGS + show MainActivity over the lock screen & notify caller over HTTP at ~60ms
     if (action == "accept") {
       markAcceptInitiated(callId)
+      promoteIncomingToActiveFgs(
+        context = context.applicationContext,
+        callerName = callerName,
+        callType = callType,
+        callId = callId.ifEmpty { null },
+      )
+      try {
+        val act = activeIncomingActivityRef?.get()
+        if (act != null && !act.isFinishing && !act.isDestroyed) {
+          act.runOnUiThread { act.finishAndRemoveTaskSafely() }
+        }
+      } catch (_: Throwable) {
+      }
       setActivityShowWhenLocked(mainActivityRef?.get(), true)
       sendNativeCallSignal(
         context = context.applicationContext,
@@ -1834,6 +1955,8 @@ object CallPushBridge {
         callId = callId,
         signalToken = signalToken,
       )
+    } else {
+      dismissIncomingCall(context, callId.ifEmpty { null })
     }
 
     dispatchAction(
