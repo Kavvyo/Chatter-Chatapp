@@ -996,8 +996,8 @@ object NativeLiveKitEngine {
         preview.startCapture()
         if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
           try {
-            preview.stopCapture()
-            preview.release()
+            preview.stop()
+            preview.dispose()
           } catch (_: Throwable) {
           }
           return@launch
@@ -1016,11 +1016,11 @@ object NativeLiveKitEngine {
     val preview = previewVideoTrack ?: return
     previewVideoTrack = null
     try {
-      preview.stopCapture()
+      preview.stop()
     } catch (_: Throwable) {
     }
     try {
-      preview.release()
+      preview.dispose()
     } catch (_: Throwable) {
     }
   }

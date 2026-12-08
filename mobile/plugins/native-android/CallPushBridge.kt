@@ -1132,7 +1132,7 @@ object CallPushBridge {
     }
   }
 
-  private fun isRecentlyAcceptedCall(callId: String?): Boolean {
+  fun isRecentlyAcceptedCall(callId: String?): Boolean {
     val clean = callId?.trim().orEmpty()
     val now = System.currentTimeMillis()
     if (now - lastAcceptActionAtMs > 15_000L) return false

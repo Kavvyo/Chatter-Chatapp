@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -1048,7 +1049,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
             val margin = dp(16).toFloat()
             val maxX = (rootLayout.width - v.width - margin).coerceAtLeast(margin)
             val minY = (topInsetPx + dp(88)).toFloat()
-            val maxY = (rootLayout.height - v.height - bottomInsetPx - dp(122)).coerceAtLeast(minY)
+            val maxY = (rootLayout.height - v.height - bottomInsetPx - dp(122)).toFloat().coerceAtLeast(minY)
             val snapX = if (v.x + v.width / 2f < rootLayout.width / 2f) margin else maxX
             val snapY = if (v.y + v.height / 2f < rootLayout.height / 2f) minY else maxY
             v.animate().x(snapX).y(snapY).setDuration(180L).start()
