@@ -193,11 +193,10 @@ GITHUB_TOKEN=ghp_your_token_if_private_repo
 
 ## Deployment Notes
 
-- **Railway Backend:** The root `package.json` builds both `backend` and `frontend` (`npm run build`) and starts the unified Express + Socket.IO server (`npm run start`). Choose the Railway region closest to your users (e.g., **Southeast Asia — Singapore / `asia-southeast1`**) for minimal call signaling latency.
 - **GitHub Releases APK Updates:** Upload release APKs to GitHub Releases on your configured `GITHUB_REPO`. If the repository is private, set `GITHUB_TOKEN` on the backend so `GET /api/app/latest` can read release metadata cleanly.
 
 ---
 
 ## License
 
-MIT © 2025–2026 Kavindu
+MIT © 2025–2026
