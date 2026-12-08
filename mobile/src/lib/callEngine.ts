@@ -93,26 +93,27 @@ function readTrackStreamUrl(track: Track | null | undefined): string {
 }
 
 function getVideoProfile(transport: NativeNetworkTransport) {
+  // Match old low-latency WebView build: 360p max + 180p simulcast fallback to avoid uplink bufferbloat
   if (transport === 'wifi') {
     return {
-      resolution: VideoPresets.h540.resolution,
-      maxBitrate: 900_000,
+      resolution: VideoPresets.h360.resolution,
+      maxBitrate: 450_000,
       maxFramerate: 24,
     };
   }
   return {
     resolution: VideoPresets.h360.resolution,
-    maxBitrate: 420_000,
-    maxFramerate: 24,
+    maxBitrate: 300_000,
+    maxFramerate: 20,
   };
 }
 
 function createCallRoom(transport: NativeNetworkTransport): Room {
   const videoProfile = getVideoProfile(transport);
   return new Room({
-    // 1-to-1 single-stream calls don't need viewport-polling pause/resume or simulcast dynacast
-    adaptiveStream: false,
-    dynacast: false,
+    // Match old WebView build: scale down to PiP/viewport & pause unused simulcast layers on congestion
+    adaptiveStream: true,
+    dynacast: true,
     stopLocalTrackOnUnpublish: true,
     audioCaptureDefaults: {
       echoCancellation: true,
@@ -126,17 +127,17 @@ function createCallRoom(transport: NativeNetworkTransport): Room {
       frameRate: videoProfile.maxFramerate,
     },
     publishDefaults: {
-      // Enable DTX on cellular (~16-20kbps avg wire rate), keep off on Wi-Fi for smooth ambience
-      dtx: transport !== 'wifi',
-      // Rely on Opus built-in In-Band FEC + NACK instead of 2x bandwidth RFC 2198 RED
+      // Lean 24kbps speech + DTX silence suppression (exact old WebView speech budget, zero RED delay)
+      dtx: true,
       red: false,
       audioPreset: {
-        maxBitrate: transport === 'wifi' ? 40_000 : 32_000,
+        maxBitrate: 24_000,
         priority: 'high',
       },
-      simulcast: false,
+      simulcast: true,
+      videoSimulcastLayers: [VideoPresets.h180],
       videoCodec: 'h264',
-      backupCodec: false,
+      backupCodec: true,
       degradationPreference: 'maintain-framerate',
       videoEncoding: {
         maxBitrate: videoProfile.maxBitrate,
@@ -1339,10 +1340,10 @@ class CallEngine {
           if (micTrack) {
             await room.localParticipant.publishTrack(micTrack, {
               source: Track.Source.Microphone,
-              dtx: this.networkTransport !== 'wifi',
+              dtx: true,
               red: false,
               audioPreset: {
-                maxBitrate: this.networkTransport === 'wifi' ? 40_000 : 32_000,
+                maxBitrate: 24_000,
                 priority: 'high',
               },
             });
@@ -1384,9 +1385,10 @@ class CallEngine {
               if (camTrack) {
                 await room.localParticipant.publishTrack(camTrack, {
                   source: Track.Source.Camera,
-                  simulcast: false,
+                  simulcast: true,
+                  videoSimulcastLayers: [VideoPresets.h180],
                   videoCodec: 'h264',
-                  backupCodec: false,
+                  backupCodec: true,
                   degradationPreference: 'maintain-framerate',
                   videoEncoding: {
                     maxBitrate: profile.maxBitrate,
@@ -1779,15 +1781,21 @@ class CallEngine {
         const params = sender.getParameters();
         if (Array.isArray(params?.encodings) && params.encodings.length > 0) {
           const baseProfile = getVideoProfile(this.networkTransport);
+          const isSimulcast = params.encodings.length > 1;
           for (const enc of params.encodings) {
+            const isLowerLayer = isSimulcast && (Number(enc.scaleResolutionDownBy) || 1) > 1;
             if (tier === 1) {
               enc.maxBitrate = 160_000;
               enc.maxFramerate = 15;
-              enc.scaleResolutionDownBy = 2;
-            } else {
+              if (!isSimulcast) {
+                enc.scaleResolutionDownBy = 2;
+              }
+            } else if (!isLowerLayer) {
               enc.maxBitrate = baseProfile.maxBitrate;
               enc.maxFramerate = baseProfile.maxFramerate;
-              enc.scaleResolutionDownBy = 1;
+              if (!isSimulcast) {
+                enc.scaleResolutionDownBy = 1;
+              }
             }
           }
           await sender.setParameters(params);

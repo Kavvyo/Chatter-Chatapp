@@ -17,7 +17,7 @@ import {
   stopCallSounds,
 } from "../lib/callSounds";
 
-// Tuned for low-latency 1-on-1 calling across both Wi-Fi and mobile cellular links
+// Tuned for ultra-low-latency 1-on-1 calling (matches lean 360p/180p + 24kbps speech profile)
 function createOptimizedRoom() {
   return new Room({
     adaptiveStream: true, // Dynamically match receiver viewport & bandwidth
@@ -30,24 +30,24 @@ function createOptimizedRoom() {
       sampleRate: 48000,
     },
     videoCaptureDefaults: {
-      resolution: VideoPresets.h720.resolution,
+      resolution: VideoPresets.h360.resolution,
       facingMode: "user",
       frameRate: 24,
     },
     publishDefaults: {
-      simulcast: true, // Smooth 180p/360p fallback protects cellular peers while keeping HD on Wi-Fi
-      videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
-      dtx: false,
+      simulcast: true, // 360p + lightweight 180p fallback prevents downlink bufferbloat on mobile peers
+      videoSimulcastLayers: [VideoPresets.h180],
+      dtx: true,
       red: false,
       audioPreset: {
-        maxBitrate: 40_000,
+        maxBitrate: 24_000,
         priority: "high",
       },
       videoCodec: "h264",
       backupCodec: true,
       degradationPreference: "maintain-framerate",
       videoEncoding: {
-        maxBitrate: 1_200_000,
+        maxBitrate: 450_000,
         maxFramerate: 24,
         priority: "low",
       },
@@ -375,7 +375,7 @@ export const useCallStore = create((set, get) => ({
           audio: false,
           video: {
             facingMode: "user",
-            resolution: VideoPresets.h720.resolution,
+            resolution: VideoPresets.h360.resolution,
             frameRate: 24,
           },
         });
@@ -681,10 +681,10 @@ export const useCallStore = create((set, get) => ({
         .publishTrack(micTrack, {
           source: Track.Source.Microphone,
           simulcast: false,
-          dtx: false,
+          dtx: true,
           red: false,
           audioPreset: {
-            maxBitrate: 40_000,
+            maxBitrate: 24_000,
             priority: "high",
           },
         })
@@ -703,10 +703,12 @@ export const useCallStore = create((set, get) => ({
         .publishTrack(camTrack, {
           source: Track.Source.Camera,
           simulcast: true,
-          videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360],
+          videoSimulcastLayers: [VideoPresets.h180],
+          videoCodec: "h264",
+          backupCodec: true,
           degradationPreference: "maintain-framerate",
           videoEncoding: {
-            maxBitrate: 1_200_000,
+            maxBitrate: 450_000,
             maxFramerate: 24,
             priority: "low",
           },

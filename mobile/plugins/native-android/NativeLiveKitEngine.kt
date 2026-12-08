@@ -24,9 +24,12 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.AudioPresets
 import io.livekit.android.room.participant.AudioTrackPublishDefaults
+import io.livekit.android.room.participant.BackupVideoCodec
 import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.participant.VideoTrackPublishDefaults
+import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
@@ -36,6 +39,7 @@ import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoEncoding
+import io.livekit.android.room.track.VideoPreset169
 import io.livekit.android.room.track.VideoTrack
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +51,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import livekit.org.webrtc.EglBase
 import livekit.org.webrtc.PeerConnection
@@ -513,6 +519,7 @@ object NativeLiveKitEngine {
   private var currentRemoteVideoTrack: VideoTrack? = null
 
   private val stateLock = Any()
+  private val cameraMutex = Mutex()
 
   fun getSnapshot(): NativeCallSnapshot = snapshot
 
@@ -781,11 +788,9 @@ object NativeLiveKitEngine {
       )
     )
 
-    // At t=0ms of Accept tap: if signaling already completed (state==CONNECTED or remoteParticipants
-    // already present during ICE), fire UpdateSubscription + mic/cam publish BEFORE Activity inflation
-    // so both coalesce inside LiveKit's 20ms negotiate debounce into ONE single SDP renegotiation!
-    val signalingAlreadyReady = targetRoom.state == Room.State.CONNECTED || targetRoom.remoteParticipants.isNotEmpty()
-    if (signalingAlreadyReady) {
+    // At t=0ms of Accept tap: if prewarm room is ALREADY connected, subscribe & publish immediately.
+    // Otherwise connectJob waits until Room.State.CONNECTED so we never collide tracks mid-handshake.
+    if (targetRoom.state == Room.State.CONNECTED) {
       subscribeAllRemoteTracks(targetRoom)
       launchInitialTracksPublish(appCtx, targetRoom, gen)
     }
@@ -793,28 +798,11 @@ object NativeLiveKitEngine {
     CallPushBridge.emitNativeCallStateToJs(snapshot)
     launchActiveCallActivity(appCtx)
 
-    // If user tapped Accept ultra-fast while prewarm ICE is still finishing, start local camera
-    // capture immediately in parallel with ICE so video publishes with 0ms camera warm-up delay!
-    if (
-      normalizedType == "video" &&
-      targetRoom.state != Room.State.CONNECTED &&
-      hasPermission(appCtx, Manifest.permission.CAMERA)
-    ) {
-      startEarlyLocalCameraPreview(appCtx, targetRoom, gen)
-    }
-
     // 4. Finish connect (0ms if already prewarmed!) -> subscribe all remote tracks -> publish mic & cam
     connectJob?.cancel()
     connectJob = scope.launch {
       try {
         if (inFlightPrewarm != null && inFlightPrewarm.isActive) {
-          // If prewarm signaling already finished and only ICE is completing, immediately send
-          // UpdateSubscription(true) + start mic publish at t=0ms instead of waiting for ICE!
-          if (targetRoom.remoteParticipants.isNotEmpty()) {
-            subscribeAllRemoteTracks(targetRoom)
-            syncTracksFromRoom(targetRoom)
-            launchInitialTracksPublish(appCtx, targetRoom, gen)
-          }
           val joined = withTimeoutOrNull(6000L) {
             inFlightPrewarm.join()
             true
@@ -831,10 +819,6 @@ object NativeLiveKitEngine {
 
         // If prewarm signaling finished and ICE is actively completing, wait for it instead of reconnecting!
         if (targetRoom.state == Room.State.CONNECTING) {
-          if (targetRoom.remoteParticipants.isNotEmpty()) {
-            subscribeAllRemoteTracks(targetRoom)
-            launchInitialTracksPublish(appCtx, targetRoom, gen)
-          }
           awaitRoomConnected(targetRoom, gen, 4500L)
         }
         if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return@launch
@@ -1085,8 +1069,41 @@ object NativeLiveKitEngine {
     val targetRoom = room ?: return
     if (!snapshot.active || targetRoom.state != Room.State.CONNECTED) return
     val gen = sessionGen.get()
-    scope.launch {
-      publishInitialLocalTracks(appCtx, targetRoom, gen)
+    // Route through deduplicated launchInitialTracksPublish so we NEVER open two Camera2 sessions in parallel!
+    launchInitialTracksPublish(appCtx, targetRoom, gen)
+  }
+
+  /**
+   * Called from [ActiveCallActivity.onResume] once the call UI is genuinely in the foreground.
+   * Recovers local camera capture if an earlier background/lock-screen accept attempt was rejected
+   * by Android 14/15 background camera restrictions.
+   */
+  fun onActivityResumed(context: Context) {
+    val appCtx = context.applicationContext
+    appContextRef = appCtx
+    if (!snapshot.active) return
+    val targetRoom = room ?: return
+    val gen = sessionGen.get()
+    if (cameraAutoPausedForPrivacy) {
+      setCameraAutoPaused(false)
+    }
+    if (
+      snapshot.callType == "video" &&
+      !snapshot.isCameraOff &&
+      !snapshot.isOnExternalHold &&
+      targetRoom.state == Room.State.CONNECTED &&
+      hasPermission(appCtx, Manifest.permission.CAMERA)
+    ) {
+      scope.launch {
+        if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
+          return@launch
+        }
+        val camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+        if (camPub == null || camPub.track == null || camPub.muted) {
+          ensureLocalCameraPublished(appCtx, targetRoom, gen)
+          syncTracksFromRoom(targetRoom)
+        }
+      }
     }
   }
 
@@ -1127,9 +1144,12 @@ object NativeLiveKitEngine {
           updateSnapshot(snapshot.copy(isCameraOff = true))
           return@launch
         }
-        targetRoom.localParticipant.setCameraEnabled(!nextCameraOff)
+        cameraMutex.withLock {
+          targetRoom.localParticipant.setCameraEnabled(!nextCameraOff)
+        }
         syncTracksFromRoom(targetRoom)
-      } catch (_: Throwable) {
+      } catch (t: Throwable) {
+        Log.e(TAG, "toggleCamera failed", t)
       }
     }
   }
@@ -1156,7 +1176,9 @@ object NativeLiveKitEngine {
         }
         try {
           if (!preHoldCameraOff) {
-            targetRoom.localParticipant.setCameraEnabled(false)
+            cameraMutex.withLock {
+              targetRoom.localParticipant.setCameraEnabled(false)
+            }
           }
         } catch (_: Throwable) {
         }
@@ -1175,7 +1197,9 @@ object NativeLiveKitEngine {
         }
         try {
           if (!preHoldCameraOff && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy && (appCtx == null || hasPermission(appCtx, Manifest.permission.CAMERA))) {
-            targetRoom.localParticipant.setCameraEnabled(true)
+            cameraMutex.withLock {
+              targetRoom.localParticipant.setCameraEnabled(true)
+            }
           }
         } catch (_: Throwable) {
         }
@@ -1196,7 +1220,9 @@ object NativeLiveKitEngine {
         cameraAutoPausedForPrivacy = true
         scope.launch {
           try {
-            targetRoom.localParticipant.setCameraEnabled(false)
+            cameraMutex.withLock {
+              targetRoom.localParticipant.setCameraEnabled(false)
+            }
             syncTracksFromRoom(targetRoom)
           } catch (_: Throwable) {
           }
@@ -1209,7 +1235,9 @@ object NativeLiveKitEngine {
         scope.launch {
           try {
             if (appCtx != null && hasPermission(appCtx, Manifest.permission.CAMERA)) {
-              targetRoom.localParticipant.setCameraEnabled(true)
+              cameraMutex.withLock {
+                targetRoom.localParticipant.setCameraEnabled(true)
+              }
               syncTracksFromRoom(targetRoom)
             }
           } catch (_: Throwable) {
@@ -1236,29 +1264,30 @@ object NativeLiveKitEngine {
     if (switched && targetRoom.state == Room.State.CONNECTED) {
       scope.launch {
         try {
-          val isWifiNow = transport == "wifi"
           targetRoom.audioTrackPublishDefaults = AudioTrackPublishDefaults(
-            audioBitrate = if (isWifiNow) 40_000 else 32_000,
-            dtx = !isWifiNow,
+            audioBitrate = AudioPresets.SPEECH.maxBitrate,
+            dtx = true,
             red = false,
           )
         } catch (_: Throwable) {
         }
         try {
-          val camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
-          val localVid = camPub?.track as? LocalVideoTrack
-          if (localVid != null && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy) {
-            val captureParams = if (transport == "wifi") {
-              VideoCaptureParameter(width = 960, height = 540, maxFps = 24)
-            } else {
-              VideoCaptureParameter(width = 640, height = 360, maxFps = 24)
-            }
-            localVid.restartTrack(
-              LocalVideoTrackOptions(
-                position = if (snapshot.isFrontCamera) CameraPosition.FRONT else CameraPosition.BACK,
-                captureParams = captureParams,
+          cameraMutex.withLock {
+            val camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+            val localVid = camPub?.track as? LocalVideoTrack
+            if (localVid != null && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy) {
+              val captureParams = VideoCaptureParameter(
+                width = 640,
+                height = 360,
+                maxFps = if (transport == "wifi") 24 else 20,
               )
-            )
+              localVid.restartTrack(
+                LocalVideoTrackOptions(
+                  position = if (snapshot.isFrontCamera) CameraPosition.FRONT else CameraPosition.BACK,
+                  captureParams = captureParams,
+                )
+              )
+            }
           }
         } catch (_: Throwable) {
         }
@@ -1275,11 +1304,13 @@ object NativeLiveKitEngine {
     updateSnapshot(snapshot.copy(isFrontCamera = nextFront))
     scope.launch {
       try {
-        val pub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
-        val localTrack = pub?.track as? LocalVideoTrack
-        localTrack?.switchCamera(
-          position = if (nextFront) CameraPosition.FRONT else CameraPosition.BACK
-        )
+        cameraMutex.withLock {
+          val pub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+          val localTrack = pub?.track as? LocalVideoTrack
+          localTrack?.switchCamera(
+            position = if (nextFront) CameraPosition.FRONT else CameraPosition.BACK
+          )
+        }
         syncTracksFromRoom(targetRoom)
       } catch (_: Throwable) {
       }
@@ -1383,24 +1414,31 @@ object NativeLiveKitEngine {
     if (previewVideoTrack != null || previewCaptureJob?.isActive == true) return
     if (!hasPermission(appCtx, Manifest.permission.CAMERA)) return
     previewCaptureJob = scope.launch {
-      try {
-        if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
-          return@launch
-        }
-        val preview = targetRoom.localParticipant.createVideoTrack()
-        preview.startCapture()
-        if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
-          try {
-            preview.stop()
-            preview.dispose()
-          } catch (_: Throwable) {
+      cameraMutex.withLock {
+        try {
+          if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
+            return@withLock
           }
-          return@launch
+          if (previewVideoTrack != null || targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA) != null) {
+            return@withLock
+          }
+          val preview = targetRoom.localParticipant.createVideoTrack()
+          preview.start()
+          preview.startCapture()
+          if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
+            try {
+              preview.stop()
+              preview.dispose()
+            } catch (_: Throwable) {
+            }
+            return@withLock
+          }
+          previewVideoTrack = preview
+          currentLocalVideoTrack = preview
+          notifyTracksChanged()
+        } catch (t: Throwable) {
+          Log.w(TAG, "startEarlyLocalCameraPreview failed", t)
         }
-        previewVideoTrack = preview
-        currentLocalVideoTrack = preview
-        notifyTracksChanged()
-      } catch (_: Throwable) {
       }
     }
   }
@@ -1550,21 +1588,23 @@ object NativeLiveKitEngine {
     deferredAudio: DeferredCallAudioHandler,
   ): Room {
     val isWifi = transport == "wifi"
-    val audioBitrate = if (isWifi) 40_000 else 32_000
-    val videoCapture = if (isWifi) {
-      VideoCaptureParameter(width = 960, height = 540, maxFps = 24)
-    } else {
-      VideoCaptureParameter(width = 640, height = 360, maxFps = 24)
-    }
+    // Match the old low-latency WebView build's lean speech & 360p/180p simulcast profile
+    // so neither Wi-Fi nor mobile-data uplinks suffer router/carrier bufferbloat!
+    val audioBitrate = AudioPresets.SPEECH.maxBitrate // 24 kbps clear voice
+    val videoCapture = VideoCaptureParameter(
+      width = 640,
+      height = 360,
+      maxFps = if (isWifi) 24 else 20,
+    )
     val videoEncoding = if (isWifi) {
-      VideoEncoding(maxBitrate = 900_000, maxFps = 24)
+      VideoEncoding(maxBitrate = 450_000, maxFps = 24)
     } else {
-      VideoEncoding(maxBitrate = 420_000, maxFps = 24)
+      VideoEncoding(maxBitrate = 300_000, maxFps = 20)
     }
 
     val roomOptions = RoomOptions(
-      adaptiveStream = false,
-      dynacast = false,
+      adaptiveStream = true,
+      dynacast = true,
       audioTrackCaptureDefaults = LocalAudioTrackOptions(
         noiseSuppression = true,
         echoCancellation = true,
@@ -1578,13 +1618,19 @@ object NativeLiveKitEngine {
       ),
       audioTrackPublishDefaults = AudioTrackPublishDefaults(
         audioBitrate = audioBitrate,
-        dtx = !isWifi,
+        dtx = true,
         red = false,
       ),
       videoTrackPublishDefaults = VideoTrackPublishDefaults(
         videoEncoding = videoEncoding,
-        simulcast = false,
+        simulcast = true,
+        simulcastLayers = listOf(VideoPreset169.H180),
         videoCodec = "h264",
+        backupCodec = BackupVideoCodec(
+          codec = "vp8",
+          encoding = VideoEncoding(maxBitrate = 300_000, maxFps = 20),
+          simulcast = false,
+        ),
         degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE,
       ),
     )
@@ -1593,7 +1639,8 @@ object NativeLiveKitEngine {
     LiveKit.init(appCtx)
     webRtcWarmedUp.set(true)
 
-    // Let LiveKit v2.31.0's RTCModule create its managed CustomVideoEncoderFactory,
+    // Let LiveKit v2.31.0's RTCModule create its managed CustomVideoEncoderFactory
+    // (already enableH264HighProfile = false -> zero B-frame reordering delay),
     // while sharing our pre-warmed OkHttpClient (DNS + TLS 1.3 tickets) and process-wide
     // GPU EglBase (saves ~150-250ms per call & avoids EGL teardown races)!
     val overrides = LiveKitOverrides(
@@ -1605,11 +1652,10 @@ object NativeLiveKitEngine {
         javaAudioDeviceModuleCustomizer = { builder ->
           // Disable OEM hardware NoiseSuppressor (often forces narrowband 8kHz telephone DSP &
           // double-processes on top of WebRTC's fullband 48kHz software NS), while keeping
-          // hardware AEC enabled for echo-free speakerphone.
+          // hardware AEC and Android's standard VOICE_COMMUNICATION audio path (never force
+          // setUseLowLatency(true) FAST-mixer, which causes HAL underruns & NetEQ jitter-buffer
+          // latency blowup on Honor/Xiaomi/MediaTek devices).
           builder.setUseHardwareNoiseSuppressor(false)
-          // Enable Android O+ PERFORMANCE_MODE_LOW_LATENCY (~20-30ms playout HAL buffer vs ~100ms)
-          // with WebRTC's built-in adaptive bufferManager underrun guard.
-          builder.setUseLowLatency(true)
         },
       ),
     )
@@ -1688,7 +1734,7 @@ object NativeLiveKitEngine {
       Attempt(
         url = primaryUrl,
         isRegional = usedRegional,
-        singlePeerConnection = true,
+        singlePeerConnection = false,
         forceRelay = false,
         timeoutMs = 5500L,
         delayBeforeMs = 0L,
@@ -1732,19 +1778,6 @@ object NativeLiveKitEngine {
           } ?: false
           val signalMs = System.currentTimeMillis() - attemptStart
           if (signalOk) {
-            // Instant-answer & outgoing overlap: the millisecond signaling JoinResponse arrives,
-            // subscribe remote tracks AND start local mic/camera publish IN PARALLEL with the
-            // ~200ms ICE/DTLS handshake instead of waiting serially for Room.State.CONNECTED!
-            if (snapshot.active && sessionGen.get() == gen && room === targetRoom) {
-              if (!autoSubscribe) {
-                subscribeAllRemoteTracks(targetRoom)
-                syncTracksFromRoom(targetRoom)
-              }
-              val ctx = appContextRef
-              if (ctx != null) {
-                launchInitialTracksPublish(ctx, targetRoom, gen)
-              }
-            }
             val remainingMs = (attempt.timeoutMs - signalMs).coerceAtLeast(2500L)
             val iceConnected = awaitRoomConnected(targetRoom, gen, remainingMs)
             if (iceConnected && targetRoom.state == Room.State.CONNECTED) {
@@ -1841,6 +1874,90 @@ object NativeLiveKitEngine {
     }
   }
 
+  private suspend fun ensureLocalCameraPublished(appCtx: Context, targetRoom: Room, gen: Long) {
+    val inFlightPreview = previewCaptureJob
+    if (inFlightPreview != null && inFlightPreview.isActive) {
+      withTimeoutOrNull(1200L) { inFlightPreview.join() }
+    }
+    cameraMutex.withLock {
+      try {
+        if (
+          sessionGen.get() != gen ||
+          room !== targetRoom ||
+          !snapshot.active ||
+          snapshot.callType != "video" ||
+          snapshot.isCameraOff ||
+          cameraAutoPausedForPrivacy ||
+          !hasPermission(appCtx, Manifest.permission.CAMERA)
+        ) {
+          releasePreviewTrackLocked()
+          return@withLock
+        }
+        val existingPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+        if (existingPub != null && existingPub.track != null) {
+          if (existingPub.muted) {
+            targetRoom.localParticipant.setCameraEnabled(true)
+          }
+          return@withLock
+        }
+        val existingPreview = previewVideoTrack
+        if (existingPreview != null) {
+          previewVideoTrack = null
+          val published = try {
+            targetRoom.localParticipant.publishVideoTrack(
+              track = existingPreview,
+              options = VideoTrackPublishOptions(
+                base = targetRoom.videoTrackPublishDefaults,
+                source = Track.Source.CAMERA,
+              ),
+            )
+          } catch (pubErr: Throwable) {
+            Log.w(TAG, "ensureLocalCameraPublished: preview publish failed, falling back to setCameraEnabled", pubErr)
+            false
+          }
+          Log.i(TAG, "ensureLocalCameraPublished: preview published=$published")
+          if (!published) {
+            // Always detach & stop/dispose failed preview track before setCameraEnabled opens Camera2!
+            if (currentLocalVideoTrack === existingPreview) {
+              currentLocalVideoTrack = null
+            }
+            detachTrackFromActivitySync(existingPreview)
+            try { existingPreview.stop() } catch (_: Throwable) {}
+            try { existingPreview.dispose() } catch (_: Throwable) {}
+            val ok = targetRoom.localParticipant.setCameraEnabled(true)
+            Log.i(TAG, "ensureLocalCameraPublished: fallback setCameraEnabled=$ok")
+          }
+        } else {
+          val ok = targetRoom.localParticipant.setCameraEnabled(true)
+          Log.i(TAG, "ensureLocalCameraPublished: setCameraEnabled=$ok")
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (t: Throwable) {
+        Log.e(TAG, "ensureLocalCameraPublished failed", t)
+        releasePreviewTrackLocked()
+      }
+    }
+  }
+
+  private fun releasePreviewTrackLocked() {
+    val preview = previewVideoTrack ?: return
+    previewVideoTrack = null
+    if (currentLocalVideoTrack === preview) {
+      currentLocalVideoTrack = null
+    }
+    detachTrackFromActivitySync(preview)
+    notifyTracksChanged()
+    try {
+      preview.stop()
+    } catch (_: Throwable) {
+    }
+    try {
+      preview.dispose()
+    } catch (_: Throwable) {
+    }
+  }
+
   private suspend fun publishInitialLocalTracks(appCtx: Context, targetRoom: Room, gen: Long) {
     if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return
     val snap = snapshot
@@ -1850,7 +1967,8 @@ object NativeLiveKitEngine {
     awaitOngoingFgsReady(250L)
     if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return
 
-    // Publish microphone and camera concurrently so incoming video calls save ~150-300ms!
+    // Publish microphone and camera concurrently so incoming video calls stay snappy
+    // while cameraMutex prevents any duplicate Camera2 open from racing!
     coroutineScope {
       if (!snap.isMicMuted && hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
         launch {
@@ -1877,39 +1995,7 @@ object NativeLiveKitEngine {
         hasPermission(appCtx, Manifest.permission.CAMERA)
       ) {
         launch {
-          try {
-            // Wait briefly if early preview camera capture is still initializing (avoids double camera open!)
-            val inFlightPreview = previewCaptureJob
-            if (inFlightPreview != null && inFlightPreview.isActive) {
-              withTimeoutOrNull(1200L) { inFlightPreview.join() }
-            }
-            if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
-              releasePreviewTrack()
-              return@launch
-            }
-            val existingPreview = previewVideoTrack
-            if (existingPreview != null) {
-              previewVideoTrack = null
-              val published = try {
-                targetRoom.localParticipant.publishVideoTrack(existingPreview)
-              } catch (pubErr: Throwable) {
-                Log.w(TAG, "publishInitialLocalTracks: preview publish failed, falling back to setCameraEnabled", pubErr)
-                try { existingPreview.stop() } catch (_: Throwable) {}
-                try { existingPreview.dispose() } catch (_: Throwable) {}
-                false
-              }
-              if (!published) {
-                targetRoom.localParticipant.setCameraEnabled(true)
-              }
-            } else {
-              targetRoom.localParticipant.setCameraEnabled(true)
-            }
-          } catch (ce: CancellationException) {
-            throw ce
-          } catch (t: Throwable) {
-            Log.e(TAG, "publishInitialLocalTracks: camera failed", t)
-            releasePreviewTrack()
-          }
+          ensureLocalCameraPublished(appCtx, targetRoom, gen)
         }
       } else {
         releasePreviewTrack()
@@ -2013,13 +2099,21 @@ object NativeLiveKitEngine {
               val acceptMs = acceptTappedAtMs
               if (acceptMs > 0L && event.publication.source == Track.Source.MICROPHONE) {
                 Log.i(TAG, "TrackSubscribed(remote audio): sinceAccept=${System.currentTimeMillis() - acceptMs}ms")
+              } else if (event.track is VideoTrack) {
+                Log.i(TAG, "TrackSubscribed(remote video): sid=${event.publication.sid} source=${event.publication.source} muted=${event.publication.muted}")
               }
               syncTracksFromRoom(targetRoom)
               checkMediaReady(targetRoom, gen, appCtx)
             }
           }
 
-          is RoomEvent.TrackUnsubscribed -> {
+          is RoomEvent.LocalTrackSubscribed -> {
+            if (snapshot.active) {
+              syncTracksFromRoom(targetRoom)
+            }
+          }
+
+          is RoomEvent.TrackUnpublished, is RoomEvent.TrackUnsubscribed, is RoomEvent.TrackStreamStateChanged -> {
             if (snapshot.active) {
               syncTracksFromRoom(targetRoom)
             }
@@ -2228,15 +2322,22 @@ object NativeLiveKitEngine {
 
   private fun syncTracksFromRoom(targetRoom: Room) {
     val localCamPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+      ?: targetRoom.localParticipant.trackPublications.values.firstOrNull {
+        it.kind == Track.Kind.VIDEO && !it.muted && it.track is VideoTrack
+      }
     val publishedLocalVideo = if (localCamPub != null && !localCamPub.muted) {
       localCamPub.track as? VideoTrack
     } else {
       null
     }
-    val localVideo = publishedLocalVideo ?: previewVideoTrack
+    val localVideo = publishedLocalVideo
+      ?: if (!snapshot.isCameraOff && !cameraAutoPausedForPrivacy) previewVideoTrack else null
 
     val firstRemote = targetRoom.remoteParticipants.values.firstOrNull()
     val remoteCamPub = firstRemote?.getTrackPublication(Track.Source.CAMERA)
+      ?: firstRemote?.trackPublications?.values?.firstOrNull {
+        it.kind == Track.Kind.VIDEO && !it.muted && it.track is VideoTrack
+      }
     val remoteVideo = if (remoteCamPub != null && !remoteCamPub.muted) {
       remoteCamPub.track as? VideoTrack
     } else {
@@ -2248,6 +2349,9 @@ object NativeLiveKitEngine {
     val tracksChanged = (localVideo !== currentLocalVideoTrack) || (remoteVideo !== currentRemoteVideoTrack)
     currentLocalVideoTrack = localVideo
     currentRemoteVideoTrack = remoteVideo
+    if (tracksChanged) {
+      Log.i(TAG, "syncTracksFromRoom: local=${localVideo != null} remote=${remoteVideo != null} remoteParticipants=${targetRoom.remoteParticipants.size}")
+    }
 
     val hasRemoteVid = remoteVideo != null
     val remoteVidMuted = !hasRemoteVid

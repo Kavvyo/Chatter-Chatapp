@@ -244,6 +244,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       finishAndRemoveTaskSafely()
       return
     }
+    NativeLiveKitEngine.onActivityResumed(this)
     refreshPipParams()
     updateStatusAndTimerText()
     syncProximityWakeLock()
@@ -355,6 +356,12 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
         boundPrimaryTrack?.removeRenderer(primaryRenderer)
       } catch (_: Throwable) {
       }
+      if (primaryRendererRoomId != 0) {
+        try {
+          primaryRenderer.clearImage()
+        } catch (_: Throwable) {
+        }
+      }
       boundPrimaryTrack = null
       if (localVideoTrack === track) localVideoTrack = null
       if (remoteVideoTrack === track) remoteVideoTrack = null
@@ -364,6 +371,12 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       try {
         boundPipTrack?.removeRenderer(pipRenderer)
       } catch (_: Throwable) {
+      }
+      if (pipRendererRoomId != 0) {
+        try {
+          pipRenderer.clearImage()
+        } catch (_: Throwable) {
+        }
       }
       boundPipTrack = null
       if (localVideoTrack === track) localVideoTrack = null
@@ -1253,6 +1266,14 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       pipContainer.visibility = if (boundPipTrack != null) View.VISIBLE else View.GONE
     }
 
+    // Keep camera mirroring synced immediately after front/back camera flip
+    if (primaryRendererRoomId != 0 && boundPrimaryTrack != null) {
+      primaryRenderer.setMirror(boundPrimaryTrack === localVideoTrack && s.isFrontCamera)
+    }
+    if (pipRendererRoomId != 0 && boundPipTrack != null) {
+      pipRenderer.setMirror(boundPipTrack === localVideoTrack && s.isFrontCamera)
+    }
+
     dimOverlay.visibility = if (hasAnyVideo) View.GONE else View.VISIBLE
 
     uiHandler.removeCallbacks(durationTicker)
@@ -1423,6 +1444,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       }
     }
 
+    val safePip = if (desiredPip !== desiredPrimary) desiredPip else null
     val activeRoomId = NativeLiveKitEngine.getActiveRoomIdentity()
 
     // Bind primary renderer
@@ -1430,6 +1452,14 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       try {
         boundPrimaryTrack?.removeRenderer(primaryRenderer)
       } catch (_: Throwable) {
+      }
+      if (primaryRendererRoomId != 0) {
+        // Clear previous track's last GPU frame so Caller's video never stays frozen on Main
+        // while swapping over to Receiver's video track!
+        try {
+          primaryRenderer.clearImage()
+        } catch (_: Throwable) {
+        }
       }
       boundPrimaryTrack = null
       if (desiredPrimary != null) {
@@ -1447,6 +1477,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
           }
         }
         if (primaryRendererRoomId != 0) {
+          // Make visible BEFORE addRenderer so LiveKit adaptiveStream ViewVisibility immediately
+          // reports a visible non-zero viewport and requests active video frames from the SFU.
+          primaryRenderer.visibility = View.VISIBLE
           try {
             desiredPrimary.addRenderer(primaryRenderer)
             boundPrimaryTrack = desiredPrimary
@@ -1461,13 +1494,19 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     primaryRenderer.visibility = if (boundPrimaryTrack != null) View.VISIBLE else View.GONE
 
     // Bind corner PiP renderer
-    if (boundPipTrack !== desiredPip || (desiredPip != null && pipRendererRoomId != activeRoomId)) {
+    if (boundPipTrack !== safePip || (safePip != null && pipRendererRoomId != activeRoomId)) {
       try {
         boundPipTrack?.removeRenderer(pipRenderer)
       } catch (_: Throwable) {
       }
+      if (pipRendererRoomId != 0) {
+        try {
+          pipRenderer.clearImage()
+        } catch (_: Throwable) {
+        }
+      }
       boundPipTrack = null
-      if (desiredPip != null) {
+      if (safePip != null) {
         if (pipRendererRoomId != 0 && pipRendererRoomId != activeRoomId) {
           pipRendererRoomId = 0
           try {
@@ -1482,9 +1521,12 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
           }
         }
         if (pipRendererRoomId != 0) {
+          if (!isInPipMode) {
+            pipContainer.visibility = View.VISIBLE
+          }
           try {
-            desiredPip.addRenderer(pipRenderer)
-            boundPipTrack = desiredPip
+            safePip.addRenderer(pipRenderer)
+            boundPipTrack = safePip
           } catch (_: Throwable) {
           }
         }
@@ -1504,6 +1546,18 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     try {
       boundPipTrack?.removeRenderer(pipRenderer)
     } catch (_: Throwable) {
+    }
+    if (primaryRendererRoomId != 0) {
+      try {
+        primaryRenderer.clearImage()
+      } catch (_: Throwable) {
+      }
+    }
+    if (pipRendererRoomId != 0) {
+      try {
+        pipRenderer.clearImage()
+      } catch (_: Throwable) {
+      }
     }
     boundPrimaryTrack = null
     boundPipTrack = null
