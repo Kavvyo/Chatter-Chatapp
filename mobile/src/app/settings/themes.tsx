@@ -1,24 +1,99 @@
-import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useCallback } from 'react';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Check, Send } from 'lucide-react-native';
 import { THEMES, THEME_KEYS, ThemeColors } from '../../constants/themes';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { triggerHaptic } from '../../lib/callAudio';
-import { SpringPressable } from '../../components/ui/LiquidPrimitives';
 import { SettingsScreenShell } from '../../components/settings/SettingsComponents';
 
-export default function ThemesSettingsScreen() {
-  const { theme, themeName, setTheme } = useThemeStore();
-  const { showToast } = useToastStore();
-  const manualThemeKeys = THEME_KEYS.filter((k) => k !== 'auto');
+const MANUAL_THEME_KEYS = THEME_KEYS.filter((k) => k !== 'auto');
 
-  const handleSelectTheme = (key: string) => {
-    triggerHaptic('selection');
-    setTheme(key);
-    const label = key === 'auto' ? 'System Auto' : THEMES[key]?.name || key;
-    showToast(`Theme switched to ${label}`, 'info');
-  };
+interface ThemePaletteCardProps {
+  themeKey: string;
+  palette: ThemeColors;
+  isSelected: boolean;
+  activePrimary: string;
+  activePrimaryContent: string;
+  onSelect: (key: string) => void;
+}
+
+const ThemePaletteCard = React.memo(function ThemePaletteCard({
+  themeKey,
+  palette: t,
+  isSelected,
+  activePrimary,
+  activePrimaryContent,
+  onSelect,
+}: ThemePaletteCardProps) {
+  return (
+    <View style={styles.themeCell}>
+      <Pressable
+        onPress={() => onSelect(themeKey)}
+        style={({ pressed }) => [
+          styles.themeCard,
+          {
+            backgroundColor: t.surfaceRaised,
+            boxShadow: t.shadowLevel1,
+            borderColor: isSelected ? activePrimary : t.hairline,
+            borderWidth: isSelected ? 2 : StyleSheet.hairlineWidth,
+            opacity: pressed ? 0.84 : 1,
+          },
+        ]}
+      >
+        <View style={[styles.swatchStage, { backgroundColor: t.base100 }]}>
+          <View
+            style={[
+              styles.miniBubbleIn,
+              {
+                backgroundColor: t.bubbleIncoming,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: t.isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.08)',
+              },
+            ]}
+          />
+          <View
+            style={[
+              styles.miniBubbleOut,
+              {
+                backgroundColor: t.bubbleOutgoing,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: t.isDark ? 'rgba(255, 255, 255, 0.20)' : 'rgba(255, 255, 255, 0.32)',
+              },
+            ]}
+          />
+        </View>
+
+        <View style={styles.themeNameRow}>
+          <Text style={[styles.themeName, { color: t.baseContent }]} numberOfLines={1}>
+            {t.name}
+          </Text>
+          {isSelected ? (
+            <View style={[styles.miniCheck, { backgroundColor: activePrimary }]}>
+              <Check size={11} color={activePrimaryContent} strokeWidth={3} />
+            </View>
+          ) : null}
+        </View>
+      </Pressable>
+    </View>
+  );
+});
+
+export default function ThemesSettingsScreen() {
+  const theme = useThemeStore((s) => s.theme);
+  const themeName = useThemeStore((s) => s.themeName);
+  const setTheme = useThemeStore((s) => s.setTheme);
+  const showToast = useToastStore((s) => s.showToast);
+
+  const handleSelectTheme = useCallback(
+    (key: string) => {
+      triggerHaptic('selection');
+      setTheme(key);
+      const label = key === 'auto' ? 'System Auto' : THEMES[key]?.name || key;
+      showToast(`Theme switched to ${label}`, 'info');
+    },
+    [setTheme, showToast]
+  );
 
   const isAuto = themeName === 'auto';
 
@@ -33,6 +108,8 @@ export default function ThemesSettingsScreen() {
             {
               backgroundColor: theme.cardSurface,
               boxShadow: theme.shadowLevel1,
+              borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
+              borderColor: theme.hairline,
             },
           ]}
         >
@@ -52,10 +129,8 @@ export default function ThemesSettingsScreen() {
                 <View
                   style={[
                     styles.mockBubbleIncoming,
-                    {
-                      backgroundColor: theme.bubbleIncoming,
-                      boxShadow: theme.shadowLevel1,
-                    },
+                    { backgroundColor: theme.bubbleIncoming },
+                    theme.bubbleIncomingGlass,
                   ]}
                 >
                   <Text style={[styles.bubbleText, { color: theme.bubbleIncomingText }]}>
@@ -69,7 +144,8 @@ export default function ThemesSettingsScreen() {
                 <View
                   style={[
                     styles.mockBubbleOutgoing,
-                    { backgroundColor: theme.bubbleOutgoing, boxShadow: theme.shadowLevel1 },
+                    { backgroundColor: theme.bubbleOutgoing },
+                    theme.bubbleOutgoingGlass,
                   ]}
                 >
                   <Text style={[styles.bubbleText, { color: theme.bubbleOutgoingText }]}>
@@ -88,7 +164,8 @@ export default function ThemesSettingsScreen() {
                   styles.mockComposerPill,
                   {
                     backgroundColor: theme.surfaceRaised,
-                    boxShadow: theme.shadowLevel1,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.hairline,
                   },
                 ]}
               >
@@ -98,7 +175,7 @@ export default function ThemesSettingsScreen() {
                 <View
                   style={[
                     styles.mockSendBtn,
-                    { backgroundColor: theme.primary, boxShadow: theme.shadowLevel1 },
+                    { backgroundColor: theme.primary },
                   ]}
                 >
                   <Send size={13} color={theme.primaryContent} />
@@ -112,16 +189,16 @@ export default function ThemesSettingsScreen() {
       {/* Adaptive System Auto Card */}
       <View style={styles.sectionBlock}>
         <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>ADAPTIVE</Text>
-        <SpringPressable
+        <Pressable
           onPress={() => handleSelectTheme('auto')}
-          scaleTo={0.98}
-          style={[
+          style={({ pressed }) => [
             styles.autoCard,
             {
               backgroundColor: theme.surfaceRaised,
               boxShadow: theme.shadowLevel1,
-              borderColor: isAuto ? theme.primary : 'transparent',
-              borderWidth: isAuto ? 2 : 0,
+              borderColor: isAuto ? theme.primary : theme.hairline,
+              borderWidth: isAuto ? 2 : StyleSheet.hairlineWidth,
+              opacity: pressed ? 0.86 : 1,
             },
           ]}
         >
@@ -147,62 +224,24 @@ export default function ThemesSettingsScreen() {
               <Check size={14} color={theme.primaryContent} strokeWidth={2.8} />
             </View>
           ) : null}
-        </SpringPressable>
+        </Pressable>
       </View>
 
       {/* Curated Theme Selection Grid */}
       <View style={styles.sectionBlock}>
         <Text style={[styles.sectionLabel, { color: theme.baseContentMuted }]}>PALETTES</Text>
         <View style={styles.grid}>
-          {manualThemeKeys.map((key) => {
-            const t: ThemeColors = THEMES[key];
-            const isSelected = themeName === key;
-
-            return (
-              <View key={key} style={styles.themeCell}>
-                <SpringPressable
-                  onPress={() => handleSelectTheme(key)}
-                  scaleTo={0.96}
-                  style={[
-                    styles.themeCard,
-                    {
-                      backgroundColor: t.surfaceRaised,
-                      boxShadow: t.shadowLevel1,
-                      borderColor: isSelected ? theme.primary : 'transparent',
-                      borderWidth: isSelected ? 2 : 0,
-                    },
-                  ]}
-                >
-                  {/* Mini Realistic Bubble Swatch */}
-                  <View style={[styles.swatchStage, { backgroundColor: t.base100 }]}>
-                    <View
-                      style={[
-                        styles.miniBubbleIn,
-                        { backgroundColor: t.bubbleIncoming, boxShadow: t.shadowLevel1 },
-                      ]}
-                    />
-                    <View
-                      style={[
-                        styles.miniBubbleOut,
-                        { backgroundColor: t.bubbleOutgoing, boxShadow: t.shadowLevel1 },
-                      ]}
-                    />
-                  </View>
-
-                  <View style={styles.themeNameRow}>
-                    <Text style={[styles.themeName, { color: t.baseContent }]} numberOfLines={1}>
-                      {t.name}
-                    </Text>
-                    {isSelected ? (
-                      <View style={[styles.miniCheck, { backgroundColor: theme.primary }]}>
-                        <Check size={11} color={theme.primaryContent} strokeWidth={3} />
-                      </View>
-                    ) : null}
-                  </View>
-                </SpringPressable>
-              </View>
-            );
-          })}
+          {MANUAL_THEME_KEYS.map((key) => (
+            <ThemePaletteCard
+              key={key}
+              themeKey={key}
+              palette={THEMES[key]}
+              isSelected={themeName === key}
+              activePrimary={theme.primary}
+              activePrimaryContent={theme.primaryContent}
+              onSelect={handleSelectTheme}
+            />
+          ))}
         </View>
       </View>
     </SettingsScreenShell>

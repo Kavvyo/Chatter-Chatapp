@@ -89,9 +89,12 @@ export const LiquidGlassView = React.memo(function LiquidGlassView({
     tintOverlayColor ?? (strong ? theme.glassStrongBg : theme.glassBg);
 
   const blurIntensity =
-    intensity ?? (Platform.OS === 'ios' ? (strong ? 68 : 48) : strong ? 34 : 24);
+    intensity ?? (Platform.OS === 'ios' ? (strong ? 68 : 48) : 0);
 
-  const shouldBlurAndroid = Platform.OS === 'android' && Boolean(blurTarget);
+  // Skip per-frame offscreen Android dimezisBlurView (re-draws the entire underlying list
+  // into a software/blur bitmap every frame during scroll & transitions, causing severe jank).
+  // Android renders a crisp frosted tinted surface + hairline rim at locked 60/120fps.
+  const shouldBlurAndroid = false;
   const shouldBlurIOS = Platform.OS === 'ios' && !canUseIOSGlass;
 
   return (
@@ -101,6 +104,8 @@ export const LiquidGlassView = React.memo(function LiquidGlassView({
         {
           borderRadius,
           boxShadow: showHighlight ? theme.shadowLevel1 : undefined,
+          overflow: Platform.OS === 'android' && borderRadius > 0 ? 'hidden' : undefined,
+          elevation: Platform.OS === 'android' && showHighlight && !theme.isDark ? 2 : 0,
           backgroundColor:
             canUseIOSGlass || shouldBlurAndroid || shouldBlurIOS
               ? 'transparent'
@@ -109,45 +114,33 @@ export const LiquidGlassView = React.memo(function LiquidGlassView({
         style,
       ]}
     >
-      <View
-        pointerEvents="none"
-        style={[
-          StyleSheet.absoluteFill,
-          styles.blurClip,
-          { borderRadius },
-        ]}
-      >
-        {canUseIOSGlass ? (
-          <GlassView
-            glassEffectStyle="regular"
-            tintColor={overlayColor}
-            colorScheme={theme.isDark ? 'dark' : 'light'}
-            isInteractive={isInteractive}
-            style={[StyleSheet.absoluteFill, { borderRadius }]}
-          />
-        ) : null}
+      {canUseIOSGlass || shouldBlurIOS ? (
+        <View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            styles.blurClip,
+            { borderRadius },
+          ]}
+        >
+          {canUseIOSGlass ? (
+            <GlassView
+              glassEffectStyle="regular"
+              tintColor={overlayColor}
+              colorScheme={theme.isDark ? 'dark' : 'light'}
+              isInteractive={isInteractive}
+              style={[StyleSheet.absoluteFill, { borderRadius }]}
+            />
+          ) : null}
 
-        {shouldBlurIOS ? (
-          <BlurView
-            intensity={blurIntensity}
-            tint={theme.isDark ? 'systemMaterialDark' : 'systemMaterialLight'}
-            style={[StyleSheet.absoluteFill, { borderRadius }]}
-          />
-        ) : null}
+          {shouldBlurIOS ? (
+            <BlurView
+              intensity={blurIntensity}
+              tint={theme.isDark ? 'systemMaterialDark' : 'systemMaterialLight'}
+              style={[StyleSheet.absoluteFill, { borderRadius }]}
+            />
+          ) : null}
 
-        {shouldBlurAndroid ? (
-          <BlurView
-            blurTarget={blurTarget}
-            blurMethod="dimezisBlurView"
-            blurReductionFactor={6}
-            intensity={blurIntensity}
-            tint={theme.isDark ? 'dark' : 'light'}
-            style={[StyleSheet.absoluteFill, { borderRadius }]}
-          />
-        ) : null}
-
-        {/* Frosted tonal tint layer */}
-        {canUseIOSGlass || shouldBlurAndroid || shouldBlurIOS ? (
           <View
             pointerEvents="none"
             style={[
@@ -158,8 +151,8 @@ export const LiquidGlassView = React.memo(function LiquidGlassView({
               },
             ]}
           />
-        ) : null}
-      </View>
+        </View>
+      ) : null}
 
       <View style={contentStyle}>{children}</View>
     </View>
@@ -212,10 +205,10 @@ export const SpringPressable = React.memo(function SpringPressable({
   const handlePressIn = useCallback(
     (e: any) => {
       if (!disabled) {
-        Animated.spring(scale, {
+        Animated.timing(scale, {
           toValue: scaleTo,
-          speed: 44,
-          bounciness: 2,
+          duration: 50,
+          easing: Easing.out(Easing.quad),
           useNativeDriver: true,
         }).start();
         if (haptic) triggerHaptic(haptic);
@@ -227,10 +220,10 @@ export const SpringPressable = React.memo(function SpringPressable({
 
   const handlePressOut = useCallback(
     (e: any) => {
-      Animated.spring(scale, {
+      Animated.timing(scale, {
         toValue: 1,
-        speed: 32,
-        bounciness: 5,
+        duration: 85,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start();
       onPressOut?.(e);
@@ -280,7 +273,6 @@ export const SlidingSegmentedControl = React.memo(function SlidingSegmentedContr
   const theme = useThemeStore((s) => s.theme);
   const [trackWidth, setTrackWidth] = useState(0);
   const translateX = useRef(new Animated.Value(0)).current;
-  const stretchX = useRef(new Animated.Value(1)).current;
 
   const selectedIndex = Math.max(
     0,
@@ -294,29 +286,13 @@ export const SlidingSegmentedControl = React.memo(function SlidingSegmentedContr
 
   useEffect(() => {
     if (segmentWidth <= 0) return;
-    Animated.parallel([
-      Animated.spring(translateX, {
-        toValue: selectedIndex * segmentWidth,
-        tension: 280,
-        friction: 24,
-        useNativeDriver: true,
-      }),
-      Animated.sequence([
-        Animated.timing(stretchX, {
-          toValue: 1.035,
-          duration: 70,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.spring(stretchX, {
-          toValue: 1,
-          tension: 300,
-          friction: 20,
-          useNativeDriver: true,
-        }),
-      ]),
-    ]).start();
-  }, [selectedIndex, segmentWidth, translateX, stretchX]);
+    Animated.timing(translateX, {
+      toValue: selectedIndex * segmentWidth,
+      duration: 115,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [selectedIndex, segmentWidth, translateX]);
 
   const handleLayout = (e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
@@ -349,7 +325,9 @@ export const SlidingSegmentedControl = React.memo(function SlidingSegmentedContr
               width: segmentWidth,
               backgroundColor: theme.surfaceRaised,
               boxShadow: theme.shadowLevel1,
-              transform: [{ translateX }, { scaleX: stretchX }],
+              borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
+              borderColor: theme.hairline,
+              transform: [{ translateX }],
             },
           ]}
         />
@@ -446,32 +424,15 @@ export const LiquidSwitch = React.memo(function LiquidSwitch({
 }: LiquidSwitchProps) {
   const theme = useThemeStore((s) => s.theme);
   const slideAnim = useRef(new Animated.Value(value ? 1 : 0)).current;
-  const stretchAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    Animated.parallel([
-      Animated.spring(slideAnim, {
-        toValue: value ? 1 : 0,
-        tension: 340,
-        friction: 24,
-        useNativeDriver: true,
-      }),
-      Animated.sequence([
-        Animated.timing(stretchAnim, {
-          toValue: 1.14,
-          duration: 65,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.spring(stretchAnim, {
-          toValue: 1,
-          tension: 360,
-          friction: 22,
-          useNativeDriver: true,
-        }),
-      ]),
-    ]).start();
-  }, [value, slideAnim, stretchAnim]);
+    Animated.timing(slideAnim, {
+      toValue: value ? 1 : 0,
+      duration: 105,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [value, slideAnim]);
 
   const translateX = slideAnim.interpolate({
     inputRange: [0, 1],
@@ -493,6 +454,8 @@ export const LiquidSwitch = React.memo(function LiquidSwitch({
         {
           backgroundColor: value ? theme.primary : theme.surfaceRaised,
           boxShadow: theme.shadowLevel1,
+          borderWidth: Platform.OS === 'android' && !value ? StyleSheet.hairlineWidth : 0,
+          borderColor: theme.hairline,
           opacity: disabled ? 0.5 : 1,
         },
       ]}
@@ -502,8 +465,9 @@ export const LiquidSwitch = React.memo(function LiquidSwitch({
           styles.switchThumb,
           {
             backgroundColor: '#FFFFFF',
-            boxShadow: '0 2px 5px rgba(0, 0, 0, 0.28)',
-            transform: [{ translateX }, { scaleX: stretchAnim }],
+            boxShadow: Platform.OS === 'android' ? undefined : '0 2px 5px rgba(0, 0, 0, 0.28)',
+            elevation: Platform.OS === 'android' ? 2 : 0,
+            transform: [{ translateX }],
           },
         ]}
       />

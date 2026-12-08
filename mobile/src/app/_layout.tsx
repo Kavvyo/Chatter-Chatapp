@@ -5,7 +5,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { StatusBar } from 'expo-status-bar';
 import { Stack, useRouter, useSegments } from 'expo-router';
+import { enableFreeze } from 'react-native-screens';
 import * as SplashScreen from 'expo-splash-screen';
+
+enableFreeze(true);
 import * as Linking from 'expo-linking';
 import { NavigationBar } from 'expo-navigation-bar';
 import * as SystemUI from 'expo-system-ui';
@@ -102,15 +105,72 @@ if (Platform.OS === 'android' && !isNativeCallEngineAvailable && !headlessPrewar
     .catch(() => {});
 }
 
-export default function RootLayout() {
+/**
+ * Isolated leaf component owning `useSegments()` so route transitions NEVER re-render
+ * `RootLayout`, `<Stack>`, or global overlays (toasts, alerts, call modals).
+ */
+const AuthAndBackGuard = React.memo(function AuthAndBackGuard() {
   const authUser = useAuthStore((s) => s.authUser);
   const isCheckingAuth = useAuthStore((s) => s.isCheckingAuth);
+  const autoClearChatsOnClose = usePrivacyStore((s) => s.autoClearChatsOnClose);
+  const segments = useSegments();
+  const router = useRouter();
+
+  // Expo Go fallback: when native MainActivity hook is unavailable, clear chats on root back exit
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !authUser?._id || !autoClearChatsOnClose || isNativeCallUiAvailable) {
+      return undefined;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      const segs = segments as string[];
+      if (segs[0] === '(tabs)' && !router.canGoBack()) {
+        const cutoffIso = new Date().toISOString();
+        useChatStore.getState().clearAllChatsLocal(cutoffIso);
+        axiosInstance.post('/messages/clear-all', { before: cutoffIso }).catch(() => {});
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [authUser?._id, autoClearChatsOnClose, segments, router]);
+
+  // Auth routing protection
+  useEffect(() => {
+    if (isCheckingAuth) return;
+
+    const currentSegments = segments as string[];
+    const inAuthGroup = currentSegments[0] === '(auth)';
+
+    if (!authUser) {
+      if (!inAuthGroup) {
+        router.replace('/(auth)/login' as any);
+      }
+    } else if (!authUser.isVerified) {
+      if (currentSegments[1] !== 'verify') {
+        router.replace('/(auth)/verify' as any);
+      }
+    } else if (inAuthGroup) {
+      router.replace('/(tabs)' as any);
+    } else if (currentSegments[0] === '(tabs)') {
+      AsyncStorage.getItem('chatter_pending_image_chat_id')
+        .then((pendingId) => {
+          if (pendingId) {
+            router.push({ pathname: '/chat/[id]' as any, params: { id: pendingId } });
+          }
+        })
+        .catch(() => {});
+    }
+  }, [authUser, isCheckingAuth, segments, router]);
+
+  return null;
+});
+
+export default function RootLayout() {
+  const authUser = useAuthStore((s) => s.authUser);
   const checkAuth = useAuthStore((s) => s.checkAuth);
   const socket = useAuthStore((s) => s.socket);
   const theme = useThemeStore((s) => s.theme);
   const loadTheme = useThemeStore((s) => s.loadTheme);
   const biometricsEnabled = usePrivacyStore((s) => s.biometricsEnabled);
-  const autoClearChatsOnClose = usePrivacyStore((s) => s.autoClearChatsOnClose);
   const appPreset = usePrivacyStore((s) => s.appPreset);
   const notesVaultUnlocked = usePrivacyStore((s) => s.notesVaultUnlocked);
   const isPrivacyLoaded = usePrivacyStore((s) => s.isLoaded);
@@ -122,7 +182,9 @@ export default function RootLayout() {
   const didInitBiometricRef = useRef(false);
   const backgroundedAtRef = useRef<number | null>(null);
   const biometricPromptActiveRef = useRef(false);
-  const isCallActiveOrRinging = useCallStore((s) => s.callActive || s.receivingCall);
+  const callActive = useCallStore((s) => s.callActive);
+  const receivingCall = useCallStore((s) => s.receivingCall);
+  const isCallActiveOrRinging = callActive || receivingCall;
   const isNotesModeActive = Platform.OS === 'android' && appPreset === 'notes';
   const showNotesDisguise = Boolean(
     isNotesModeActive && !notesVaultUnlocked && !isCallActiveOrRinging
@@ -137,7 +199,6 @@ export default function RootLayout() {
   const unSubscribeFromMessages = useChatStore((s) => s.unSubscribeFromMessages);
   const subscribeToFriendReqests = useFriendsStore((s) => s.subscribeToFriendReqests);
   const unSubscribeFromFriendReqests = useFriendsStore((s) => s.unSubscribeFromFriendReqests);
-  const segments = useSegments();
   const router = useRouter();
 
   // Load theme, privacy, stickers, and check authentication, immediately dismissing native splash screen.
@@ -524,23 +585,6 @@ export default function RootLayout() {
     };
   }, [authUser?._id]);
 
-  // Expo Go fallback: when native MainActivity hook is unavailable, clear chats on root back exit
-  useEffect(() => {
-    if (Platform.OS !== 'android' || !authUser?._id || !autoClearChatsOnClose || isNativeCallUiAvailable) {
-      return undefined;
-    }
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      const segs = segments as string[];
-      if (segs[0] === '(tabs)' && !router.canGoBack()) {
-        const cutoffIso = new Date().toISOString();
-        useChatStore.getState().clearAllChatsLocal(cutoffIso);
-        axiosInstance.post('/messages/clear-all', { before: cutoffIso }).catch(() => {});
-      }
-      return false;
-    });
-    return () => sub.remove();
-  }, [authUser?._id, autoClearChatsOnClose, segments, router]);
-
   // Periodically prune expired disappearing messages from memory & local storage
   useEffect(() => {
     if (!authUser?._id) return undefined;
@@ -578,47 +622,32 @@ export default function RootLayout() {
     };
   }, [socket]);
 
-  // Auth routing protection
-  useEffect(() => {
-    if (isCheckingAuth) return;
-
-    const currentSegments = segments as string[];
-    const inAuthGroup = currentSegments[0] === '(auth)';
-
-    if (!authUser) {
-      if (!inAuthGroup) {
-        router.replace('/(auth)/login' as any);
-      }
-    } else if (!authUser.isVerified) {
-      if (currentSegments[1] !== 'verify') {
-        router.replace('/(auth)/verify' as any);
-      }
-    } else if (inAuthGroup) {
-      router.replace('/(tabs)' as any);
-    } else if (currentSegments[0] === '(tabs)') {
-      AsyncStorage.getItem('chatter_pending_image_chat_id')
-        .then((pendingId) => {
-          if (pendingId) {
-            router.push({ pathname: '/chat/[id]' as any, params: { id: pendingId } });
-          }
-        })
-        .catch(() => {});
-    }
-  }, [authUser, isCheckingAuth, segments]);
-
   const handleUnlockFromNotes = () => {
     setIsAppLocked(false);
     unlockNotesToChatter();
   };
+
+  const showBiometricOverlay = Boolean(
+    Platform.OS === 'android' &&
+      authUser &&
+      biometricsEnabled &&
+      isAppLocked &&
+      !isCallActiveOrRinging &&
+      !showNotesDisguise
+  );
 
   return (
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <View style={[styles.root, { backgroundColor: showNotesDisguise ? '#ffffff' : theme.base100 }]}>
         <StatusBar style={showNotesDisguise ? 'dark' : theme.isDark ? 'light' : 'dark'} />
         <NavigationBar style={showNotesDisguise ? 'dark' : theme.isDark ? 'light' : 'dark'} />
+        <AuthAndBackGuard />
         <Stack
           screenOptions={{
             headerShown: false,
+            animation: 'slide_from_right',
+            animationDuration: 150,
+            freezeOnBlur: true,
             contentStyle: { backgroundColor: showNotesDisguise ? '#ffffff' : theme.base100 },
           }}
         >
@@ -637,22 +666,17 @@ export default function RootLayout() {
             />
           </View>
         )}
-        <IncomingCallModal />
-        <ActiveCallView />
-        <BiometricLockOverlay
-          visible={Boolean(
-            Platform.OS === 'android' &&
-              authUser &&
-              biometricsEnabled &&
-              isAppLocked &&
-              !isCallActiveOrRinging &&
-              !showNotesDisguise
-          )}
-          onUnlock={() => setIsAppLocked(false)}
-          onPromptStateChange={(active) => {
-            biometricPromptActiveRef.current = active;
-          }}
-        />
+        {receivingCall && <IncomingCallModal />}
+        {callActive && <ActiveCallView />}
+        {showBiometricOverlay && (
+          <BiometricLockOverlay
+            visible={true}
+            onUnlock={() => setIsAppLocked(false)}
+            onPromptStateChange={(active) => {
+              biometricPromptActiveRef.current = active;
+            }}
+          />
+        )}
         <ThemedToast />
         <ThemedAlertModal />
         {!showNotesDisguise && <StickerImportModal />}

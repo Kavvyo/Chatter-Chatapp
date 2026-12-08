@@ -10,6 +10,9 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurTargetView } from 'expo-blur';
+
+const TabBlurContainer: React.ComponentType<any> =
+  Platform.OS === 'android' ? View : BlurTargetView;
 import { useRouter } from 'expo-router';
 import { UserCheck, X, UserPlus, UserMinus, Search, Users, MessageSquare } from 'lucide-react-native';
 import { useFriendsStore, type FriendRequest } from '../../store/useFriendsStore';
@@ -369,7 +372,7 @@ export default function FriendsTab() {
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
-      <BlurTargetView ref={tabBlurTarget} style={styles.flex1}>
+      <TabBlurContainer ref={Platform.OS === 'android' ? undefined : tabBlurTarget} style={styles.flex1}>
         {/* Header */}
         <View style={styles.header}>
           <Text style={[styles.headerTitle, { color: theme.baseContent }]}>Friends</Text>
@@ -503,7 +506,7 @@ export default function FriendsTab() {
             }
           />
         )}
-      </BlurTargetView>
+      </TabBlurContainer>
     </SafeAreaView>
   );
 }

@@ -328,17 +328,27 @@ export default function ChatConversationScreen() {
     }
   }, [messages, id, authUser]);
 
-  // Snap smoothly to newest message when sending; track unseen incoming count while scrolled up
+  // Track newest live message; scroll to bottom ONLY if user was scrolled up (never jitter at offset 0)
   const newestItem = reversedRows[0]?.message;
   const newestKey = newestItem ? newestItem.localId || newestItem._id : null;
+  const justReceivedIncoming = Boolean(
+    newestItem &&
+      newestItem.senderId !== authUser?._id &&
+      newestItem.clientCreatedAt &&
+      Date.now() - newestItem.clientCreatedAt < 1500
+  );
+
   useEffect(() => {
     if (!newestItem || !newestKey) return;
 
     if (lastNewestKeyRef.current && newestKey !== lastNewestKeyRef.current) {
-      if (newestItem.clientCreatedAt && newestItem.senderId === authUser?._id) {
+      const isMine = newestItem.senderId === authUser?._id;
+      if (isMine && isScrolledUpRef.current) {
         flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+        isScrolledUpRef.current = false;
+        setShowScrollToBottom(false);
         setScrolledUnreadCount(0);
-      } else if (newestItem.senderId !== authUser?._id && isScrolledUpRef.current) {
+      } else if (!isMine && isScrolledUpRef.current) {
         setScrolledUnreadCount((c) => c + 1);
       }
     }
@@ -662,11 +672,12 @@ export default function ChatConversationScreen() {
     () => (
       <TypingIndicator
         visible={isTyping}
+        instantHide={justReceivedIncoming}
         activity={typingActivity}
         avatarUri={selectedUser?.profilePic}
       />
     ),
-    [isTyping, typingActivity, selectedUser?.profilePic]
+    [isTyping, justReceivedIncoming, typingActivity, selectedUser?.profilePic]
   );
 
   const listFooter = useMemo(
@@ -690,155 +701,170 @@ export default function ChatConversationScreen() {
     [hasMoreOlder, handleLoadOlder, isLoadingOlder, theme.base200, theme.base300, theme.primary]
   );
 
+  const chatMainBody = (
+    <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['left', 'right']}>
+      {/* Status bar top fill matching ChatHeader surface color seamlessly */}
+      <View style={{ height: insets.top, backgroundColor: theme.cardSurface }} />
+      {/* Chat Header in normal flow so KeyboardAvoidingView aligns directly below header */}
+      <ChatHeader onMenuPress={handleMenuPress} />
+
+      <KeyboardAvoidingView
+        style={[styles.keyboardAvoid, { backgroundColor: theme.base100 }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
+      >
+        {/* Subtle tiled chat wallpaper (GPU hardware-cached once on Android) */}
+        <Image
+          source={CHAT_BG_TILE}
+          resizeMode="repeat"
+          fadeDuration={0}
+          renderToHardwareTextureAndroid
+          pointerEvents="none"
+          style={[
+            styles.chatBgPattern,
+            {
+              opacity: theme.isDark ? 0.055 : 0.065,
+              tintColor: theme.isDark ? '#ffffff' : theme.baseContent,
+            },
+          ]}
+        />
+
+        {/* Messages List (inverted renders recent messages at bottom in 0ms without scroll jump) */}
+        <View style={styles.listArea}>
+          {isMessagesLoading ? (
+            <View style={styles.loadingContainer}>
+              {[0, 1, 2, 3, 4].map((idx) => (
+                <LiquidSkeletonRow key={idx} index={idx} />
+              ))}
+            </View>
+          ) : reversedRows.length === 0 ? (
+            <View style={styles.emptyWrapper}>
+              <View style={styles.emptyContainer}>
+                <Avatar
+                  uri={selectedUser?.profilePic}
+                  size={72}
+                  showOnline={false}
+                />
+                <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
+                  {selectedUser ? selectedUser.fullName : 'Start chatting'}
+                </Text>
+                <Text style={[styles.emptyText, { color: theme.baseContentMuted }]}>
+                  {selectedUser
+                    ? `Say hello to ${selectedUser.fullName.split(' ')[0]}`
+                    : 'Send a message to start the conversation.'}
+                </Text>
+              </View>
+              <TypingIndicator
+                visible={isTyping}
+                activity={typingActivity}
+                avatarUri={selectedUser?.profilePic}
+              />
+            </View>
+          ) : (
+            <FlatList
+              ref={flatListRef}
+              inverted={true}
+              data={reversedRows}
+              keyExtractor={keyExtractor}
+              renderItem={renderItem}
+              initialNumToRender={10}
+              maxToRenderPerBatch={6}
+              updateCellsBatchingPeriod={24}
+              windowSize={7}
+              removeClippedSubviews={false}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+              contentContainerStyle={styles.listContent}
+              onScroll={handleListScroll}
+              scrollEventThrottle={100}
+              onScrollToIndexFailed={handleScrollToIndexFailed}
+              onEndReachedThreshold={0.25}
+              onEndReached={handleLoadOlder}
+              ListHeaderComponent={listHeader}
+              ListFooterComponent={listFooter}
+            />
+          )}
+
+          {showScrollToBottom && reversedRows.length > 0 && (
+            <SpringPressable
+              onPress={() => {
+                triggerHaptic('selection');
+                handleScrollToBottomPress();
+              }}
+              scaleTo={0.9}
+              haptic={false}
+              accessibilityRole="button"
+              accessibilityLabel="Scroll to newest messages"
+              style={styles.scrollBottomFabWrap}
+            >
+              <View
+                style={[
+                  styles.scrollBottomFab,
+                  {
+                    backgroundColor: theme.surfaceRaised,
+                    boxShadow: theme.shadowLevel1,
+                    borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
+                    borderColor: theme.hairline,
+                  },
+                ]}
+              >
+                <ChevronDown size={21} color={theme.baseContent} strokeWidth={2.3} />
+              </View>
+              {scrolledUnreadCount > 0 && (
+                <View style={[styles.scrollBottomBadge, { backgroundColor: theme.primary }]}>
+                  <Text style={[styles.scrollBottomBadgeText, { color: theme.primaryContent }]}>
+                    {scrolledUnreadCount > 99 ? '99+' : scrolledUnreadCount}
+                  </Text>
+                </View>
+              )}
+            </SpringPressable>
+          )}
+        </View>
+
+        {/* Bottom Liquid Glass Input Field */}
+        <MessageInput />
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+
   return (
     <View style={[styles.container, { backgroundColor: theme.base100 }]}>
-      <BlurTargetView ref={chatBlurTargetRef} style={styles.container}>
-        <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['left', 'right']}>
-          {/* Status bar top fill matching ChatHeader surface color seamlessly */}
-          <View style={{ height: insets.top, backgroundColor: theme.cardSurface }} />
-          {/* Chat Header in normal flow so KeyboardAvoidingView aligns directly below header */}
-          <ChatHeader onMenuPress={handleMenuPress} />
+      {Platform.OS === 'android' ? (
+        <View style={styles.container}>{chatMainBody}</View>
+      ) : (
+        <BlurTargetView ref={chatBlurTargetRef} style={styles.container}>
+          {chatMainBody}
+        </BlurTargetView>
+      )}
 
-          <KeyboardAvoidingView
-            style={[styles.keyboardAvoid, { backgroundColor: theme.base100 }]}
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-            keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
-          >
-            {/* Subtle tiled chat wallpaper */}
-            <Image
-              source={CHAT_BG_TILE}
-              resizeMode="repeat"
-              pointerEvents="none"
-              style={[
-                styles.chatBgPattern,
-                {
-                  opacity: theme.isDark ? 0.055 : 0.065,
-                  tintColor: theme.isDark ? '#ffffff' : theme.baseContent,
-                },
-              ]}
-            />
+      {actionTarget ? (
+        <MessageActionModal
+          visible={true}
+          message={actionTarget.message}
+          isSender={Boolean(actionTarget.isSender)}
+          peerId={id ? String(id) : ''}
+          anchor={actionTarget.anchor || null}
+          blurTarget={Platform.OS === 'android' ? undefined : chatBlurTargetRef}
+          onClose={() => setActionTarget(null)}
+        />
+      ) : null}
 
-            {/* Messages List (inverted renders recent messages at bottom in 0ms without scroll jump) */}
-            <View style={styles.listArea}>
-              {isMessagesLoading ? (
-                <View style={styles.loadingContainer}>
-                  {[0, 1, 2, 3, 4].map((idx) => (
-                    <LiquidSkeletonRow key={idx} index={idx} />
-                  ))}
-                </View>
-              ) : reversedRows.length === 0 ? (
-                <View style={styles.emptyWrapper}>
-                  <View style={styles.emptyContainer}>
-                    <Avatar
-                      uri={selectedUser?.profilePic}
-                      size={72}
-                      showOnline={false}
-                    />
-                    <Text style={[styles.emptyTitle, { color: theme.baseContent }]}>
-                      {selectedUser ? selectedUser.fullName : 'Start chatting'}
-                    </Text>
-                    <Text style={[styles.emptyText, { color: theme.baseContentMuted }]}>
-                      {selectedUser
-                        ? `Say hello to ${selectedUser.fullName.split(' ')[0]}`
-                        : 'Send a message to start the conversation.'}
-                    </Text>
-                  </View>
-                  <TypingIndicator
-                    visible={isTyping}
-                    activity={typingActivity}
-                    avatarUri={selectedUser?.profilePic}
-                  />
-                </View>
-              ) : (
-                <FlatList
-                  ref={flatListRef}
-                  inverted={true}
-                  data={reversedRows}
-                  keyExtractor={keyExtractor}
-                  renderItem={renderItem}
-                  initialNumToRender={14}
-                  maxToRenderPerBatch={10}
-                  updateCellsBatchingPeriod={16}
-                  windowSize={9}
-                  removeClippedSubviews={Platform.OS === 'android'}
-                  keyboardShouldPersistTaps="handled"
-                  keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-                  contentContainerStyle={styles.listContent}
-                  onScroll={handleListScroll}
-                  scrollEventThrottle={100}
-                  onScrollToIndexFailed={handleScrollToIndexFailed}
-                  onEndReachedThreshold={0.25}
-                  onEndReached={handleLoadOlder}
-                  ListHeaderComponent={listHeader}
-                  ListFooterComponent={listFooter}
-                />
-              )}
-
-              {showScrollToBottom && reversedRows.length > 0 && (
-                <SpringPressable
-                  onPress={() => {
-                    triggerHaptic('selection');
-                    handleScrollToBottomPress();
-                  }}
-                  scaleTo={0.9}
-                  haptic={false}
-                  accessibilityRole="button"
-                  accessibilityLabel="Scroll to newest messages"
-                  style={styles.scrollBottomFabWrap}
-                >
-                  <View
-                    style={[
-                      styles.scrollBottomFab,
-                      {
-                        backgroundColor: theme.surfaceRaised,
-                        boxShadow: theme.shadowLevel1,
-                      },
-                    ]}
-                  >
-                    <ChevronDown size={21} color={theme.baseContent} strokeWidth={2.3} />
-                  </View>
-                  {scrolledUnreadCount > 0 && (
-                    <View style={[styles.scrollBottomBadge, { backgroundColor: theme.primary }]}>
-                      <Text style={[styles.scrollBottomBadgeText, { color: theme.primaryContent }]}>
-                        {scrolledUnreadCount > 99 ? '99+' : scrolledUnreadCount}
-                      </Text>
-                    </View>
-                  )}
-                </SpringPressable>
-              )}
-            </View>
-
-            {/* Bottom Liquid Glass Input Field */}
-            <MessageInput />
-          </KeyboardAvoidingView>
-        </SafeAreaView>
-      </BlurTargetView>
-
-      <MessageActionModal
-        visible={Boolean(actionTarget)}
-        message={actionTarget?.message || null}
-        isSender={Boolean(actionTarget?.isSender)}
-        peerId={id ? String(id) : ''}
-        anchor={actionTarget?.anchor || null}
-        blurTarget={chatBlurTargetRef}
-        onClose={() => setActionTarget(null)}
-      />
-
-      <Modal
-        visible={menuVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMenuVisible(false)}
-      >
-        <Pressable style={styles.menuOverlay} onPress={() => setMenuVisible(false)}>
-          <Pressable onPress={() => {}}>
-            <LiquidGlassView
-              blurTarget={chatBlurTargetRef}
-              strong
-              borderRadius={26}
-              contentStyle={styles.menuSheet}
-              tintOverlayColor={theme.glassStrongBg}
-            >
+      {menuVisible ? (
+        <Modal
+          visible={true}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setMenuVisible(false)}
+        >
+          <Pressable style={styles.menuOverlay} onPress={() => setMenuVisible(false)}>
+            <Pressable onPress={() => {}}>
+              <LiquidGlassView
+                blurTarget={Platform.OS === 'android' ? undefined : chatBlurTargetRef}
+                strong
+                borderRadius={26}
+                contentStyle={styles.menuSheet}
+                tintOverlayColor={theme.glassStrongBg}
+              >
             <View style={styles.menuSectionHeader}>
               <Clock size={16} color={theme.primary} />
               <Text style={[styles.menuSectionTitle, { color: theme.baseContent }]}>
@@ -941,18 +967,20 @@ export default function ChatConversationScreen() {
               </Text>
             </TouchableOpacity>
             </LiquidGlassView>
+            </Pressable>
           </Pressable>
-        </Pressable>
-      </Modal>
+        </Modal>
+      ) : null}
 
       {/* Set PIN Modal for Hide Chat */}
-      <Modal
-        visible={pinModalVisible}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setPinModalVisible(false)}
-      >
+      {pinModalVisible ? (
+        <Modal
+          visible={true}
+          transparent
+          animationType="fade"
+          statusBarTranslucent
+          onRequestClose={() => setPinModalVisible(false)}
+        >
         <KeyboardAvoidingView
           style={styles.pinModalRoot}
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -1044,6 +1072,7 @@ export default function ChatConversationScreen() {
           </Pressable>
         </KeyboardAvoidingView>
       </Modal>
+      ) : null}
     </View>
   );
 }

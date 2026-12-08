@@ -64,7 +64,6 @@ const LiquidTabBar = React.memo(function LiquidTabBar({
   const activeBlurTarget = useTabBlurTarget(activeRouteName);
 
   const translateX = useRef(new Animated.Value(0)).current;
-  const stretchX = useRef(new Animated.Value(1)).current;
 
   const horizontalPad = 6;
   const tabCount = state.routes.length;
@@ -75,29 +74,13 @@ const LiquidTabBar = React.memo(function LiquidTabBar({
 
   useEffect(() => {
     if (tabWidth <= 0) return;
-    Animated.parallel([
-      Animated.spring(translateX, {
-        toValue: state.index * tabWidth,
-        tension: 280,
-        friction: 24,
-        useNativeDriver: true,
-      }),
-      Animated.sequence([
-        Animated.timing(stretchX, {
-          toValue: 1.05,
-          duration: 70,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.spring(stretchX, {
-          toValue: 1,
-          tension: 300,
-          friction: 20,
-          useNativeDriver: true,
-        }),
-      ]),
-    ]).start();
-  }, [state.index, tabWidth, translateX, stretchX]);
+    Animated.timing(translateX, {
+      toValue: state.index * tabWidth,
+      duration: 120,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [state.index, tabWidth, translateX]);
 
   const handleLayout = (e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
@@ -121,8 +104,8 @@ const LiquidTabBar = React.memo(function LiquidTabBar({
         style={styles.dockShadowWrap}
       >
         <LiquidGlassView
-          blurTarget={activeBlurTarget}
-          intensity={Platform.OS === 'ios' ? 58 : 28}
+          blurTarget={Platform.OS === 'android' ? undefined : activeBlurTarget}
+          intensity={Platform.OS === 'ios' ? 58 : 0}
           strong
           borderRadius={30}
           isInteractive
@@ -138,7 +121,9 @@ const LiquidTabBar = React.memo(function LiquidTabBar({
                   width: tabWidth,
                   backgroundColor: theme.surfaceRaised,
                   boxShadow: theme.shadowLevel1,
-                  transform: [{ translateX }, { scaleX: stretchX }],
+                  borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
+                  borderColor: theme.hairline,
+                  transform: [{ translateX }],
                 },
               ]}
             />
@@ -296,6 +281,7 @@ export default function TabsLayout() {
         screenOptions={{
           headerShown: false,
           tabBarHideOnKeyboard: true,
+          freezeOnBlur: true,
         }}
         tabBar={renderTabBar}
       >

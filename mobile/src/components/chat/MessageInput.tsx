@@ -546,7 +546,11 @@ export const MessageInput: React.FC = React.memo(() => {
   const canSend = Boolean(text.trim() || imagePreview);
   const hasTypedText = text.trim().length > 0;
   const firstName = selectedUser?.fullName?.split(' ')[0];
-  const cardBg = theme.glassStrongBg;
+  const cardBg = Platform.OS === 'android'
+    ? theme.isDark
+      ? theme.surfaceRaised
+      : '#FFFFFF'
+    : theme.glassStrongBg;
   const cardBorder = theme.glassBorder;
   const disabledSendBg = theme.subtleSurface;
   const dynamicBottomPadding = isKeyboardVisible ? 6 : Math.max(insets.bottom + 6, 10);
@@ -626,7 +630,11 @@ export const MessageInput: React.FC = React.memo(() => {
           <LiquidGlassView
             strong
             borderRadius={26}
-            style={styles.composerPill}
+            showHighlight={!theme.isDark}
+            style={[
+              styles.composerPill,
+              Platform.OS === 'android' && theme.isDark ? { elevation: 1 } : null,
+            ]}
             tintOverlayColor={cardBg}
           >
             {editingMessage && (

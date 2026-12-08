@@ -77,26 +77,26 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
     Animated.parallel([
       Animated.timing(backdropOpacity, {
         toValue: 1,
-        duration: 115,
+        duration: 95,
         easing: Easing.out(Easing.quad),
         useNativeDriver: true,
       }),
-      Animated.spring(bubbleScale, {
+      Animated.timing(bubbleScale, {
         toValue: 1,
-        tension: 360,
-        friction: 22,
+        duration: 110,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
-      Animated.spring(menuScale, {
+      Animated.timing(menuScale, {
         toValue: 1,
-        tension: 380,
-        friction: 21,
+        duration: 115,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
-      Animated.spring(menuTranslateY, {
+      Animated.timing(menuTranslateY, {
         toValue: 0,
-        tension: 360,
-        friction: 22,
+        duration: 115,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
     ]).start();
@@ -237,23 +237,27 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
       onRequestClose={onClose}
     >
       <View style={styles.root}>
-        {/* Real GPU Blur + Rich Scrim so surrounding chat bubbles melt softly out of focus */}
+        {/* Backdrop scrim (real GPU blur on iOS; zero-jank translucent scrim on Android) */}
         <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
-          <BlurView
-            intensity={Platform.OS === 'android' ? 32 : 34}
-            blurReductionFactor={6}
-            tint={theme.isDark ? 'dark' : 'default'}
-            blurMethod={blurTarget ? 'dimezisBlurView' : 'none'}
-            blurTarget={blurTarget}
-            style={styles.backdrop}
-          />
+          {Platform.OS === 'ios' ? (
+            <BlurView
+              intensity={34}
+              tint={theme.isDark ? 'dark' : 'default'}
+              style={styles.backdrop}
+            />
+          ) : null}
           <View
             style={[
               styles.backdrop,
               {
-                backgroundColor: theme.isDark
-                  ? 'rgba(6, 9, 14, 0.56)'
-                  : 'rgba(12, 18, 28, 0.42)',
+                backgroundColor:
+                  Platform.OS === 'android'
+                    ? theme.isDark
+                      ? 'rgba(6, 9, 14, 0.72)'
+                      : 'rgba(12, 18, 28, 0.54)'
+                    : theme.isDark
+                      ? 'rgba(6, 9, 14, 0.56)'
+                      : 'rgba(12, 18, 28, 0.42)',
               },
             ]}
           />
@@ -297,6 +301,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
                     styles.bubble,
                     isSender ? styles.senderBubble : styles.receiverBubble,
                     { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
+                    isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
                   ]}
                 >
                   <View style={styles.mediaTagRow}>
@@ -313,6 +318,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
                   styles.bubble,
                   isSender ? styles.senderBubble : styles.receiverBubble,
                   { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
+                  isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
                 ]}
               >
                 <View style={styles.mediaTagRow}>
@@ -331,6 +337,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
                   styles.bubble,
                   isSender ? styles.senderBubble : styles.receiverBubble,
                   { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
+                  isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
                 ]}
               >
                 {Boolean(message.image) && (

@@ -218,6 +218,7 @@ export const VoiceMessageBubble = React.memo<VoiceMessageBubbleProps>(({
         styles.bubble,
         isSender ? styles.senderBubble : styles.receiverBubble,
         { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
+        isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
       ]}
     >
       {replyTo && (

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Chatter",
     "slug": "chatter",
-    "version": "2.0.0",
+    "version": "2.5.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "chatter",
@@ -18,7 +18,7 @@
     },
     "android": {
       "package": "com.kavindu.chatter",
-      "versionCode": 20,
+      "versionCode": 21,
       "googleServicesFile": "./google-services.json",
       "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "resize",

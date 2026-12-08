@@ -1,4 +1,6 @@
-import { ColorSchemeName } from 'react-native';
+import { ColorSchemeName, Platform, StyleSheet, type ViewStyle } from 'react-native';
+
+const IS_ANDROID = Platform.OS === 'android';
 
 export interface ThemeColors {
   name: string;
@@ -27,11 +29,13 @@ export interface ThemeColors {
   cardSurface: string; // --bg: grouped section / secondary card fill
   surfaceRaised: string; // --bg-light: Level 1 elevated cards, pills, controls
   subtleSurface: string; // recessed tonal search / segmented well
-  shadowLevel1: string; // --shadow-s: inset top highlight + tight dual drop shadow
+  shadowLevel1?: string; // iOS subtle depth shadow (disabled on Android to avoid costly multi-layer BlurMaskFilter lag)
   bubbleOutgoing: string; // sent message fill
   bubbleOutgoingText: string;
   bubbleIncoming: string; // received message fill
   bubbleIncomingText: string;
+  bubbleOutgoingGlass: ViewStyle; // zero-lag 1px glassy specular bevel for any outgoing color
+  bubbleIncomingGlass: ViewStyle; // zero-lag 1px glassy specular bevel for any incoming surface
   readReceipt: string; // blue read tick on neutral canvas / chat list / sticker pill
   readReceiptBubble: string; // high-contrast dark/blue read tick inside outgoing bubbles
   ink: string; // high-contrast monochrome pill CTA
@@ -53,6 +57,8 @@ type BaseThemeInput = Omit<
   | 'bubbleOutgoingText'
   | 'bubbleIncoming'
   | 'bubbleIncomingText'
+  | 'bubbleOutgoingGlass'
+  | 'bubbleIncomingGlass'
   | 'readReceipt'
   | 'readReceiptBubble'
   | 'ink'
@@ -85,23 +91,62 @@ function buildTheme(t: BaseThemeInput): ThemeColors {
   const dark = t.isDark;
   return {
     ...t,
-    glassBg: t.glassBg ?? (dark ? 'rgba(18, 21, 27, 0.72)' : 'rgba(255, 255, 255, 0.74)'),
-    glassStrongBg: t.glassStrongBg ?? (dark ? 'rgba(22, 26, 34, 0.84)' : 'rgba(250, 251, 253, 0.86)'),
-    glassBorder: t.glassBorder ?? (dark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.78)'),
+    glassBg:
+      t.glassBg ??
+      (IS_ANDROID
+        ? dark
+          ? 'rgba(18, 21, 27, 0.93)'
+          : 'rgba(255, 255, 255, 0.94)'
+        : dark
+          ? 'rgba(18, 21, 27, 0.72)'
+          : 'rgba(255, 255, 255, 0.74)'),
+    glassStrongBg:
+      t.glassStrongBg ??
+      (IS_ANDROID
+        ? dark
+          ? 'rgba(22, 26, 34, 0.97)'
+          : 'rgba(250, 251, 253, 0.97)'
+        : dark
+          ? 'rgba(22, 26, 34, 0.84)'
+          : 'rgba(250, 251, 253, 0.86)'),
+    glassBorder: t.glassBorder ?? (dark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(15, 23, 42, 0.085)'),
     glassHighlight: t.glassHighlight ?? (dark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(255, 255, 255, 0.92)'),
-    hairline: t.hairline ?? (dark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(15, 23, 42, 0.07)'),
+    hairline: t.hairline ?? (dark ? 'rgba(255, 255, 255, 0.075)' : 'rgba(15, 23, 42, 0.075)'),
     cardSurface: t.cardSurface ?? t.base200,
     surfaceRaised: t.surfaceRaised ?? t.base300,
     subtleSurface: t.subtleSurface ?? t.base200,
-    shadowLevel1:
-      t.shadowLevel1 ??
-      (dark
-        ? 'inset 0 1px 2px #ffffff30, 0 1px 2px #00000040, 0 2px 4px #00000020'
-        : 'inset 0 1px 2px #ffffffE6, 0 1px 2px #00000020, 0 2px 4px #00000010'),
+    shadowLevel1: IS_ANDROID
+      ? undefined
+      : (t.shadowLevel1 ??
+        (dark
+          ? 'inset 0 1px 2px #ffffff30, 0 1px 2px #00000040, 0 2px 4px #00000020'
+          : 'inset 0 1px 2px #ffffffE6, 0 1px 2px #00000020, 0 2px 4px #00000010')),
     bubbleOutgoing: t.bubbleOutgoing ?? t.primary,
     bubbleOutgoingText: t.bubbleOutgoingText ?? t.primaryContent,
     bubbleIncoming: t.bubbleIncoming ?? (dark ? t.surfaceRaised ?? t.base300 : '#FFFFFF'),
     bubbleIncomingText: t.bubbleIncomingText ?? t.baseContent,
+    bubbleOutgoingGlass: dark
+      ? {
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: 'rgba(255, 255, 255, 0.12)',
+          boxShadow: 'inset 0 1px 1.5px rgba(255, 255, 255, 0.18)',
+        }
+      : {
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: 'rgba(255, 255, 255, 0.22)',
+          boxShadow: 'inset 0 1px 2px rgba(255, 255, 255, 0.36)',
+        },
+    bubbleIncomingGlass: dark
+      ? {
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: 'rgba(255, 255, 255, 0.055)',
+          boxShadow: 'inset 0 1px 1.5px rgba(255, 255, 255, 0.075)',
+        }
+      : {
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: 'rgba(15, 23, 42, 0.045)',
+          boxShadow: 'inset 0 1px 2px rgba(255, 255, 255, 0.90), 0 1px 3px rgba(15, 23, 42, 0.06)',
+        },
     readReceipt: t.readReceipt ?? (dark ? '#38BDF8' : '#007AFF'),
     readReceiptBubble: t.readReceiptBubble ?? '#091426',
     ink: t.ink ?? (dark ? '#F1F2F4' : '#111318'),

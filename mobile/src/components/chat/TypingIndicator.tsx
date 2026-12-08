@@ -5,6 +5,7 @@ import { useThemeStore } from '../../store/useThemeStore';
 
 interface TypingIndicatorProps {
   visible: boolean;
+  instantHide?: boolean;
   activity?: 'typing' | 'recording' | null;
   avatarUri?: string | null;
 }
@@ -12,7 +13,7 @@ interface TypingIndicatorProps {
 const DOT_DELAYS = [0, 150, 300];
 
 export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
-  ({ visible, activity = 'typing', avatarUri }) => {
+  ({ visible, instantHide = false, activity = 'typing', avatarUri }) => {
     const theme = useThemeStore((s) => s.theme);
     const [shouldRender, setShouldRender] = useState(visible);
 
@@ -75,31 +76,43 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
         };
       }
 
-      // Smooth WhatsApp-style fade & scale out instead of abrupt snap disappear
+      // When hidden because the peer's incoming message just arrived, unmount immediately at 0ms
+      // so the incoming bubble blooms seamlessly into the exact same slot with ZERO vertical jump!
+      if (instantHide) {
+        containerOpacity.setValue(0);
+        containerScale.setValue(0.92);
+        containerTranslateY.setValue(6);
+        setShouldRender(false);
+        return;
+      }
+
+      // Smooth fade & scale out when peer simply stopped typing without sending
       Animated.parallel([
         Animated.timing(containerOpacity, {
           toValue: 0,
-          duration: 130,
+          duration: 120,
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.timing(containerScale, {
           toValue: 0.92,
-          duration: 130,
+          duration: 120,
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.timing(containerTranslateY, {
           toValue: 6,
-          duration: 130,
+          duration: 120,
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
       ]).start(({ finished }) => {
         if (finished) setShouldRender(false);
       });
-    }, [visible, containerOpacity, containerScale, containerTranslateY, dotAnims]);
+    }, [visible, instantHide, containerOpacity, containerScale, containerTranslateY, dotAnims]);
 
+    // Synchronous instant hide on the exact render frame an incoming message replaces typing!
+    if (!visible && instantHide) return null;
     if (!shouldRender) return null;
 
     const isRecording = activity === 'recording';
@@ -119,6 +132,7 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
             styles.bubble,
             isRecording && styles.recordingBubble,
             { backgroundColor: theme.bubbleIncoming, boxShadow: theme.shadowLevel1 },
+            theme.bubbleIncomingGlass,
           ]}
         >
           {isRecording ? (

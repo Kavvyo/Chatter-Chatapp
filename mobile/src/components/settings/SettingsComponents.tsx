@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  Platform,
   View,
   Text,
   ScrollView,
@@ -31,26 +32,35 @@ export const SettingsScreenShell: React.FC<SettingsScreenShellProps> = React.mem
   const insets = useSafeAreaInsets();
   const scrollTargetRef = useRef<React.ComponentRef<typeof View> | null>(null);
 
+  const scrollContent = (
+    <ScrollView
+      contentContainerStyle={[
+        styles.scrollContent,
+        {
+          paddingTop: insets.top + 76,
+          paddingBottom: Math.max(insets.bottom, 16) + 28,
+        },
+      ]}
+      showsVerticalScrollIndicator={false}
+      removeClippedSubviews={Platform.OS === 'android'}
+    >
+      {children}
+    </ScrollView>
+  );
+
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['left', 'right']}>
-      <BlurTargetView ref={scrollTargetRef} style={styles.container}>
-        <ScrollView
-          contentContainerStyle={[
-            styles.scrollContent,
-            {
-              paddingTop: insets.top + 76,
-              paddingBottom: Math.max(insets.bottom, 16) + 28,
-            },
-          ]}
-          showsVerticalScrollIndicator={false}
-        >
-          {children}
-        </ScrollView>
-      </BlurTargetView>
+      {Platform.OS === 'android' ? (
+        <View style={styles.container}>{scrollContent}</View>
+      ) : (
+        <BlurTargetView ref={scrollTargetRef} style={styles.container}>
+          {scrollContent}
+        </BlurTargetView>
+      )}
 
       {/* Floating Frosted Top Header sitting cleanly below Android/iOS status bar */}
       <LiquidGlassView
-        blurTarget={scrollTargetRef}
+        blurTarget={Platform.OS === 'android' ? undefined : scrollTargetRef}
         strong
         borderRadius={0}
         showHighlight={false}
@@ -72,6 +82,8 @@ export const SettingsScreenShell: React.FC<SettingsScreenShellProps> = React.mem
             {
               backgroundColor: theme.surfaceRaised,
               boxShadow: theme.shadowLevel1,
+              borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
+              borderColor: theme.hairline,
             },
           ]}
         >
@@ -112,6 +124,8 @@ export const SettingsSection: React.FC<SettingsSectionProps> = React.memo(({ lab
         {
           backgroundColor: theme.cardSurface,
           boxShadow: theme.shadowLevel1,
+          borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
+          borderColor: theme.hairline,
         },
       ]}
     >

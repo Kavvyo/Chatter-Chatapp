@@ -310,6 +310,18 @@ export function getReplyPreviewMeta(replyTo: ReplyToSnapshot): {
 }
 
 const SWIPE_TRIGGER_PX = 42;
+const ANIMATED_MSG_KEYS = new Set<string>();
+
+function claimMessageEntryAnimation(key: string, clientCreatedAt?: number): boolean {
+  if (!clientCreatedAt || Date.now() - clientCreatedAt >= 6_000) return false;
+  if (ANIMATED_MSG_KEYS.has(key)) return false;
+  ANIMATED_MSG_KEYS.add(key);
+  if (ANIMATED_MSG_KEYS.size > 120) {
+    const oldest = ANIMATED_MSG_KEYS.values().next().value;
+    if (oldest) ANIMATED_MSG_KEYS.delete(oldest);
+  }
+  return true;
+}
 
 export const MessageBubble = React.memo<MessageBubbleProps>(
   ({
@@ -361,27 +373,53 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       }
     };
 
-    // Animate only newly sent/received live messages on mount (skip cached/historical ones)
+    // Animate each live sent/received message EXACTLY ONCE with a single phase-locked
+    // native UI-thread progress driver so opacity, glide, and bloom move as one liquid curve.
+    const stableMsgKey = message.localId || message._id;
     const shouldAnimateOnMount = useRef(
-      Boolean(message.clientCreatedAt && Date.now() - message.clientCreatedAt < 10_000)
+      claimMessageEntryAnimation(stableMsgKey, message.clientCreatedAt)
+    ).current;
+    const [enterFinished, setEnterFinished] = useState(!shouldAnimateOnMount);
+    const enterProgress = useRef(
+      shouldAnimateOnMount ? new Animated.Value(0) : null
     ).current;
 
-    const opacity = useRef(shouldAnimateOnMount ? new Animated.Value(0.72) : null).current;
-    const translateY = useRef(
-      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 8 : 10) : null
-    ).current;
-    const translateX = useRef(
-      shouldAnimateOnMount ? new Animated.Value(!message.isSticker ? (isSender ? 6 : -6) : 0) : null
-    ).current;
-    const scale = useRef(
-      shouldAnimateOnMount ? new Animated.Value(message.isSticker ? 0.84 : 0.95) : null
-    ).current;
+    const enterStyle = useMemo(() => {
+      if (!shouldAnimateOnMount || enterFinished || !enterProgress) return null;
+      const startY = message.isSticker ? 12 : isSender ? 16 : 8;
+      const startX = message.isSticker ? 0 : isSender ? 6 : -6;
+      const startScale = message.isSticker ? 0.84 : 0.92;
+      return {
+        opacity: enterProgress.interpolate({
+          inputRange: [0, 0.3, 1],
+          outputRange: [0, 1, 1],
+          extrapolate: 'clamp',
+        }),
+        transform: [
+          {
+            translateY: enterProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [startY, 0],
+            }),
+          },
+          {
+            translateX: enterProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [startX, 0],
+            }),
+          },
+          {
+            scale: enterProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [startScale, 1],
+            }),
+          },
+        ],
+      };
+    }, [shouldAnimateOnMount, enterFinished, enterProgress, isSender, message.isSticker]);
 
     // Bidirectional swipe-to-reply animation + lazy highlight flash
     const swipeX = useRef(new Animated.Value(0)).current;
-    const combinedTranslateX = useRef(
-      translateX ? Animated.add(translateX, swipeX) : swipeX
-    ).current;
     const swipeTriggeredRef = useRef(false);
     const highlightAnim = useRef<Animated.Value | null>(null);
     if (isHighlighted && !highlightAnim.current) {
@@ -450,11 +488,10 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         onPanResponderRelease: () => {
           const shouldFire = swipeTriggeredRef.current;
           swipeTriggeredRef.current = false;
-          Animated.spring(swipeX, {
+          Animated.timing(swipeX, {
             toValue: 0,
-            damping: 20,
-            stiffness: 300,
-            mass: 0.7,
+            duration: 110,
+            easing: Easing.out(Easing.cubic),
             useNativeDriver: true,
           }).start(() => setIsSwiping(false));
           if (shouldFire && onReplyRef.current) {
@@ -463,11 +500,10 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         },
         onPanResponderTerminate: () => {
           swipeTriggeredRef.current = false;
-          Animated.spring(swipeX, {
+          Animated.timing(swipeX, {
             toValue: 0,
-            damping: 20,
-            stiffness: 300,
-            mass: 0.7,
+            duration: 110,
+            easing: Easing.out(Easing.cubic),
             useNativeDriver: true,
           }).start(() => setIsSwiping(false));
         },
@@ -514,35 +550,19 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     const formattedTime = useMemo(() => formatTime(message.createdAt), [message.createdAt]);
 
     useEffect(() => {
-      if (!shouldAnimateOnMount || !opacity || !translateY || !translateX || !scale) return;
-
-      Animated.parallel([
-        Animated.timing(opacity, {
-          toValue: 1,
-          duration: 95,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.spring(translateY, {
-          toValue: 0,
-          tension: 340,
-          friction: 22,
-          useNativeDriver: true,
-        }),
-        Animated.spring(translateX, {
-          toValue: 0,
-          tension: 340,
-          friction: 22,
-          useNativeDriver: true,
-        }),
-        Animated.spring(scale, {
-          toValue: 1,
-          tension: 360,
-          friction: 20,
-          useNativeDriver: true,
-        }),
-      ]).start();
-    }, [shouldAnimateOnMount, opacity, translateY, translateX, scale]);
+      if (!shouldAnimateOnMount || !enterProgress) return;
+      const anim = Animated.spring(enterProgress, {
+        toValue: 1,
+        stiffness: 320,
+        damping: 28,
+        mass: 0.65,
+        useNativeDriver: true,
+      });
+      anim.start(({ finished }) => {
+        if (finished) setEnterFinished(true);
+      });
+      return () => anim.stop();
+    }, [shouldAnimateOnMount, enterProgress]);
 
     const resolvedStickerUri = useMemo(
       () =>
@@ -683,11 +703,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             styles.row,
             rowSpacingStyle,
             isSender ? styles.senderRow : styles.receiverRow,
-            shouldAnimateOnMount && opacity && translateY && scale
-              ? {
-                opacity,
-                transform: [{ translateY }, { translateX: combinedTranslateX }, { scale }],
-              }
+            enterStyle
+              ? enterStyle
               : isSwiping
                 ? { transform: [{ translateX: swipeX }] }
                 : undefined,
@@ -896,10 +913,15 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                     styles.callLogBubble,
                     { boxShadow: theme.shadowLevel1 },
                     isSender
-                      ? [styles.senderBubble, { backgroundColor: theme.bubbleOutgoing }]
+                      ? [
+                        styles.senderBubble,
+                        { backgroundColor: theme.bubbleOutgoing },
+                        theme.bubbleOutgoingGlass,
+                      ]
                       : [
                         styles.receiverBubble,
                         { backgroundColor: theme.bubbleIncoming },
+                        theme.bubbleIncomingGlass,
                       ],
                     groupedCornerStyle,
                   ]}
@@ -945,10 +967,15 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                 styles.bubble,
                 { boxShadow: theme.shadowLevel1 },
                 isSender
-                  ? [styles.senderBubble, { backgroundColor: theme.bubbleOutgoing }]
+                  ? [
+                    styles.senderBubble,
+                    { backgroundColor: theme.bubbleOutgoing },
+                    theme.bubbleOutgoingGlass,
+                  ]
                   : [
                     styles.receiverBubble,
                     { backgroundColor: theme.bubbleIncoming },
+                    theme.bubbleIncomingGlass,
                   ],
                 groupedCornerStyle,
               ]}

@@ -29,15 +29,13 @@ export const useThemeStore = create<ThemeState>((set, get) => {
 
     setTheme: async (themeName: string) => {
       const validName = themeName === 'auto' || THEMES[themeName] ? themeName : DEFAULT_THEME;
+      if (get().themeName === validName) return;
       const selected = resolveTheme(validName, getSystemScheme());
-      if (!isNodeSSR) {
-        try {
-          await AsyncStorage.setItem('chat-theme', validName);
-        } catch {
-          // ignore storage errors
-        }
-      }
+      // Update UI immediately at 0ms — persist to AsyncStorage asynchronously in background!
       set({ themeName: validName, theme: selected });
+      if (!isNodeSSR) {
+        AsyncStorage.setItem('chat-theme', validName).catch(() => {});
+      }
     },
 
     loadTheme: async () => {

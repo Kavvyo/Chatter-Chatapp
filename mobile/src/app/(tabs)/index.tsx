@@ -14,6 +14,9 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurTargetView } from 'expo-blur';
+
+const TabBlurContainer: React.ComponentType<any> =
+  Platform.OS === 'android' ? View : BlurTargetView;
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   AlertCircle,
@@ -183,13 +186,14 @@ const ConversationRow = React.memo(function ConversationRow({
   const handleHold = useCallback(() => onLongPress(user), [onLongPress, user]);
 
   return (
-    <SpringPressable
+    <Pressable
       onPress={handlePress}
       onLongPress={handleHold}
       delayLongPress={380}
-      scaleTo={0.985}
-      haptic={false}
-      style={[styles.chatItemWrap, { backgroundColor: theme.base100 }]}
+      style={({ pressed }) => [
+        styles.chatItemWrap,
+        { backgroundColor: theme.base100, opacity: pressed ? 0.72 : 1 },
+      ]}
     >
       <View style={styles.chatItem}>
         <Avatar
@@ -298,7 +302,7 @@ const ConversationRow = React.memo(function ConversationRow({
         </View>
       </View>
       <View style={[styles.rowHairline, { backgroundColor: theme.hairline }]} />
-    </SpringPressable>
+    </Pressable>
   );
 });
 
@@ -653,7 +657,7 @@ export default function ChatsTab() {
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.base100 }]} edges={['top', 'left', 'right']}>
-      <BlurTargetView ref={tabBlurTarget} style={styles.container}>
+      <TabBlurContainer ref={Platform.OS === 'android' ? undefined : tabBlurTarget} style={styles.container}>
         {/* Top Editorial Header with Inline Compose Glass Pill */}
         <View style={styles.header}>
           <View style={styles.headerTitleGroup}>
@@ -792,7 +796,7 @@ export default function ChatsTab() {
             }
           />
         )}
-      </BlurTargetView>
+      </TabBlurContainer>
 
       {/* New Chat Friend Picker Modal */}
       <Modal

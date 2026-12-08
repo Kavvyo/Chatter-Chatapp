@@ -10,6 +10,9 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurTargetView } from 'expo-blur';
+
+const TabBlurContainer: React.ComponentType<any> =
+  Platform.OS === 'android' ? View : BlurTargetView;
 import { useRouter } from 'expo-router';
 import {
   ChevronRight,
@@ -102,7 +105,7 @@ export default function SettingsTab() {
       style={[styles.container, { backgroundColor: theme.base100 }]}
       edges={['top', 'left', 'right']}
     >
-      <BlurTargetView ref={tabBlurTarget} style={styles.container}>
+      <TabBlurContainer ref={Platform.OS === 'android' ? undefined : tabBlurTarget} style={styles.container}>
         <ScrollView
           contentContainerStyle={[
             styles.scrollContent,
@@ -254,7 +257,7 @@ export default function SettingsTab() {
             Chatter {installedInfo?.versionName ? `v${installedInfo.versionName}` : ''}
           </Text>
         </ScrollView>
-      </BlurTargetView>
+      </TabBlurContainer>
     </SafeAreaView>
   );
 }
