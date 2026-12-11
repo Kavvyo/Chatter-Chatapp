@@ -402,6 +402,26 @@ module.exports = function withCallSupport(config) {
       ].join('\n');
       contents = `${contents.trimEnd()}\n${resolutionBlock}`;
     }
+    if (!contents.includes('CMAKE_OBJECT_PATH_MAX')) {
+      contents = contents.replace(
+        /(defaultConfig\s*\{)/,
+        `$1\n        if (System.getProperty("os.name").toLowerCase().contains("windows")) {\n            externalNativeBuild {\n                cmake {\n                    arguments "-DCMAKE_OBJECT_PATH_MAX=230"\n                }\n            }\n        }`
+      );
+      contents = contents.replace(
+        /(android\s*\{)/,
+        `$1\n    if (System.getProperty("os.name").toLowerCase().contains("windows")) {\n        externalNativeBuild {\n            cmake {\n                buildStagingDirectory new File(rootDir.toPath().root.toString(), ".c")\n            }\n        }\n    }`
+      );
+    }
+    if (!contents.includes('keystore.properties')) {
+      contents = contents.replace(
+        /(signingConfigs\s*\{\s*\n\s*debug\s*\{[\s\S]*?\n\s*\})/,
+        `$1\n        release {\n            def ksPropsFile = new File(rootDir.parentFile, "keystore.properties")\n            if (ksPropsFile.exists()) {\n                def ksProps = new Properties()\n                ksPropsFile.withInputStream { ksProps.load(it) }\n                storeFile new File(rootDir.parentFile, ksProps.getProperty("storeFile"))\n                storePassword ksProps.getProperty("storePassword")\n                keyAlias ksProps.getProperty("keyAlias")\n                keyPassword ksProps.getProperty("keyPassword")\n            }\n        }`
+      );
+      contents = contents.replace(
+        /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig signingConfigs\.debug/,
+        `$1def ksPropsFile = new File(rootDir.parentFile, "keystore.properties")\n            signingConfig ksPropsFile.exists() ? signingConfigs.release : signingConfigs.debug`
+      );
+    }
     cfg.modResults.contents = contents;
     return cfg;
   });

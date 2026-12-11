@@ -45,6 +45,7 @@ example
 # generated native folders
 /ios
 /android
+modules/*/android/build/
 
 # Firebase / Google Services keys & configs
 google-services.json
