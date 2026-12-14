@@ -4,6 +4,7 @@ import {
   BackHandler,
   Dimensions,
   Easing,
+  Keyboard,
   LayoutChangeEvent,
   Platform,
   Pressable,
@@ -267,6 +268,7 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
 
     useEffect(() => {
       if (!visible || !message) return;
+      Keyboard.dismiss();
       backdropOpacity.setValue(0);
       bubbleScale.setValue(0.94);
       menuScale.setValue(0.86);

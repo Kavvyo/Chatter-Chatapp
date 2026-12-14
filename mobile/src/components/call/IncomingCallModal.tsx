@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
+import { Animated, Easing, Keyboard, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Phone, PhoneOff, Video } from 'lucide-react-native';
@@ -23,6 +23,7 @@ export const IncomingCallModal = React.memo(function IncomingCallModal() {
 
   useEffect(() => {
     if (!visible) return;
+    Keyboard.dismiss();
     ringAnim.setValue(0);
     const loop = Animated.loop(
       Animated.sequence([

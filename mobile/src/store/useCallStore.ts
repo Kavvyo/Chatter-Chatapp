@@ -1,4 +1,4 @@
-import { AppState, Linking, Platform } from 'react-native';
+import { AppState, Keyboard, Linking, Platform } from 'react-native';
 import { create } from 'zustand';
 import { Socket } from 'socket.io-client';
 import { useAuthStore } from './useAuthStore';
@@ -510,6 +510,7 @@ export const useCallStore = create<CallState>((set, get) => ({
         }
       }
 
+      Keyboard.dismiss();
       set({
         receivingCall: true,
         preConnectCall: null,
@@ -831,6 +832,7 @@ export const useCallStore = create<CallState>((set, get) => ({
     const socket = useAuthStore.getState().socket;
 
     if (!authUser) return;
+    Keyboard.dismiss();
 
     // Never allow starting a second call while already in an active or ringing call
     const current = get();
@@ -1399,6 +1401,7 @@ export const useCallStore = create<CallState>((set, get) => ({
       warmCallPermissionCache(incomingType);
     }
 
+    Keyboard.dismiss();
     set({
       receivingCall: !autoAccept,
       // When autoAccept is true, keep preConnectCall alive until answerCall() atomically sets
@@ -1478,6 +1481,7 @@ export const useCallStore = create<CallState>((set, get) => ({
 
   answerCall: async () => {
     stopCallSounds();
+    Keyboard.dismiss();
 
     const { roomName, caller, callerName, callerAvatar, callType, preparedToken, preparedUrl, pendingSignalToken, targetUser } = get();
     if (!roomName) return;

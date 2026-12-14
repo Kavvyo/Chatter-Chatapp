@@ -9,6 +9,7 @@ import { getReciverSocketId, hasForegroundMobileSocket, io } from "../lib/socket
 import Friendship from "../models/friendships.model.js";
 import mongoose from "mongoose";
 import { checkAreFriends } from "../lib/friendshipCache.js";
+import { resolveLinkPreview } from "../lib/linkPreview.js";
 import {
     acknowledgeMessagesDelivered,
     createDurableMessage,
@@ -1383,6 +1384,20 @@ export const markMessagesAsRead = async (req, res) => {
     } catch (error) {
         console.error("Error marking messages as read:", error.message);
         res.status(500).json({ message: "Internal Server Error" });
+    }
+};
+
+export const getLinkPreview = async (req, res) => {
+    try {
+        const rawUrl = typeof req.query?.url === "string" ? req.query.url : "";
+        if (!rawUrl.trim()) {
+            return res.status(400).json({ message: "URL is required" });
+        }
+        const preview = await resolveLinkPreview(rawUrl);
+        return res.status(200).json({ preview });
+    } catch (error) {
+        console.error("Error resolving link preview:", error.message);
+        return res.status(200).json({ preview: null });
     }
 };
 

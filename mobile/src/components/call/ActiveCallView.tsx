@@ -11,6 +11,7 @@ import {
   Dimensions,
   BackHandler,
   AppState,
+  Keyboard,
   type ScaledSize,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -219,6 +220,12 @@ export const ActiveCallView = () => {
   const localVideoRef = media.localVideoRef;
   const [windowSize, setWindowSize] = useState(() => Dimensions.get('window'));
   const controlsOpacity = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    if (callActive && !isMinimized) {
+      Keyboard.dismiss();
+    }
+  }, [callActive, isMinimized]);
 
   const isVoice = callType === 'voice';
   const [isPipEnlarged, setIsPipEnlarged] = useState(false);

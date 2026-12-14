@@ -191,12 +191,14 @@ object NativeLiveKitEngine {
 
     /**
      * Synchronously primes MODE_IN_COMMUNICATION, clears any stale hardware mic mute, and
-     * binds the communication output route (Speakerphone vs Earpiece when no headset is attached)
-     * BEFORE AudioSwitchHandlerThread finishes enumerating — guaranteeing Android's Audio HAL
-     * opens AudioRecord/AudioTrack on the calibrated far-field speakerphone mic & AEC path
-     * instead of close-talk handset calibration.
+     * binds the communication output route via Android 12+ [AudioManager.setCommunicationDevice]
+     * (plus legacy [AudioManager.setSpeakerphoneOn] for pre-API 31 and OEM HAL compatibility).
+     *
+     * When [forceSpeaker] is true (explicit user tap on the Speaker button), Speakerphone is
+     * selected even if a Bluetooth/wired accessory is attached; otherwise external headsets keep
+     * priority during automatic call-start routing.
      */
-    private fun primeImmediateCommunicationRoute(useSpeaker: Boolean) {
+    private fun applyCommunicationRoute(useSpeaker: Boolean, forceSpeaker: Boolean = false) {
       try {
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
@@ -206,20 +208,38 @@ object NativeLiveKitEngine {
         if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
           am.mode = AudioManager.MODE_IN_COMMUNICATION
         }
-        if (!hasExternalHeadsetConnected(am)) {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val wantedType = if (useSpeaker) {
-              AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-            } else {
-              AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-            }
-            val targetDev = am.availableCommunicationDevices.firstOrNull { it.type == wantedType }
-            if (targetDev != null) {
-              am.setCommunicationDevice(targetDev)
-            }
+        val shouldRespectExternal = !forceSpeaker && hasExternalHeadsetConnected(am)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          val devices = am.availableCommunicationDevices
+          val targetDev = if (useSpeaker && !shouldRespectExternal) {
+            devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
           } else {
+            devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+              ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+              ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+              ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+              ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+          }
+          if (targetDev != null) {
+            am.setCommunicationDevice(targetDev)
+          }
+          @Suppress("DEPRECATION")
+          am.isSpeakerphoneOn = useSpeaker && !shouldRespectExternal
+        } else {
+          if (useSpeaker && !shouldRespectExternal) {
+            try {
+              @Suppress("DEPRECATION")
+              if (am.isBluetoothScoOn) {
+                am.isBluetoothScoOn = false
+                am.stopBluetoothSco()
+              }
+            } catch (_: Throwable) {
+            }
             @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = useSpeaker
+            am.isSpeakerphoneOn = true
+          } else if (!shouldRespectExternal) {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
           }
         }
       } catch (_: Throwable) {
@@ -330,7 +350,7 @@ object NativeLiveKitEngine {
       pausedForExternalHold = false
       explicitSpeakerOverride = useSpeaker
       routeActivatedAtMs = System.currentTimeMillis()
-      primeImmediateCommunicationRoute(useSpeaker)
+      applyCommunicationRoute(useSpeaker, forceSpeaker = false)
       applySpeakerPreference(useSpeaker)
       if (!focusListenerRegistered) {
         focusListenerRegistered = true
@@ -370,8 +390,15 @@ object NativeLiveKitEngine {
       }
     }
 
-    fun applySpeakerPreference(useSpeaker: Boolean) {
-      delegate.preferredDeviceList = if (useSpeaker) {
+    fun applySpeakerPreference(useSpeaker: Boolean, forceSpeaker: Boolean = false) {
+      delegate.preferredDeviceList = if (useSpeaker && forceSpeaker) {
+        listOf(
+          AudioDevice.Speakerphone::class.java,
+          AudioDevice.BluetoothHeadset::class.java,
+          AudioDevice.WiredHeadset::class.java,
+          AudioDevice.Earpiece::class.java,
+        )
+      } else if (useSpeaker) {
         listOf(
           AudioDevice.BluetoothHeadset::class.java,
           AudioDevice.WiredHeadset::class.java,
@@ -388,34 +415,41 @@ object NativeLiveKitEngine {
       }
     }
 
-    fun selectOutput(useSpeaker: Boolean) {
+    fun selectOutput(useSpeaker: Boolean, forceSpeaker: Boolean = false) {
       explicitSpeakerOverride = useSpeaker
-      applySpeakerPreference(useSpeaker)
-      if (!started || pausedForExternalHold) return
-      try {
-        val available = delegate.availableAudioDevices
-        if (useSpeaker) {
-          val spk = available.firstOrNull { it is AudioDevice.Speakerphone }
-          if (spk != null) {
-            delegate.selectDevice(spk)
+      applySpeakerPreference(useSpeaker, forceSpeaker = forceSpeaker)
+      if (pausedForExternalHold) return
+      if (started) {
+        try {
+          val available = delegate.availableAudioDevices
+          if (useSpeaker) {
+            val spk = available.firstOrNull { it is AudioDevice.Speakerphone }
+            if (spk != null) {
+              delegate.selectDevice(spk)
+            }
           } else {
-            primeImmediateCommunicationRoute(true)
+            // NEVER pass null to AbstractAudioSwitch.selectDevice(null) — Twilio AudioSwitch sets
+            // selectedAudioDevice = null and skips onActivate(), leaving speaker stuck ON!
+            // Explicitly select highest-priority non-speaker route: Bluetooth > Wired Headset > Earpiece.
+            val target = available.firstOrNull { it is AudioDevice.BluetoothHeadset }
+              ?: available.firstOrNull { it is AudioDevice.WiredHeadset }
+              ?: available.firstOrNull { it is AudioDevice.Earpiece }
+            if (target != null) {
+              delegate.selectDevice(target)
+            }
           }
-        } else {
-          // NEVER pass null to AbstractAudioSwitch.selectDevice(null) — Twilio AudioSwitch sets
-          // selectedAudioDevice = null and skips onActivate(), leaving speaker stuck ON!
-          // Explicitly select highest-priority non-speaker route: Bluetooth > Wired Headset > Earpiece.
-          val target = available.firstOrNull { it is AudioDevice.BluetoothHeadset }
-            ?: available.firstOrNull { it is AudioDevice.WiredHeadset }
-            ?: available.firstOrNull { it is AudioDevice.Earpiece }
-          if (target != null) {
-            delegate.selectDevice(target)
-          } else {
-            primeImmediateCommunicationRoute(false)
-          }
+        } catch (_: Throwable) {
         }
-      } catch (_: Throwable) {
       }
+      // Always enforce the route directly via AudioManager.setCommunicationDevice (Android 12+)
+      // and isSpeakerphoneOn, plus re-apply after AudioSwitchHandlerThread settles (~65ms) so
+      // an earlier setCommunicationDevice(EARPIECE) never blocks toggling Speaker ON!
+      applyCommunicationRoute(useSpeaker, forceSpeaker = forceSpeaker)
+      mainHandler.postDelayed({
+        if (allowedToRun && !pausedForExternalHold && explicitSpeakerOverride == useSpeaker) {
+          applyCommunicationRoute(useSpeaker, forceSpeaker = forceSpeaker)
+        }
+      }, 65L)
     }
   }
 
@@ -1763,7 +1797,7 @@ object NativeLiveKitEngine {
     if (!snapshot.active) return
     val nextSpeaker = !snapshot.isSpeakerOn
     updateSnapshot(snapshot.copy(isSpeakerOn = nextSpeaker))
-    audioHandler?.selectOutput(nextSpeaker)
+    audioHandler?.selectOutput(nextSpeaker, forceSpeaker = nextSpeaker)
   }
 
   /**

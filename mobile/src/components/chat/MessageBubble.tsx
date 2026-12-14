@@ -39,8 +39,11 @@ import { useThemeStore } from '../../store/useThemeStore';
 import { useStickerStore } from '../../store/useStickerStore';
 import { useToastStore } from '../../store/useToastStore';
 import { resolveLocalStickerUri } from '../../lib/stickers';
+import { extractFirstUrl } from '../../lib/links';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
 import { ChatImageViewerModal } from './ChatImageViewerModal';
+import { LinkifiedText } from './LinkifiedText';
+import { LinkPreviewCard } from './LinkPreviewCard';
 import type { MessageAnchorRect } from './MessageActionModal';
 
 const EMOJI_CLUSTER_RE =
@@ -682,6 +685,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             ? styles.emojiMD
             : undefined;
 
+    const firstLinkUrl = useMemo(
+      () => (!message.isDeleted && message.text ? extractFirstUrl(message.text) : null),
+      [message.isDeleted, message.text]
+    );
+
+    const textLinkColor = isSender ? theme.bubbleOutgoingText : theme.primary;
+
     // WhatsApp-style inline timestamp+ticks for crisp short single-line text bubbles
     const isInlineMeta = Boolean(
       message.text &&
@@ -690,6 +700,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       !replyTo &&
       !isFailed &&
       !message.isEdited &&
+      !firstLinkUrl &&
       message.text.length <= 24 &&
       !message.text.includes('\n')
     );
@@ -1208,9 +1219,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                       },
                     ]}
                   >
-                    <Text style={[styles.imageCaptionText, { color: theme.baseContent }]}>
-                      {message.text}
-                    </Text>
+                    <LinkifiedText
+                      text={message.text!}
+                      style={[styles.imageCaptionText, { color: theme.baseContent }]}
+                      linkColor={theme.primary}
+                      onLongPress={triggerLongPress}
+                      previewOnly={previewOnly}
+                    />
                     <View style={styles.imageCaptionMetaRow}>
                       {message.isEdited && (
                         <Text style={[styles.editedLabel, { color: theme.baseContentMuted }]}>
@@ -1394,15 +1409,27 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
               ) : (
                 <>
                   {Boolean(message.text) && (
-                    <Text
+                    <LinkifiedText
+                      text={message.text!}
                       style={[
                         styles.text,
                         emojiSizeStyle,
                         { color: isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText },
                       ]}
-                    >
-                      {message.text}
-                    </Text>
+                      linkColor={textLinkColor}
+                      onLongPress={triggerLongPress}
+                      previewOnly={previewOnly}
+                    />
+                  )}
+
+                  {Boolean(firstLinkUrl) && (
+                    <LinkPreviewCard
+                      url={firstLinkUrl!}
+                      theme={theme}
+                      isSender={isSender}
+                      onLongPress={triggerLongPress}
+                      previewOnly={previewOnly}
+                    />
                   )}
 
                   {/* Timestamp & Read Receipt */}

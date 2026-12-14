@@ -23,6 +23,9 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { extractFirstUrl } from "../lib/links";
+import { LinkifiedText } from "./LinkifiedText";
+import { LinkPreviewCard } from "./LinkPreviewCard";
 import toast from "react-hot-toast";
 import { useChatStore } from "../store/useChatStore";
 import { useAuthStore } from "../store/useAuthStore";
@@ -755,9 +758,7 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
 
               {message.text?.trim() && (
                 <div className="bg-base-200/95 backdrop-blur-sm border-t border-base-content/10 px-3 py-2 text-base-content">
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                    {message.text}
-                  </p>
+                  <LinkifiedText text={message.text} isSender={false} className="text-sm leading-relaxed" />
                   <div className="flex items-center justify-end gap-1 mt-1 text-[10px] text-base-content/60">
                     {message.isEdited && <span className="italic opacity-80">edited</span>}
                     <span>{formattedTime}</span>
@@ -889,6 +890,7 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
 
             {message.text && (() => {
               const emojiCount = !message.image ? getEmojiOnlyCount(message.text) : 0;
+              const firstUrl = !message.isDeleted ? extractFirstUrl(message.text) : null;
               const sizeClass =
                 emojiCount === 1
                   ? "text-[42px] leading-[50px]"
@@ -898,9 +900,10 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
                   ? "text-[26px] leading-[34px]"
                   : "leading-relaxed";
               return (
-                <p className={`whitespace-pre-wrap break-words ${sizeClass}`}>
-                  {message.text}
-                </p>
+                <>
+                  <LinkifiedText text={message.text} isSender={isSender} className={sizeClass} />
+                  {firstUrl && <LinkPreviewCard url={firstUrl} isSender={isSender} />}
+                </>
               );
             })()}
 

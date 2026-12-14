@@ -705,6 +705,7 @@ object CallPushBridge {
       if (isNotificationsMuted(appCtx)) return
       val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+      val disguiseMissedAsNotes = shouldDisguiseCallsAsNotes(appCtx) || shouldDisguiseMessagesAsNotes(appCtx)
       val openIntent = Intent(appCtx, MainActivity::class.java).apply {
         addFlags(
           Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -712,7 +713,7 @@ object CallPushBridge {
             Intent.FLAG_ACTIVITY_CLEAR_TOP
         )
         val senderId = payload["senderId"]?.ifBlank { null } ?: payload["from"].orEmpty()
-        if (senderId.isNotEmpty() && !shouldDisguiseCallsAsNotes(appCtx)) {
+        if (senderId.isNotEmpty() && !disguiseMissedAsNotes) {
           putExtra(EXTRA_OPEN_CHAT_PEER_ID, senderId)
           putExtra("senderId", senderId)
         }
@@ -720,7 +721,7 @@ object CallPushBridge {
       val flags = PendingIntent.FLAG_UPDATE_CURRENT or
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
 
-      if (shouldDisguiseCallsAsNotes(appCtx)) {
+      if (disguiseMissedAsNotes) {
         ensureNotesUpdatesChannel(nm)
         val pendingOpen = PendingIntent.getActivity(appCtx, NOTES_CALL_NOTIFICATION_ID, openIntent, flags)
         val body = nextNotesBody(appCtx, KEY_NOTES_MISSED_INDEX, NOTES_MISSED_CALL_BODIES, 2)

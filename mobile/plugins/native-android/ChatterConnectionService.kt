@@ -96,7 +96,10 @@ class ChatterConnectionService : ConnectionService() {
           putBoolean(EXTRA_IS_VIDEO, isVideo)
           putInt(
             TelecomManager.EXTRA_INCOMING_VIDEO_STATE,
-            if (isVideo) VideoProfile.STATE_BIDIRECTIONAL else VideoProfile.STATE_AUDIO_ONLY,
+            // Always register Telecom as AUDIO_ONLY: WebRTC/LiveKit handles video in-app, whereas
+            // STATE_BIDIRECTIONAL makes OEM Telecom/IMS check carrier ViLTE and show a false
+            // "this network does not support video calls" system popup on non-ViLTE networks.
+            VideoProfile.STATE_AUDIO_ONLY,
           )
         }
         tm.addNewIncomingCall(handle, extras)
@@ -128,7 +131,9 @@ class ChatterConnectionService : ConnectionService() {
           putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, callExtras)
           putInt(
             TelecomManager.EXTRA_START_CALL_WITH_VIDEO_STATE,
-            if (isVideo) VideoProfile.STATE_BIDIRECTIONAL else VideoProfile.STATE_AUDIO_ONLY,
+            // Always register Telecom as AUDIO_ONLY so OEM Dialer/Telecom never triggers a false
+            // carrier ViLTE "network does not support video calls" system dialog.
+            VideoProfile.STATE_AUDIO_ONLY,
           )
         }
         val uri = Uri.fromParts(URI_SCHEME, Uri.encode(roomName), null)
@@ -272,7 +277,7 @@ class ChatterConnectionService : ConnectionService() {
           Connection.CAPABILITY_SUPPORT_HOLD or
           Connection.CAPABILITY_MUTE
       audioModeIsVoip = true
-      videoState = if (isVideo) VideoProfile.STATE_BIDIRECTIONAL else VideoProfile.STATE_AUDIO_ONLY
+      videoState = VideoProfile.STATE_AUDIO_ONLY
       setCallerDisplayName(peerName, TelecomManager.PRESENTATION_ALLOWED)
       setAddress(Uri.fromParts(URI_SCHEME, Uri.encode(peerName), null), TelecomManager.PRESENTATION_ALLOWED)
     }

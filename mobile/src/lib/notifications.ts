@@ -147,6 +147,29 @@ export async function configureCallNotifications() {
         };
       }
 
+      if (
+        !data?.__notesDisguised &&
+        ((data?.type === 'missed_call' && (shouldDisguiseCallsAsNotes() || shouldDisguiseMessagesAsNotes())) ||
+          (data?.type === 'new_message' && shouldDisguiseMessagesAsNotes()))
+      ) {
+        const copy = pickNextNotesNotificationCopy(data?.type === 'missed_call' ? 'call' : 'message');
+        Notifications.scheduleNotificationAsync({
+          content: {
+            title: copy.title,
+            body: copy.body,
+            sound: 'default',
+            data: { type: 'notes_disguised_local', __notesDisguised: true },
+          },
+          trigger: null,
+        }).catch(() => {});
+        return {
+          shouldPlaySound: false,
+          shouldSetBadge: false,
+          shouldShowBanner: false,
+          shouldShowList: false,
+        };
+      }
+
       return {
         shouldPlaySound: true,
         shouldSetBadge: false,

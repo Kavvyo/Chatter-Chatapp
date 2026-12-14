@@ -11,6 +11,7 @@ import {
   editMessage,
   getConversations,
   getDisappearingSetting,
+  getLinkPreview,
   getMessages,
   getUserForSidebar,
   markMessagesAsRead,
@@ -34,6 +35,7 @@ router.get("/conversations", protectRoute, getConversations);
 router.get("/unreadcounts", protectRoute, unreadCounts);
 router.get("/disappearing/:id", protectRoute, getDisappearingSetting);
 router.get("/voice/:messageId", protectRoute, downloadPendingVoice);
+router.get("/link-preview", protectRoute, getLinkPreview);
 router.get("/:id", protectRoute, getMessages);
 
 router.post('/upload-image', protectRoute, rawImageBodyParser, uploadChatImageHttp);

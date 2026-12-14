@@ -7,6 +7,7 @@ import {
   StyleSheet,
   ActivityIndicator,
   KeyboardAvoidingView,
+  Keyboard,
   Platform,
   TouchableOpacity,
   Modal,
@@ -526,6 +527,7 @@ export default function ChatConversationScreen() {
 
   const handleLongPressMessage = useCallback(
     (message: Message, isSender: boolean, anchor?: MessageAnchorRect) => {
+      Keyboard.dismiss();
       if (Platform.OS === 'android') {
         try {
           triggerHaptic('medium');
