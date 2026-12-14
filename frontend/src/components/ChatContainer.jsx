@@ -1189,8 +1189,6 @@ function ChatContainer() {
     },
     [authUser?._id, deleteLocalOrServerMessage, selectedUser?._id]
   );
-    [deleteLocalOrServerMessage, selectedUser?._id]
-  );
 
   if (!selectedUser) return null;
 
