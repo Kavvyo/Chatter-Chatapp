@@ -200,13 +200,13 @@ object CallPushBridge {
   )
 
   private val NOTES_MISSED_CALL_BODIES = arrayOf(
-    "Missed reminder in Daily Notes",
-    "1 overdue note reminder waiting",
-    "Pinned checklist alert still pending",
-    "Scheduled note reminder missed",
-    "Unchecked note alert needs review",
-    "Priority note alert timed out",
+    "1 pending reminder in Daily Notes",
+    "Pinned checklist awaiting review",
+    "Quick note sync completed",
+    "Unchecked task in Personal Notes",
     "1 reminder snoozed in Notes",
+    "Updated draft in Workspace Notes",
+    "Daily checklist ready to review",
   )
 
   @Volatile
@@ -732,9 +732,10 @@ object CallPushBridge {
           .setContentTitle("Notes")
           .setContentText(body)
           .setAutoCancel(true)
-          .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
           .setCategory(NotificationCompat.CATEGORY_REMINDER)
           .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .setDefaults(NotificationCompat.DEFAULT_ALL)
           .setContentIntent(pendingOpen)
           .build()
         nm.notify(NOTES_CALL_NOTIFICATION_ID, notif)

@@ -5,6 +5,10 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.OutcomeReceiver
+import android.telecom.CallAudioState
+import android.telecom.CallEndpoint
+import android.telecom.CallEndpointException
 import android.telecom.Connection
 import android.telecom.ConnectionRequest
 import android.telecom.ConnectionService
@@ -44,6 +48,8 @@ class ChatterConnectionService : ConnectionService() {
     private const val EXTRA_IS_VIDEO = "chatter_telecom_is_video"
 
     private val activeConnections = ConcurrentHashMap<String, ChatterConnection>()
+    private val desiredSpeakerByRoom = ConcurrentHashMap<String, Boolean>()
+    private val forceSpeakerByRoom = ConcurrentHashMap<String, Boolean>()
 
     @Volatile
     private var accountRegistered = false
@@ -84,6 +90,8 @@ class ChatterConnectionService : ConnectionService() {
       isVideo: Boolean,
     ) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || roomName.isBlank()) return
+      desiredSpeakerByRoom.putIfAbsent(roomName, isVideo)
+      forceSpeakerByRoom.putIfAbsent(roomName, false)
       if (activeConnections.containsKey(roomName)) return
       try {
         val appCtx = context.applicationContext
@@ -116,6 +124,8 @@ class ChatterConnectionService : ConnectionService() {
       isVideo: Boolean,
     ) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || roomName.isBlank()) return
+      desiredSpeakerByRoom.putIfAbsent(roomName, isVideo)
+      forceSpeakerByRoom.putIfAbsent(roomName, false)
       if (activeConnections.containsKey(roomName)) return
       try {
         val appCtx = context.applicationContext
@@ -151,7 +161,56 @@ class ChatterConnectionService : ConnectionService() {
         if (conn.state != Connection.STATE_ACTIVE && conn.state != Connection.STATE_HOLDING) {
           conn.setActive()
         }
+        val wantSpeaker = desiredSpeakerByRoom[roomName] ?: false
+        val wantForce = forceSpeakerByRoom[roomName] ?: false
+        conn.applyDesiredAudioRoute(wantSpeaker, wantForce)
       } catch (_: Throwable) {
+      }
+    }
+
+    fun hasActiveConnection(roomName: String? = null): Boolean {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+      return try {
+        if (!roomName.isNullOrBlank()) {
+          activeConnections.containsKey(roomName)
+        } else {
+          activeConnections.isNotEmpty()
+        }
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    /**
+     * Routes call audio through Android Telecom's own CallAudioRouteStateMachine so
+     * Android 11–16 never fights or snaps AudioManager.setCommunicationDevice back to Earpiece.
+     */
+    fun setSpeakerphone(
+      roomName: String?,
+      useSpeaker: Boolean,
+      forceSpeaker: Boolean = false,
+    ): Boolean {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+      return try {
+        if (!roomName.isNullOrBlank()) {
+          desiredSpeakerByRoom[roomName] = useSpeaker
+          forceSpeakerByRoom[roomName] = forceSpeaker
+          val conn = activeConnections[roomName] ?: return false
+          conn.applyDesiredAudioRoute(useSpeaker, forceSpeaker)
+        } else {
+          var applied = false
+          for ((rm, conn) in activeConnections) {
+            desiredSpeakerByRoom[rm] = useSpeaker
+            forceSpeakerByRoom[rm] = forceSpeaker
+            if (conn.applyDesiredAudioRoute(useSpeaker, forceSpeaker)) {
+              applied = true
+            }
+          }
+          applied
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Telecom setSpeakerphone failed: ${t.javaClass.simpleName}: ${t.message}")
+        false
       }
     }
 
@@ -172,9 +231,13 @@ class ChatterConnectionService : ConnectionService() {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
       try {
         if (!roomName.isNullOrBlank()) {
+          desiredSpeakerByRoom.remove(roomName)
+          forceSpeakerByRoom.remove(roomName)
           val conn = activeConnections.remove(roomName)
           conn?.finishConnection(causeCode)
         } else {
+          desiredSpeakerByRoom.clear()
+          forceSpeakerByRoom.clear()
           val all = ArrayList(activeConnections.values)
           activeConnections.clear()
           for (conn in all) {
@@ -221,6 +284,9 @@ class ChatterConnectionService : ConnectionService() {
       conn.setRinging()
     }
     activeConnections[roomName] = conn
+    val wantSpeaker = desiredSpeakerByRoom[roomName] ?: isVideo
+    val wantForce = forceSpeakerByRoom[roomName] ?: false
+    conn.applyDesiredAudioRoute(wantSpeaker, wantForce)
     return conn
   }
 
@@ -249,6 +315,9 @@ class ChatterConnectionService : ConnectionService() {
       conn.setDialing()
     }
     activeConnections[roomName] = conn
+    val wantSpeaker = desiredSpeakerByRoom[roomName] ?: isVideo
+    val wantForce = forceSpeakerByRoom[roomName] ?: false
+    conn.applyDesiredAudioRoute(wantSpeaker, wantForce)
     return conn
   }
 
@@ -294,9 +363,141 @@ class ChatterConnectionService : ConnectionService() {
     @Volatile
     private var finished = false
 
+    @Volatile
+    private var lastAvailableEndpoints: List<CallEndpoint> = emptyList()
+
+    @Volatile
+    private var lastCurrentEndpointType: Int = -1
+
+    @Volatile
+    private var lastLegacyRouteMask: Int = 0
+
+    fun applyDesiredAudioRoute(useSpeaker: Boolean, forceSpeaker: Boolean = false): Boolean {
+      if (finished) return false
+      return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          val endpoints = lastAvailableEndpoints
+          if (endpoints.isEmpty()) {
+            // Fall back to legacy setAudioRoute until Telecom delivers onAvailableCallEndpointsChanged
+            applyLegacyAudioRoute(useSpeaker, forceSpeaker)
+          } else {
+            val target = if (useSpeaker && forceSpeaker) {
+              endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_SPEAKER }
+            } else if (useSpeaker) {
+              endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_BLUETOOTH }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_WIRED_HEADSET }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_SPEAKER }
+            } else {
+              endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_BLUETOOTH }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_WIRED_HEADSET }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_EARPIECE }
+            }
+            if (target != null) {
+              if (lastCurrentEndpointType == target.endpointType) {
+                return true
+              }
+              requestCallEndpointChange(
+                target,
+                appContext.mainExecutor,
+                object : OutcomeReceiver<Void, CallEndpointException> {
+                  override fun onResult(result: Void?) {
+                    lastCurrentEndpointType = target.endpointType
+                    Log.i(TAG, "Telecom endpoint switched -> type=${target.endpointType} name=${target.endpointName} room=$roomName")
+                  }
+
+                  override fun onError(error: CallEndpointException) {
+                    Log.w(TAG, "Telecom requestCallEndpointChange failed: ${error.message}")
+                  }
+                }
+              )
+              true
+            } else {
+              false
+            }
+          }
+        } else {
+          applyLegacyAudioRoute(useSpeaker, forceSpeaker)
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Telecom applyDesiredAudioRoute failed: ${t.javaClass.simpleName}: ${t.message}")
+        false
+      }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyLegacyAudioRoute(useSpeaker: Boolean, forceSpeaker: Boolean): Boolean {
+      return try {
+        val supported = callAudioState?.supportedRouteMask ?: lastLegacyRouteMask
+        val targetRoute = if (useSpeaker && forceSpeaker) {
+          CallAudioState.ROUTE_SPEAKER
+        } else if (useSpeaker) {
+          when {
+            (supported and CallAudioState.ROUTE_BLUETOOTH) != 0 -> CallAudioState.ROUTE_BLUETOOTH
+            (supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0 -> CallAudioState.ROUTE_WIRED_HEADSET
+            else -> CallAudioState.ROUTE_SPEAKER
+          }
+        } else {
+          when {
+            (supported and CallAudioState.ROUTE_BLUETOOTH) != 0 -> CallAudioState.ROUTE_BLUETOOTH
+            (supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0 -> CallAudioState.ROUTE_WIRED_HEADSET
+            else -> CallAudioState.ROUTE_EARPIECE
+          }
+        }
+        setAudioRoute(targetRoute)
+        Log.i(TAG, "Telecom setAudioRoute -> route=$targetRoute (useSpeaker=$useSpeaker force=$forceSpeaker) room=$roomName")
+        true
+      } catch (t: Throwable) {
+        Log.w(TAG, "Telecom setAudioRoute failed: ${t.javaClass.simpleName}: ${t.message}")
+        false
+      }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onAvailableCallEndpointsChanged(availableEndpoints: List<CallEndpoint>) {
+      super.onAvailableCallEndpointsChanged(availableEndpoints)
+      lastAvailableEndpoints = availableEndpoints
+      if (finished) return
+      val wantSpeaker = desiredSpeakerByRoom[roomName]
+      val wantForce = forceSpeakerByRoom[roomName] ?: false
+      if (wantSpeaker != null && state != Connection.STATE_HOLDING) {
+        applyDesiredAudioRoute(wantSpeaker, wantForce)
+      }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onCallEndpointChanged(callEndpoint: CallEndpoint) {
+      super.onCallEndpointChanged(callEndpoint)
+      lastCurrentEndpointType = callEndpoint.endpointType
+      Log.i(TAG, "Telecom onCallEndpointChanged: type=${callEndpoint.endpointType} name=${callEndpoint.endpointName} room=$roomName")
+      if (finished || state == Connection.STATE_HOLDING) return
+      val wantSpeaker = desiredSpeakerByRoom[roomName] ?: return
+      val wantForce = forceSpeakerByRoom[roomName] ?: false
+      // If Telecom asynchronously defaulted to EARPIECE right after setActive() when user wants Speaker, re-apply!
+      if (wantSpeaker && callEndpoint.endpointType == CallEndpoint.TYPE_EARPIECE) {
+        applyDesiredAudioRoute(true, wantForce)
+      }
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
+    override fun onCallAudioStateChanged(state: CallAudioState?) {
+      super.onCallAudioStateChanged(state)
+      if (state == null || finished) return
+      lastLegacyRouteMask = state.supportedRouteMask
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE && this.state != Connection.STATE_HOLDING) {
+        val wantSpeaker = desiredSpeakerByRoom[roomName] ?: return
+        val wantForce = forceSpeakerByRoom[roomName] ?: false
+        if (wantSpeaker && state.route == CallAudioState.ROUTE_EARPIECE) {
+          applyLegacyAudioRoute(true, wantForce)
+        }
+      }
+    }
+
     fun finishConnection(causeCode: Int) {
       if (finished) return
       finished = true
+      desiredSpeakerByRoom.remove(roomName)
+      forceSpeakerByRoom.remove(roomName)
       activeConnections.remove(roomName, this)
       try {
         setDisconnected(DisconnectCause(causeCode))

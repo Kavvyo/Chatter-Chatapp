@@ -147,6 +147,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   private lateinit var voiceVideoIcon: ControlIconView
   private lateinit var voiceMicBtn: FrameLayout
   private lateinit var voiceMicIcon: ControlIconView
+  private lateinit var voiceMicLabel: TextView
   private lateinit var voiceEndBtn: FrameLayout
 
   private lateinit var videoPillDock: LinearLayout
@@ -963,7 +964,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     voiceVideoBtn = vVidBtn
     voiceVideoIcon = vVidIc
 
-    val (vMicCol, vMicBtn, vMicIc, _) = makeConsoleItem(
+    val (vMicCol, vMicBtn, vMicIc, vMicLbl) = makeConsoleItem(
       kind = ControlIconView.Kind.MIC_ON,
       label = "Mute",
       btnSizeDp = voiceBtnSizeDp,
@@ -972,6 +973,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     }
     voiceMicBtn = vMicBtn
     voiceMicIcon = vMicIc
+    voiceMicLabel = vMicLbl
 
     val (vEndCol, vEndBtn, _, _) = makeConsoleItem(
       kind = ControlIconView.Kind.END_CALL,
@@ -1312,6 +1314,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     styleToggleButton(voiceVideoBtn, voiceVideoIcon, activeHighlight = !s.isCameraOff)
 
     voiceMicIcon.setKind(if (s.isMicMuted) ControlIconView.Kind.MIC_OFF else ControlIconView.Kind.MIC_ON)
+    voiceMicLabel.text = if (s.isMicMuted) "Unmute" else "Mute"
     styleToggleButton(voiceMicBtn, voiceMicIcon, activeHighlight = s.isMicMuted)
 
     // Sync Video Pill button states

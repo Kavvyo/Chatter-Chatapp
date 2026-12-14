@@ -149,6 +149,9 @@ object NativeLiveKitEngine {
     private var explicitSpeakerOverride: Boolean = false
 
     @Volatile
+    private var forceSpeakerOverride: Boolean = false
+
+    @Volatile
     private var listenerRegistered: Boolean = false
 
     @Volatile
@@ -204,8 +207,14 @@ object NativeLiveKitEngine {
       try {
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
-          am.isMicrophoneMute = false
+          // Keep HAL mic mute aligned with current user mute state (never accidentally unmute on speaker tap!)
+          am.isMicrophoneMute = snapshot.isMicMuted || snapshot.isOnExternalHold
         } catch (_: Throwable) {
+        }
+        val telecomHandled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          ChatterConnectionService.setSpeakerphone(snapshot.roomName, useSpeaker, forceSpeaker)
+        } else {
+          false
         }
         if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
           am.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -222,11 +231,21 @@ object NativeLiveKitEngine {
               ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
               ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
           }
-          if (targetDev != null) {
+          val commOk = if (targetDev != null) {
             am.setCommunicationDevice(targetDev)
+          } else {
+            false
           }
-          @Suppress("DEPRECATION")
-          am.isSpeakerphoneOn = useSpeaker && !shouldRespectExternal
+          // Do NOT mix deprecated isSpeakerphoneOn after a successful API 31+ setCommunicationDevice,
+          // as Android 12–16 AudioService treats legacy setSpeakerphoneOn as a competing route request!
+          if (!commOk && !telecomHandled) {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = useSpeaker && !shouldRespectExternal
+          }
+          Log.i(
+            TAG,
+            "applyCommunicationRoute: useSpeaker=$useSpeaker force=$forceSpeaker telecom=$telecomHandled target=${targetDev?.type} commOk=$commOk activeDev=${am.communicationDevice?.type}"
+          )
         } else {
           if (useSpeaker && !shouldRespectExternal) {
             try {
@@ -244,7 +263,8 @@ object NativeLiveKitEngine {
             am.isSpeakerphoneOn = false
           }
         }
-      } catch (_: Throwable) {
+      } catch (t: Throwable) {
+        Log.w(TAG, "applyCommunicationRoute failed: ${t.javaClass.simpleName}: ${t.message}")
       }
     }
 
@@ -291,6 +311,7 @@ object NativeLiveKitEngine {
     override fun stop() {
       allowedToRun = false
       explicitSpeakerOverride = false
+      forceSpeakerOverride = false
       pausedForExternalHold = false
       if (focusListenerRegistered) {
         focusListenerRegistered = false
@@ -310,6 +331,10 @@ object NativeLiveKitEngine {
       try {
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (am != null) {
+          try {
+            am.isMicrophoneMute = false
+          } catch (_: Throwable) {
+          }
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             am.clearCommunicationDevice()
           } else {
@@ -366,16 +391,19 @@ object NativeLiveKitEngine {
         try {
           delegate.registerAudioDeviceChangeListener { devices, selected ->
             if (started && !pausedForExternalHold && explicitSpeakerOverride && selected !is AudioDevice.Speakerphone) {
-              // Keep Bluetooth / Wired headset priority when connected; only enforce speaker over earpiece
+              // Keep Bluetooth / Wired headset priority unless user explicitly tapped Speaker (forceSpeakerOverride)
               val hasExternal = devices.any { it is AudioDevice.BluetoothHeadset || it is AudioDevice.WiredHeadset }
-              if (!hasExternal) {
-                val spk = devices.firstOrNull { it is AudioDevice.Speakerphone }
-                if (spk != null) {
-                  try {
-                    delegate.selectDevice(spk)
-                  } catch (_: Throwable) {
+              if (forceSpeakerOverride || !hasExternal) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !ChatterConnectionService.hasActiveConnection(snapshot.roomName)) {
+                  val spk = devices.firstOrNull { it is AudioDevice.Speakerphone }
+                  if (spk != null) {
+                    try {
+                      delegate.selectDevice(spk)
+                    } catch (_: Throwable) {
+                    }
                   }
                 }
+                applyCommunicationRoute(true, forceSpeaker = forceSpeakerOverride)
               }
             }
           }
@@ -419,9 +447,12 @@ object NativeLiveKitEngine {
 
     fun selectOutput(useSpeaker: Boolean, forceSpeaker: Boolean = false) {
       explicitSpeakerOverride = useSpeaker
+      forceSpeakerOverride = useSpeaker && forceSpeaker
       applySpeakerPreference(useSpeaker, forceSpeaker = forceSpeaker)
       if (pausedForExternalHold) return
-      if (started) {
+      val telecomActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        ChatterConnectionService.hasActiveConnection(snapshot.roomName)
+      if (started && !telecomActive) {
         try {
           val available = delegate.availableAudioDevices
           if (useSpeaker) {
@@ -443,15 +474,19 @@ object NativeLiveKitEngine {
         } catch (_: Throwable) {
         }
       }
-      // Always enforce the route directly via AudioManager.setCommunicationDevice (Android 12+)
-      // and isSpeakerphoneOn, plus re-apply after AudioSwitchHandlerThread settles (~65ms) so
-      // an earlier setCommunicationDevice(EARPIECE) never blocks toggling Speaker ON!
+      // Enforce via Android Telecom (API 26–36) + AudioManager.setCommunicationDevice (API 31+),
+      // plus re-confirm at 100ms & 280ms so async AudioSwitch / Telecom callbacks never revert it.
       applyCommunicationRoute(useSpeaker, forceSpeaker = forceSpeaker)
       mainHandler.postDelayed({
         if (allowedToRun && !pausedForExternalHold && explicitSpeakerOverride == useSpeaker) {
           applyCommunicationRoute(useSpeaker, forceSpeaker = forceSpeaker)
         }
-      }, 65L)
+      }, 100L)
+      mainHandler.postDelayed({
+        if (allowedToRun && !pausedForExternalHold && explicitSpeakerOverride == useSpeaker) {
+          applyCommunicationRoute(useSpeaker, forceSpeaker = forceSpeaker)
+        }
+      }, 280L)
     }
   }
 
@@ -756,6 +791,7 @@ object NativeLiveKitEngine {
 
   private val stateLock = Any()
   private val cameraMutex = Mutex()
+  private val micMutex = Mutex()
 
   fun getSnapshot(): NativeCallSnapshot = snapshot
 
@@ -1463,21 +1499,74 @@ object NativeLiveKitEngine {
     }
   }
 
+  private suspend fun applyLocalMicMute(targetRoom: Room, appCtx: Context?, muted: Boolean) {
+    micMutex.withLock {
+      val am = appCtx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      if (!muted) {
+        // Clear HAL microphone mute BEFORE re-enabling WebRTC track so audio resumes immediately
+        try {
+          am?.isMicrophoneMute = false
+        } catch (_: Throwable) {
+        }
+        if (appCtx != null && !hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
+          return
+        }
+        val ok = try {
+          targetRoom.localParticipant.setMicrophoneEnabled(true)
+        } catch (t: Throwable) {
+          Log.e(TAG, "applyLocalMicMute(unmute): setMicrophoneEnabled(true) failed", t)
+          false
+        }
+        try {
+          for ((_, track) in targetRoom.localParticipant.audioTrackPublications) {
+            (track as? LocalAudioTrack)?.enabled = true
+          }
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "applyLocalMicMute: muted=false ok=$ok")
+      } else {
+        // Hard-silence at both LiveKit protocol level (sends TrackMuted to remote peer),
+        // WebRTC LocalAudioTrack level, AND Android AudioManager HAL level!
+        val ok = try {
+          targetRoom.localParticipant.setMicrophoneEnabled(false)
+        } catch (t: Throwable) {
+          Log.e(TAG, "applyLocalMicMute(mute): setMicrophoneEnabled(false) failed", t)
+          false
+        }
+        try {
+          for ((_, track) in targetRoom.localParticipant.audioTrackPublications) {
+            (track as? LocalAudioTrack)?.enabled = false
+          }
+        } catch (_: Throwable) {
+        }
+        try {
+          am?.isMicrophoneMute = true
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "applyLocalMicMute: muted=true ok=$ok")
+      }
+      syncTracksFromRoom(targetRoom)
+    }
+  }
+
   fun toggleMic() {
     if (!snapshot.active) return
     val nextMuted = !snapshot.isMicMuted
     updateSnapshot(snapshot.copy(isMicMuted = nextMuted))
     updateOngoingFgs()
-    val targetRoom = room ?: return
     val appCtx = appContextRef
+    // Apply HAL mute state synchronously on tap for instant zero-latency silence/resume
+    try {
+      val am = appCtx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      am?.isMicrophoneMute = nextMuted || snapshot.isOnExternalHold
+    } catch (_: Throwable) {
+    }
+    val targetRoom = room ?: return
     scope.launch {
       try {
-        if (!nextMuted && appCtx != null && !hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
-          return@launch
-        }
-        targetRoom.localParticipant.setMicrophoneEnabled(!nextMuted)
-        syncTracksFromRoom(targetRoom)
-      } catch (_: Throwable) {
+        applyLocalMicMute(targetRoom, appCtx, muted = nextMuted)
+      } catch (t: Throwable) {
+        Log.e(TAG, "toggleMic failed", t)
       }
     }
   }
@@ -1892,6 +1981,10 @@ object NativeLiveKitEngine {
         Log.i(TAG, "endCall: room=${prev.roomName} notifyRemote=$notifyRemote reason=$reason")
         // Clear snapshot.active immediately so concurrent callers never double-enter end logic
         updateSnapshot(NativeCallSnapshot(active = false, status = "ended"))
+      }
+      try {
+        (appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMicrophoneMute = false
+      } catch (_: Throwable) {
       }
 
       stopRingbackTone()
@@ -2602,10 +2695,25 @@ object NativeLiveKitEngine {
             }
             try {
               val t0 = System.currentTimeMillis()
-              val ok = targetRoom.localParticipant.setMicrophoneEnabled(true)
+              val ok = micMutex.withLock {
+                if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isMicMuted || snapshot.isOnExternalHold) {
+                  false
+                } else {
+                  try {
+                    val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    am?.isMicrophoneMute = false
+                  } catch (_: Throwable) {
+                  }
+                  targetRoom.localParticipant.setMicrophoneEnabled(true)
+                }
+              }
               val acceptMs = acceptTappedAtMs
               val sinceAccept = if (acceptMs > 0L) " (sinceAccept=${System.currentTimeMillis() - acceptMs}ms)" else ""
               Log.i(TAG, "publishInitialLocalTracks: mic attempt #${attemptIdx + 1} published=$ok in ${System.currentTimeMillis() - t0}ms$sinceAccept")
+              if (snapshot.isMicMuted || snapshot.isOnExternalHold) {
+                applyLocalMicMute(targetRoom, appCtx, muted = true)
+                break
+              }
               if (ok) {
                 val micPub = targetRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
                 if (micPub != null && !micPub.muted) {

@@ -761,8 +761,10 @@ class CallAudioModule : Module() {
 
         if (targetDevice != null) {
           val ok = audioManager.setCommunicationDevice(targetDevice)
-          @Suppress("DEPRECATION")
-          audioManager.isSpeakerphoneOn = useSpeaker
+          if (!ok) {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = useSpeaker
+          }
           ok
         } else {
           @Suppress("DEPRECATION")

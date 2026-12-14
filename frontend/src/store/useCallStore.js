@@ -351,9 +351,18 @@ export const useCallStore = create((set, get) => ({
           return null;
         }
         if (micTrack) {
+          const alreadyMuted = get().isMicMuted;
+          if (alreadyMuted) {
+            try {
+              if (micTrack.mediaStreamTrack) micTrack.mediaStreamTrack.enabled = false;
+              await micTrack.mute?.();
+            } catch {
+              // ignore
+            }
+          }
           set((s) => ({
             pendingTracks: [...s.pendingTracks, micTrack],
-            isMicMuted: false,
+            isMicMuted: alreadyMuted,
           }));
         }
         return micTrack;
@@ -707,6 +716,19 @@ export const useCallStore = create((set, get) => ({
           },
         })
         .catch(() => {});
+      if (get().isMicMuted) {
+        try {
+          await room.localParticipant.setMicrophoneEnabled(false);
+          room.localParticipant.audioTrackPublications.forEach((pub) => {
+            pub.mute?.().catch?.(() => {});
+            if (pub.track?.mediaStreamTrack) {
+              pub.track.mediaStreamTrack.enabled = false;
+            }
+          });
+        } catch {
+          // ignore
+        }
+      }
     }
 
     markConnectedIfReady(room);
@@ -1051,14 +1073,61 @@ export const useCallStore = create((set, get) => ({
   },
 
   toggleMic: async () => {
-    const { room, isMicMuted } = get();
-    if (!room) return;
+    const { room, isMicMuted, pendingTracks } = get();
     const nextMuted = !isMicMuted;
+    set({ isMicMuted: nextMuted });
+
+    // Immediately mute/unmute any pre-publish captured audio tracks
+    for (const track of pendingTracks || []) {
+      if (track?.kind === Track.Kind.Audio) {
+        try {
+          if (track.mediaStreamTrack) {
+            track.mediaStreamTrack.enabled = !nextMuted;
+          }
+          if (nextMuted) {
+            await track.mute?.();
+          } else {
+            await track.unmute?.();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (!room) return;
     try {
+      // Immediately toggle underlying WebRTC MediaStreamTrack for instant zero-latency silence/resume
+      room.localParticipant.audioTrackPublications.forEach((pub) => {
+        try {
+          if (pub.track?.mediaStreamTrack) {
+            pub.track.mediaStreamTrack.enabled = !nextMuted;
+          }
+        } catch {
+          // ignore
+        }
+      });
+
       await room.localParticipant.setMicrophoneEnabled(!nextMuted);
-      set({ isMicMuted: nextMuted });
+
+      // Re-confirm publication mute state across all local audio publications
+      room.localParticipant.audioTrackPublications.forEach((pub) => {
+        try {
+          if (nextMuted) {
+            pub.mute?.().catch?.(() => {});
+          } else {
+            pub.unmute?.().catch?.(() => {});
+          }
+          if (pub.track?.mediaStreamTrack) {
+            pub.track.mediaStreamTrack.enabled = !nextMuted;
+          }
+        } catch {
+          // ignore
+        }
+      });
     } catch (err) {
       console.error("Error toggling microphone:", err);
+      set({ isMicMuted: !nextMuted });
       toast.error("Could not toggle microphone");
     }
   },

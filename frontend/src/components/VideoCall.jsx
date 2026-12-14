@@ -111,15 +111,33 @@ function VideoCall() {
     };
   }, [pipTrack, isSwapped, callType]);
 
-  // Attach remote audio track and respect local speaker mute
+  // Attach remote audio track once per track (never detach/re-attach on speaker toggle!)
   useEffect(() => {
     const el = remoteAudioRef.current;
     if (!el || !remoteAudioTrack) return;
-    el.muted = isSpeakerMuted;
     remoteAudioTrack.attach(el);
     return () => {
       remoteAudioTrack.detach(el);
     };
+  }, [remoteAudioTrack]);
+
+  // Apply speaker mute/unmute cleanly at both HTMLAudioElement and LiveKit RemoteAudioTrack levels
+  useEffect(() => {
+    const el = remoteAudioRef.current;
+    if (el) {
+      el.muted = isSpeakerMuted;
+      el.volume = isSpeakerMuted ? 0 : 1;
+      if (!isSpeakerMuted) {
+        el.play().catch(() => {});
+      }
+    }
+    if (remoteAudioTrack && typeof remoteAudioTrack.setVolume === "function") {
+      try {
+        remoteAudioTrack.setVolume(isSpeakerMuted ? 0 : 1);
+      } catch {
+        // ignore
+      }
+    }
   }, [remoteAudioTrack, isSpeakerMuted]);
 
   const handleSpeakerPress = () => {
@@ -158,7 +176,7 @@ function VideoCall() {
           ref={mainVideoRef}
           autoPlay
           playsInline
-          muted={mainIsLocal}
+          muted={true}
           disablePictureInPicture={protectScreenshots}
           controlsList="nodownload"
           className={`absolute inset-0 w-full h-full object-cover ${
@@ -242,7 +260,7 @@ function VideoCall() {
               ref={pipVideoRef}
               autoPlay
               playsInline
-              muted={!mainIsLocal}
+              muted={true}
               disablePictureInPicture={protectScreenshots}
               controlsList="nodownload"
               className={`w-full h-full object-cover ${

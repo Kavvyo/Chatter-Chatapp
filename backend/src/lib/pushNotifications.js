@@ -428,13 +428,14 @@ export async function sendMissedCallPush({
 
   if (!isValidExpoToken(expoPushToken)) return false;
 
+  // Send data-only push (same pattern as sendNewMessagePush) so Android always wakes
+  // ChatterFirebaseMessagingService and respects Notes disguise / mute preferences instead
+  // of Android OS rendering a raw "Missed voice/video call" notification directly.
   const payload = {
     to: expoPushToken,
-    sound: "default",
-    priority: "normal",
-    channelId: "missed_calls",
-    title,
-    body,
+    priority: "high",
+    ttl: 86400,
+    _contentAvailable: true,
     data,
   };
 

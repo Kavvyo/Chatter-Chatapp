@@ -737,7 +737,23 @@ class CallEngine {
         autoGainControl: true,
         channelCount: 1,
       })
-      .then(() => this.syncRoomMedia(room))
+      .then(async () => {
+        // Hard-enforce mute/unmute on all local audio publications so mute never lags
+        room.localParticipant.audioTrackPublications.forEach((pub) => {
+          try {
+            if (muted) {
+              pub.mute?.();
+            } else {
+              pub.unmute?.();
+            }
+            const mst = (pub.track as any)?.mediaStreamTrack;
+            if (mst) mst.enabled = !muted;
+          } catch {
+            // ignore
+          }
+        });
+        this.syncRoomMedia(room);
+      })
       .catch((err) => console.warn('[CallEngine] Failed to toggle mic:', err));
   }
 
