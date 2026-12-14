@@ -16,6 +16,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -74,8 +75,14 @@ class IncomingCallActivity : Activity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    @Suppress("DEPRECATION")
-    overridePendingTransition(0, 0)
+    window.setBackgroundDrawable(ColorDrawable(Color.parseColor("#0B0F17")))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+      overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+    } else {
+      @Suppress("DEPRECATION")
+      overridePendingTransition(0, 0)
+    }
     actionHandled = false
     extractExtras(intent)
     applyLockScreenFlags()
@@ -131,8 +138,12 @@ class IncomingCallActivity : Activity() {
       } else {
         finish()
       }
-      @Suppress("DEPRECATION")
-      overridePendingTransition(0, 0)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+      } else {
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+      }
     } catch (_: Throwable) {
       try {
         finish()
@@ -611,12 +622,11 @@ class IncomingCallActivity : Activity() {
       signalToken = signalToken,
     )
     if (callerId.isNotEmpty() && callId.isNotEmpty()) {
-      NativeLiveKitEngine.acceptIncomingCall(applicationContext, acceptPayload)
-      // Keep IncomingCallActivity alive briefly (180ms) while ActiveCallActivity enters TOP state
-      // so Android 14–16 NEVER rejects FOREGROUND_SERVICE_TYPE_MICROPHONE during the handoff gap!
+      NativeLiveKitEngine.acceptIncomingCall(this, acceptPayload)
+      // ActiveCallActivity dismisses us once its first frame is posted; 350ms fallback ensures cleanup.
       window?.decorView?.postDelayed({
         finishAndRemoveTaskSafely()
-      }, 180L)
+      }, 350L)
     } else {
       finishAndRemoveTaskSafely()
     }

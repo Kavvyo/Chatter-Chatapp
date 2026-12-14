@@ -1,6 +1,8 @@
 package com.kavindu.chatter
 
 import android.Manifest
+import android.app.Activity
+import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -3305,15 +3307,29 @@ object NativeLiveKitEngine {
   }
 
   private fun launchActiveCallActivity(context: Context) {
-    val intent = Intent(context.applicationContext, ActiveCallActivity::class.java).apply {
-      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+    val isActivityContext = context is Activity
+    val targetCtx = if (isActivityContext) context else context.applicationContext
+    val intent = Intent(targetCtx, ActiveCallActivity::class.java).apply {
+      flags = if (isActivityContext) {
         Intent.FLAG_ACTIVITY_SINGLE_TOP or
-        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-        Intent.FLAG_ACTIVITY_NO_ANIMATION
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+          Intent.FLAG_ACTIVITY_NO_ANIMATION
+      } else {
+        Intent.FLAG_ACTIVITY_NEW_TASK or
+          Intent.FLAG_ACTIVITY_SINGLE_TOP or
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+          Intent.FLAG_ACTIVITY_NO_ANIMATION
+      }
     }
     try {
-      context.applicationContext.startActivity(intent)
+      val opts = ActivityOptions.makeCustomAnimation(targetCtx, 0, 0).toBundle()
+      targetCtx.startActivity(intent, opts)
     } catch (_: Throwable) {
+      try {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.applicationContext.startActivity(intent)
+      } catch (_: Throwable) {
+      }
     }
   }
 

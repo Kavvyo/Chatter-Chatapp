@@ -1,4 +1,4 @@
-import { axiosInstance } from "./axios";
+import { axiosInstanace as axiosInstance } from "./axios";
 
 const URL_REGEX =
   /(?:^|[\s(\[{"'])((?:https?:\/\/|www\.)[^\s<>"']+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|edu|gov|io|co|app|dev|ai|me|tv|gg|ly|be|in|uk|us|ca|de|fr|jp|au|info|biz|xyz|live|shop|site|online|tech|cloud|link|page|news|blog)(?:\/[^\s<>"']*)?)/gi;

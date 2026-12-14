@@ -21,6 +21,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.media.AudioDeviceInfo
@@ -187,8 +188,14 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    @Suppress("DEPRECATION")
-    overridePendingTransition(0, 0)
+    window.setBackgroundDrawable(ColorDrawable(Color.parseColor("#0B0F17")))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+      overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+    } else {
+      @Suppress("DEPRECATION")
+      overridePendingTransition(0, 0)
+    }
 
     handleDirectAcceptIntent(intent)
     snapshot = NativeLiveKitEngine.getSnapshot()
@@ -243,7 +250,6 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       callerScreenshotPrivacy = src.getBooleanExtra(CallPushBridge.EXTRA_CALLER_SCREENSHOT_PRIVACY, true),
       signalToken = src.getStringExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty(),
     )
-    CallPushBridge.dismissIncomingActivityOnly()
     // ActiveCallActivity is ALREADY launching/foreground here -> pass launchActivity = false
     // to prevent redundant startActivity -> onNewIntent double-render churn!
     NativeLiveKitEngine.acceptIncomingCall(applicationContext, payload, launchActivity = false)
@@ -265,6 +271,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       return
     }
     NativeLiveKitEngine.onActivityResumed(this)
+    window?.decorView?.post {
+      CallPushBridge.dismissIncomingActivityOnly()
+    }
     CallPushBridge.tryResumeFromExternalHoldOnForeground(this)
     refreshPipParams()
     updateStatusAndTimerText()
