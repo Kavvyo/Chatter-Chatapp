@@ -815,7 +815,7 @@ object CallPushBridge {
   }
 
   fun waitForOngoingCallFgsReady(timeoutMs: Long, onReady: (Boolean) -> Unit) {
-    CallForegroundService.whenOngoingForegroundReady(timeoutMs, onReady)
+    CallForegroundService.whenOngoingForegroundReady(timeoutMs, onReady = onReady)
   }
 
   fun getCurrentNetworkTransport(context: Context): String {

@@ -1344,8 +1344,6 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       videoBottomScrim.visibility = if (hasAnyVideo && showBars) View.VISIBLE else View.GONE
       pipContainer.visibility = if (boundPipTrack != null) View.VISIBLE else View.GONE
     }
-      pipContainer.visibility = if (boundPipTrack != null) View.VISIBLE else View.GONE
-    }
 
     // Keep camera mirroring synced immediately after front/back camera flip
     if (primaryRendererRoomId != 0 && boundPrimaryTrack != null) {
