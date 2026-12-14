@@ -13,8 +13,10 @@ const NATIVE_KOTLIN_FILES = [
   'CallPushBridge.kt',
   'CallActionReceiver.kt',
   'CallForegroundService.kt',
+  'ChatterConnectionService.kt',
   'IncomingCallActivity.kt',
   'ActiveCallActivity.kt',
+  'CallAmbientBackdrop.kt',
   'NativeLiveKitEngine.kt',
   'ChatterFirebaseMessagingService.kt',
   'CallPushPackage.kt',
@@ -185,6 +187,31 @@ function ensureCallForegroundService(application) {
   }
 }
 
+function ensureTelecomConnectionService(application) {
+  application.service = application.service || [];
+  const name = '.ChatterConnectionService';
+  let entry = application.service.find((item) => item?.$?.['android:name'] === name);
+  const serviceAttrs = {
+    'android:name': name,
+    'android:permission': 'android.permission.BIND_TELECOM_CONNECTION_SERVICE',
+    'android:exported': 'true',
+  };
+  const intentFilter = [
+    {
+      action: [{ $: { 'android:name': 'android.telecom.ConnectionService' } }],
+    },
+  ];
+  if (!entry) {
+    application.service.push({
+      $: serviceAttrs,
+      'intent-filter': intentFilter,
+    });
+  } else {
+    entry.$ = { ...entry.$, ...serviceAttrs };
+    entry['intent-filter'] = intentFilter;
+  }
+}
+
 /**
  * Finds the matching closing brace '}' for the opening brace at `openIdx`,
  * skipping Groovy/Java comments and quoted strings.
@@ -343,6 +370,7 @@ module.exports = function withCallSupport(config) {
     ensureFcmService(application);
     ensureAppCloseService(application);
     ensureCallForegroundService(application);
+    ensureTelecomConnectionService(application);
 
     return cfg;
   });
@@ -387,6 +415,19 @@ module.exports = function withCallSupport(config) {
         const prefix = contents.slice(0, closeIdx2).replace(/[ \t]*$/, '');
         const sep = prefix.endsWith('\n') ? '' : '\n';
         contents = `${prefix}${sep}\n${livekitBlock}\n${contents.slice(closeIdx2)}`;
+      }
+    }
+    if (!contents.includes('androidx.palette:palette-ktx')) {
+      const paletteBlock = [
+        '    implementation("androidx.palette:palette-ktx:1.0.0")',
+      ].join('\n');
+      const depsMatch3 = /^dependencies\s*\{/m.exec(contents);
+      const openIdx3 = depsMatch3 ? contents.indexOf('{', depsMatch3.index) : -1;
+      const closeIdx3 = openIdx3 !== -1 ? findClosingBrace(contents, openIdx3) : -1;
+      if (closeIdx3 !== -1) {
+        const prefix = contents.slice(0, closeIdx3).replace(/[ \t]*$/, '');
+        const sep = prefix.endsWith('\n') ? '' : '\n';
+        contents = `${prefix}${sep}\n${paletteBlock}\n${contents.slice(closeIdx3)}`;
       }
     }
     if (!contents.includes('039a35aefab7747c557242fa216c9ea11743b604')) {

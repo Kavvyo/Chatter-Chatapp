@@ -1,7 +1,7 @@
 import PendingVoice, { VOICE_CLOUD_TTL_MS } from "../models/pendingVoice.model.js";
 import { checkAreFriends } from "./friendshipCache.js";
 import { getBlockedPeerIdsForUser, isBlockedBetween } from "./block.helper.js";
-import { sanitizeReplyTo } from "./messageService.js";
+import { sanitizeReplyTo, recordDeletedTombstone } from "./messageService.js";
 
 const MAX_VOICE_BYTES = 4 * 1024 * 1024; // ~15+ min of 32kbps AAC speech
 const MAX_WAVEFORM_BARS = 64;
@@ -138,43 +138,59 @@ export async function cleanupPendingVoicesForUser(userId, beforeDate = null) {
 }
 
 /**
- * Deletes a single voice message from cloud (if still pending) and broadcasts deletion to both peers.
+ * Deletes a single voice message from cloud (sender-only) and broadcasts soft-delete tombstone to both peers.
  */
 export async function deleteVoiceMessageEverywhere({ messageId, actorId, peerId, io }) {
-  if (!messageId || !actorId) return { ok: false };
+  if (!messageId || !actorId) return { ok: false, status: 400 };
   const cleanId = messageId.toString();
   const actorStr = actorId.toString();
+  const now = new Date();
+  const deletedAtIso = now.toISOString();
   try {
-    const deletedDoc = await PendingVoice.findOneAndDelete({
-      messageId: cleanId,
-      $or: [{ from: actorId }, { to: actorId }],
-    })
+    const existingPending = await PendingVoice.findOne({ messageId: cleanId })
       .select("from to")
       .lean();
 
+    if (existingPending && existingPending.from?.toString() !== actorStr) {
+      return {
+        ok: false,
+        status: 403,
+        forbidden: true,
+        message: "You can only delete your own messages",
+      };
+    }
+
+    if (existingPending) {
+      await PendingVoice.deleteOne({ messageId: cleanId, from: actorId });
+    }
+
     let resolvedPeerId = peerId ? peerId.toString() : null;
-    if (!resolvedPeerId && deletedDoc) {
-      const f = deletedDoc.from?.toString();
-      const t = deletedDoc.to?.toString();
-      resolvedPeerId = f === actorStr ? t : f;
+    if (!resolvedPeerId && existingPending?.to) {
+      resolvedPeerId = existingPending.to.toString();
     }
 
-    if (io) {
-      if (resolvedPeerId) {
-        io.to(resolvedPeerId).emit("voiceMessageDeleted", {
-          messageId: cleanId,
-          peerId: actorStr,
-          deletedBy: actorStr,
-        });
-        io.to(actorStr).emit("voiceMessageDeleted", {
-          messageId: cleanId,
-          peerId: resolvedPeerId,
-          deletedBy: actorStr,
-        });
-      }
+    if (resolvedPeerId) {
+      await recordDeletedTombstone(actorStr, resolvedPeerId, cleanId, now);
     }
 
-    return { ok: true, peerId: resolvedPeerId };
+    if (io && resolvedPeerId) {
+      io.to(resolvedPeerId).emit("voiceMessageDeleted", {
+        messageId: cleanId,
+        peerId: actorStr,
+        deletedBy: actorStr,
+        isDeleted: true,
+        deletedAt: deletedAtIso,
+      });
+      io.to(actorStr).emit("voiceMessageDeleted", {
+        messageId: cleanId,
+        peerId: resolvedPeerId,
+        deletedBy: actorStr,
+        isDeleted: true,
+        deletedAt: deletedAtIso,
+      });
+    }
+
+    return { ok: true, peerId: resolvedPeerId, isDeleted: true, deletedAt: deletedAtIso };
   } catch (err) {
     console.warn("Failed to delete voice message:", err?.message || err);
     return { ok: false };

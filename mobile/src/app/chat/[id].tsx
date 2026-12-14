@@ -129,10 +129,22 @@ export default function ChatConversationScreen() {
 
   const flatListRef = useRef<FlatList<ChatTimelineRow>>(null);
   const chatBlurTargetRef = useRef<React.ComponentRef<typeof View>>(null);
+  const openedAtMsRef = useRef<number>(Date.now());
   const initialUnreadCountRef = useRef<number>(
     parseInt(paramUnreadCount || '0', 10) || (id ? useChatStore.getState().unreadCounts[id] || 0 : 0)
   );
-  const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null);
+  const [firstUnreadId, setFirstUnreadId] = useState<string | null>(() => {
+    const count = initialUnreadCountRef.current;
+    const initMsgs = id ? useChatStore.getState().messagesByUser[id] || [] : [];
+    const myId = useAuthStore.getState().authUser?._id;
+    if (count > 0 && myId && initMsgs.length > 0) {
+      const incoming = initMsgs.filter((m) => m.senderId !== myId);
+      const unread = incoming.filter((m) => !m.read);
+      const target = unread.length > 0 ? unread[0] : incoming.slice(-count)[0];
+      return target?._id || null;
+    }
+    return null;
+  });
   const unreadEvaluatedRef = useRef(false);
   const lastNewestKeyRef = useRef<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -144,6 +156,17 @@ export default function ChatConversationScreen() {
   const reversedRows = useMemo<ChatTimelineRow[]>(() => {
     const len = messages.length;
     if (len === 0) return [];
+
+    // Hide unread divider immediately on the same render frame when user sends a reply
+    const tailMsg = messages[len - 1];
+    const hasRepliedInSession = Boolean(
+      tailMsg &&
+        authUser?._id &&
+        tailMsg.senderId === authUser._id &&
+        (tailMsg._id.startsWith('temp_') ||
+          (tailMsg.clientCreatedAt && tailMsg.clientCreatedAt >= openedAtMsRef.current))
+    );
+    const activeFirstUnreadId = hasRepliedInSession ? null : firstUnreadId;
 
     const now = new Date();
     const nowYear = now.getFullYear();
@@ -182,7 +205,7 @@ export default function ChatConversationScreen() {
           ? formatDateDivider(parsedDates[i]!, nowYear, startOfTodayMs)
           : '';
 
-      const isFirstUnread = item._id === firstUnreadId;
+      const isFirstUnread = item._id === activeFirstUnreadId;
       const itemTs = tsArr[i];
       const olderTs = i > 0 ? tsArr[i - 1] : 0;
       const newerTs = i < len - 1 ? tsArr[i + 1] : 0;
@@ -197,7 +220,7 @@ export default function ChatConversationScreen() {
       const isLastInGroup =
         !newerMsg ||
         (Boolean(newerDayKey) && newerDayKey !== itemDayKey) ||
-        newerMsg._id === firstUnreadId ||
+        newerMsg._id === activeFirstUnreadId ||
         newerMsg.senderId !== item.senderId ||
         Math.abs(newerTs - itemTs) > BURST_WINDOW_MS;
 
@@ -211,7 +234,7 @@ export default function ChatConversationScreen() {
       };
     }
     return out;
-  }, [messages, firstUnreadId]);
+  }, [messages, firstUnreadId, authUser?._id]);
 
   const reversedRowsRef = useRef(reversedRows);
   reversedRowsRef.current = reversedRows;
@@ -250,19 +273,22 @@ export default function ChatConversationScreen() {
   // Load cached messages immediately + run silent delta sync AFTER navigation transition settles
   // so tapping a chat slides in at locked 60/120fps without competing network/purge work mid-animation.
   useEffect(() => {
+    let cancelled = false;
     let rafId: number | null = null;
     let deferTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleAfterTransition = (fn: () => void) => {
+    const scheduleAfterTransition = (fn: () => void, delayMs = 320) => {
       rafId = requestAnimationFrame(() => {
-        deferTimer = setTimeout(fn, 220);
+        deferTimer = setTimeout(() => {
+          if (!cancelled) fn();
+        }, delayMs);
       });
     };
 
     if (id) {
+      openedAtMsRef.current = Date.now();
       unreadEvaluatedRef.current = false;
       lastNewestKeyRef.current = null;
       isScrolledUpRef.current = false;
-      setFirstUnreadId(null);
       setShowScrollToBottom(false);
       setScrolledUnreadCount(0);
 
@@ -271,16 +297,20 @@ export default function ChatConversationScreen() {
         scheduleAfterTransition(() => {
           useChatStore.getState().purgeExpiredLocalMessages();
           getMessages(id);
-        });
+        }, 320);
       } else {
-        getMessages(id);
-        scheduleAfterTransition(() => {
-          useChatStore.getState().purgeExpiredLocalMessages();
+        setFirstUnreadId(null);
+        rafId = requestAnimationFrame(() => {
+          if (!cancelled) getMessages(id);
         });
+        deferTimer = setTimeout(() => {
+          if (!cancelled) useChatStore.getState().purgeExpiredLocalMessages();
+        }, 340);
       }
     }
 
     return () => {
+      cancelled = true;
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (deferTimer !== null) clearTimeout(deferTimer);
       if (highlightTimerRef.current) {
@@ -321,7 +351,7 @@ export default function ChatConversationScreen() {
       const incomingMessages = messages.filter((m) => m.senderId !== authUser?._id);
       const unreadIncoming = incomingMessages.filter((m) => !m.read);
 
-      if (count > 0 && authUser) {
+      if (count > 0 && authUser && !firstUnreadId) {
         const target =
           unreadIncoming.length > 0
             ? unreadIncoming[0]
@@ -342,7 +372,7 @@ export default function ChatConversationScreen() {
         if (useChatStore.getState().selectedUser?._id === peerIdToMark) {
           markMessageAsRead(peerIdToMark, unreadIds.length > 0 ? unreadIds : undefined);
         }
-      }, 260);
+      }, 340);
       return () => clearTimeout(timer);
     }
     return undefined;
@@ -363,12 +393,14 @@ export default function ChatConversationScreen() {
 
     if (lastNewestKeyRef.current && newestKey !== lastNewestKeyRef.current) {
       const isMine = newestItem.senderId === authUser?._id;
-      if (isMine && isScrolledUpRef.current) {
-        flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
-        isScrolledUpRef.current = false;
-        setShowScrollToBottom(false);
-        setScrolledUnreadCount(0);
-      } else if (!isMine && isScrolledUpRef.current) {
+      if (isMine) {
+        if (isScrolledUpRef.current) {
+          flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+          isScrolledUpRef.current = false;
+          setShowScrollToBottom(false);
+          setScrolledUnreadCount(0);
+        }
+      } else if (isScrolledUpRef.current) {
         setScrolledUnreadCount((c) => c + 1);
       }
     }
@@ -388,7 +420,10 @@ export default function ChatConversationScreen() {
   }, []);
 
   const handleScrollToBottomPress = useCallback(() => {
-    flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    const list = flatListRef.current;
+    if (list) {
+      list.scrollToOffset({ offset: 0, animated: true });
+    }
     isScrolledUpRef.current = false;
     setShowScrollToBottom(false);
     setScrolledUnreadCount(0);
@@ -634,18 +669,44 @@ export default function ChatConversationScreen() {
 
           {isFirstUnread && (
             <View style={styles.unreadDividerContainer}>
-              <View style={[styles.unreadDividerLine, { backgroundColor: theme.primary + '50' }]} />
+              <View
+                style={[
+                  styles.unreadDividerLine,
+                  {
+                    backgroundColor: theme.isDark
+                      ? 'rgba(255,255,255,0.24)'
+                      : 'rgba(15,23,42,0.22)',
+                  },
+                ]}
+              />
               <View
                 style={[
                   styles.unreadBadgePill,
-                  { backgroundColor: theme.base200, borderColor: theme.primary + '70' },
+                  {
+                    backgroundColor: theme.isDark
+                      ? 'rgba(26, 29, 38, 0.92)'
+                      : 'rgba(255, 255, 255, 0.95)',
+                    borderColor: theme.isDark
+                      ? 'rgba(255,255,255,0.16)'
+                      : 'rgba(15,23,42,0.15)',
+                    boxShadow: theme.shadowLevel1,
+                  },
                 ]}
               >
-                <Text style={[styles.unreadDividerText, { color: theme.primary }]}>
-                  Unread Messages
+                <Text style={[styles.unreadDividerText, { color: theme.baseContent }]}>
+                  Unread messages
                 </Text>
               </View>
-              <View style={[styles.unreadDividerLine, { backgroundColor: theme.primary + '50' }]} />
+              <View
+                style={[
+                  styles.unreadDividerLine,
+                  {
+                    backgroundColor: theme.isDark
+                      ? 'rgba(255,255,255,0.24)'
+                      : 'rgba(15,23,42,0.22)',
+                  },
+                ]}
+              />
             </View>
           )}
 
@@ -786,11 +847,11 @@ export default function ChatConversationScreen() {
               data={reversedRows}
               keyExtractor={keyExtractor}
               renderItem={renderItem}
-              initialNumToRender={8}
-              maxToRenderPerBatch={5}
+              initialNumToRender={10}
+              maxToRenderPerBatch={6}
               updateCellsBatchingPeriod={16}
-              windowSize={5}
-              removeClippedSubviews={Platform.OS === 'android'}
+              windowSize={7}
+              removeClippedSubviews={false}
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
               contentContainerStyle={styles.listContent}
@@ -806,24 +867,26 @@ export default function ChatConversationScreen() {
 
           {showScrollToBottom && reversedRows.length > 0 && (
             <SpringPressable
-              onPress={() => {
-                triggerHaptic('selection');
-                handleScrollToBottomPress();
-              }}
+              onPress={handleScrollToBottomPress}
               scaleTo={0.9}
-              haptic={false}
+              haptic="selection"
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="Scroll to newest messages"
-              style={styles.scrollBottomFabWrap}
+              containerStyle={styles.scrollBottomFabWrap}
             >
               <View
                 style={[
                   styles.scrollBottomFab,
                   {
-                    backgroundColor: theme.surfaceRaised,
+                    backgroundColor: theme.isDark
+                      ? 'rgba(26, 29, 38, 0.94)'
+                      : 'rgba(255, 255, 255, 0.96)',
                     boxShadow: theme.shadowLevel1,
-                    borderWidth: Platform.OS === 'android' ? StyleSheet.hairlineWidth : 0,
-                    borderColor: theme.hairline,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.isDark
+                      ? 'rgba(255,255,255,0.12)'
+                      : 'rgba(15,23,42,0.10)',
                   },
                 ]}
               >
@@ -862,6 +925,7 @@ export default function ChatConversationScreen() {
           message={actionTarget.message}
           isSender={Boolean(actionTarget.isSender)}
           peerId={id ? String(id) : ''}
+          peerName={selectedUser?.fullName}
           anchor={actionTarget.anchor || null}
           blurTarget={Platform.OS === 'android' ? undefined : chatBlurTargetRef}
           onClose={() => setActionTarget(null)}
@@ -1149,6 +1213,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
     right: 14,
     bottom: 12,
+    zIndex: 25,
+    elevation: 8,
   },
   scrollBottomFab: {
     width: 42,
@@ -1189,7 +1255,7 @@ const styles = StyleSheet.create({
   unreadDividerContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginVertical: 14,
+    marginVertical: 12,
     paddingHorizontal: 16,
     gap: 10,
   },
@@ -1198,16 +1264,15 @@ const styles = StyleSheet.create({
     height: 1,
   },
   unreadBadgePill: {
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 12,
-    borderWidth: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   unreadDividerText: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.5,
-    textTransform: 'uppercase',
+    fontSize: 11.5,
+    fontWeight: '600',
+    letterSpacing: 0.1,
   },
   emptyContainer: {
     flex: 1,

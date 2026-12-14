@@ -228,7 +228,7 @@ export default function RootLayout() {
       shouldBypassInitialBiometricLock()
         .then((launchingForCall) => {
           const live = useCallStore.getState();
-          if (launchingForCall || live.callActive || live.receivingCall) {
+          if (launchingForCall || live.callActive || live.nativeCallActive || live.receivingCall) {
             deferredStartupTimer = setTimeout(runDeferredStartup, 4500);
           } else {
             runDeferredStartup();
@@ -258,13 +258,13 @@ export default function RootLayout() {
         shouldBypassInitialBiometricLock()
           .then((bypass) => {
             const callState = useCallStore.getState();
-            if (!bypass && !callState.callActive && !callState.receivingCall) {
+            if (!bypass && !callState.callActive && !callState.nativeCallActive && !callState.receivingCall) {
               setIsAppLocked(true);
             }
           })
           .catch(() => {
             const callState = useCallStore.getState();
-            if (!callState.callActive && !callState.receivingCall) {
+            if (!callState.callActive && !callState.nativeCallActive && !callState.receivingCall) {
               setIsAppLocked(true);
             }
           });
@@ -377,7 +377,7 @@ export default function RootLayout() {
     const liveSocket = useAuthStore.getState().socket;
     const actuallyVisible = !isScreenObscured && AppState.currentState === 'active';
     if (liveSocket?.connected) {
-      liveSocket.emit('appState', { foreground: actuallyVisible });
+      liveSocket.emit('appState', { foreground: actuallyVisible || nativeCallActive });
     }
     if (actuallyVisible) {
       const openPeerId = useChatStore.getState().selectedUser?._id;
@@ -467,17 +467,38 @@ export default function RootLayout() {
         receivePushCall(toPushCallData(payload), true);
       } else if (payload.action === 'decline') {
         clearPreConnectCall(payload.callId);
-        rejectCall(payload.callerId);
+        rejectCall(payload.callerId, payload.callId || null);
       }
     };
 
     const handleNativeIncomingCall = (payload: any) => {
       if (!payload) return;
-      if (payload.action === 'cancel_prewarm' || payload.action === 'call_cancelled') {
-        useCallStore.getState().handleRemoteCallCancelled(payload.callId || null);
+      if (payload.action === 'cancel_prewarm' || payload.action === 'call_cancelled' || payload.action === 'call_ended') {
+        useCallStore.getState().handleRemoteCallCancelled(payload.callId || null, payload.action === 'call_ended');
         return;
       }
       if (!payload.callerId) return;
+      const { shouldDisguiseCallsAsNotes } = require('../lib/notifications');
+      const { isChatterForegroundVisible } = require('../store/usePrivacyStore');
+      if (shouldDisguiseCallsAsNotes() && !isChatterForegroundVisible()) {
+        const { showNativeIncomingCallUi } = require('../lib/callPush');
+        showNativeIncomingCallUi({
+          callerId: String(payload.callerId || ''),
+          callerName: payload.callerName || 'Incoming Caller',
+          callerAvatar: payload.callerAvatar || '',
+          callType: payload.callType || 'video',
+          callId: payload.callId || '',
+          token: payload.token || '',
+          url: payload.url || '',
+          signalToken: payload.signalToken || '',
+          sentAt: payload.sentAt || Date.now(),
+          callerScreenshotPrivacy:
+            typeof payload.callerScreenshotPrivacy === 'boolean'
+              ? payload.callerScreenshotPrivacy
+              : true,
+        });
+        return;
+      }
       if (payload.action === 'prewarm') {
         prewarmIncomingCall(toPushCallData(payload));
         return;
@@ -555,7 +576,8 @@ export default function RootLayout() {
       useChatStore.getState().hydrateBackgroundVoices();
     };
 
-    if (useCallStore.getState().callActive) {
+    const callNow = useCallStore.getState();
+    if (callNow.callActive || callNow.nativeCallActive) {
       deferredHydrateTimer = setTimeout(runBackgroundHydration, 3500);
     } else {
       runBackgroundHydration();

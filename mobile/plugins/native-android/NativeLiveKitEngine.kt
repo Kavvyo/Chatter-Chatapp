@@ -4,10 +4,14 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.MediaRecorder
 import android.media.ToneGenerator
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.telecom.DisconnectCause
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.facebook.proguard.annotations.DoNotStrip
@@ -31,10 +35,12 @@ import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.participant.VideoTrackPublishDefaults
 import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoCaptureParameter
@@ -57,6 +63,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import livekit.org.webrtc.EglBase
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.RtpParameters
+import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -92,6 +99,7 @@ data class NativeCallSnapshot(
   val signalToken: String = "",
   val callerScreenshotPrivacy: Boolean = true,
   val isOnExternalHold: Boolean = false,
+  val remoteOnHold: Boolean = false,
 )
 
 /**
@@ -121,7 +129,9 @@ object NativeLiveKitEngine {
    * AudioFocus or forces MODE_IN_COMMUNICATION before the user actually taps Accept.
    */
   private class DeferredCallAudioHandler(context: Context) : AudioHandler {
-    val delegate = AudioSwitchHandler(context.applicationContext).apply {
+    private val appCtx = context.applicationContext
+
+    val delegate = AudioSwitchHandler(appCtx).apply {
       loggingEnabled = false
       manageAudioFocus = true
       audioMode = AudioManager.MODE_IN_COMMUNICATION
@@ -139,8 +149,114 @@ object NativeLiveKitEngine {
     @Volatile
     private var listenerRegistered: Boolean = false
 
+    @Volatile
+    private var focusListenerRegistered: Boolean = false
+
+    @Volatile
+    private var pausedForExternalHold: Boolean = false
+
+    @Volatile
+    private var routeActivatedAtMs: Long = 0L
+
+    private fun hasExternalHeadsetConnected(am: AudioManager): Boolean {
+      return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+          outputs.any { dev ->
+            when (dev.type) {
+              AudioDeviceInfo.TYPE_WIRED_HEADSET,
+              AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+              AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+              AudioDeviceInfo.TYPE_USB_DEVICE -> true
+              else -> {
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && dev.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+                  (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dev.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                  (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+              }
+            }
+          }
+        } else {
+          @Suppress("DEPRECATION")
+          am.isWiredHeadsetOn || am.isBluetoothScoOn
+        }
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    fun hasExternalAudioAccessory(): Boolean {
+      val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+      return hasExternalHeadsetConnected(am)
+    }
+
+    /**
+     * Synchronously primes MODE_IN_COMMUNICATION, clears any stale hardware mic mute, and
+     * binds the communication output route (Speakerphone vs Earpiece when no headset is attached)
+     * BEFORE AudioSwitchHandlerThread finishes enumerating — guaranteeing Android's Audio HAL
+     * opens AudioRecord/AudioTrack on the calibrated far-field speakerphone mic & AEC path
+     * instead of close-talk handset calibration.
+     */
+    private fun primeImmediateCommunicationRoute(useSpeaker: Boolean) {
+      try {
+        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+          am.isMicrophoneMute = false
+        } catch (_: Throwable) {
+        }
+        if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+          am.mode = AudioManager.MODE_IN_COMMUNICATION
+        }
+        if (!hasExternalHeadsetConnected(am)) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val wantedType = if (useSpeaker) {
+              AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            } else {
+              AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            }
+            val targetDev = am.availableCommunicationDevices.firstOrNull { it.type == wantedType }
+            if (targetDev != null) {
+              am.setCommunicationDevice(targetDev)
+            }
+          } else {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = useSpeaker
+          }
+        }
+      } catch (_: Throwable) {
+      }
+    }
+
+    /**
+     * Brief settle guard (~65ms max) after [activate] so Android's Audio HAL finishes applying
+     * MODE_IN_COMMUNICATION + Speakerphone mic calibration before WebRTC opens AudioRecord.
+     */
+    suspend fun awaitRouteSettled() {
+      val activatedAt = routeActivatedAtMs
+      if (activatedAt <= 0L) return
+      val remaining = 65L - (System.currentTimeMillis() - activatedAt)
+      if (remaining > 0L) {
+        delay(remaining)
+      }
+    }
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+      when (focusChange) {
+        // Never hold a voice call on AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK (notification pings / system clicks)!
+        AudioManager.AUDIOFOCUS_LOSS,
+        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+          CallPushBridge.onAudioFocusChanged(appCtx, hasFocus = false)
+        }
+        AudioManager.AUDIOFOCUS_GAIN,
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE -> {
+          CallPushBridge.onAudioFocusChanged(appCtx, hasFocus = true)
+        }
+      }
+    }
+
     override fun start() {
-      if (allowedToRun && !started) {
+      if (allowedToRun && !started && !pausedForExternalHold) {
         started = true
         try {
           delegate.start()
@@ -153,6 +269,14 @@ object NativeLiveKitEngine {
     override fun stop() {
       allowedToRun = false
       explicitSpeakerOverride = false
+      pausedForExternalHold = false
+      if (focusListenerRegistered) {
+        focusListenerRegistered = false
+        try {
+          delegate.unregisterOnAudioFocusChangeListener(audioFocusListener)
+        } catch (_: Throwable) {
+        }
+      }
       if (started) {
         started = false
         try {
@@ -160,22 +284,75 @@ object NativeLiveKitEngine {
         } catch (_: Throwable) {
         }
       }
+      routeActivatedAtMs = 0L
+      try {
+        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            am.clearCommunicationDevice()
+          } else {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+          }
+        }
+      } catch (_: Throwable) {
+      }
+    }
+
+    /**
+     * Marks audio paused during an external call hold WITHOUT calling `delegate.stop()`
+     * (which would abandon AudioFocus and prevent Android from delivering `AUDIOFOCUS_GAIN`
+     * when the other VoIP/cellular call ends!).
+     */
+    fun pauseForHold() {
+      pausedForExternalHold = true
+    }
+
+    /**
+     * Forces a fresh AudioSwitch start (re-applying MODE_IN_COMMUNICATION, AudioFocus, and
+     * BT/Wired/Earpiece/Speaker routing) after an external cellular/VoIP call ends.
+     */
+    fun reactivateAfterHold(useSpeaker: Boolean) {
+      pausedForExternalHold = false
+      if (started) {
+        started = false
+        try {
+          delegate.stop()
+        } catch (_: Throwable) {
+        }
+      }
+      activate(useSpeaker)
+      selectOutput(useSpeaker)
     }
 
     fun activate(useSpeaker: Boolean) {
       allowedToRun = true
-      explicitSpeakerOverride = false
+      pausedForExternalHold = false
+      explicitSpeakerOverride = useSpeaker
+      routeActivatedAtMs = System.currentTimeMillis()
+      primeImmediateCommunicationRoute(useSpeaker)
       applySpeakerPreference(useSpeaker)
+      if (!focusListenerRegistered) {
+        focusListenerRegistered = true
+        try {
+          delegate.registerOnAudioFocusChangeListener(audioFocusListener)
+        } catch (_: Throwable) {
+        }
+      }
       if (!listenerRegistered) {
         listenerRegistered = true
         try {
           delegate.registerAudioDeviceChangeListener { devices, selected ->
-            if (started && explicitSpeakerOverride && selected !is AudioDevice.Speakerphone) {
-              val spk = devices.firstOrNull { it is AudioDevice.Speakerphone }
-              if (spk != null) {
-                try {
-                  delegate.selectDevice(spk)
-                } catch (_: Throwable) {
+            if (started && !pausedForExternalHold && explicitSpeakerOverride && selected !is AudioDevice.Speakerphone) {
+              // Keep Bluetooth / Wired headset priority when connected; only enforce speaker over earpiece
+              val hasExternal = devices.any { it is AudioDevice.BluetoothHeadset || it is AudioDevice.WiredHeadset }
+              if (!hasExternal) {
+                val spk = devices.firstOrNull { it is AudioDevice.Speakerphone }
+                if (spk != null) {
+                  try {
+                    delegate.selectDevice(spk)
+                  } catch (_: Throwable) {
+                  }
                 }
               }
             }
@@ -214,17 +391,28 @@ object NativeLiveKitEngine {
     fun selectOutput(useSpeaker: Boolean) {
       explicitSpeakerOverride = useSpeaker
       applySpeakerPreference(useSpeaker)
-      if (!started) return
+      if (!started || pausedForExternalHold) return
       try {
+        val available = delegate.availableAudioDevices
         if (useSpeaker) {
-          val spk = delegate.availableAudioDevices.firstOrNull { it is AudioDevice.Speakerphone }
+          val spk = available.firstOrNull { it is AudioDevice.Speakerphone }
           if (spk != null) {
             delegate.selectDevice(spk)
+          } else {
+            primeImmediateCommunicationRoute(true)
           }
         } else {
-          // Clear any sticky speaker override so AudioSwitch cleanly auto-routes
-          // Bluetooth > Wired Headset > Earpiece and adapts immediately on hot-plug/unplug!
-          delegate.selectDevice(null)
+          // NEVER pass null to AbstractAudioSwitch.selectDevice(null) — Twilio AudioSwitch sets
+          // selectedAudioDevice = null and skips onActivate(), leaving speaker stuck ON!
+          // Explicitly select highest-priority non-speaker route: Bluetooth > Wired Headset > Earpiece.
+          val target = available.firstOrNull { it is AudioDevice.BluetoothHeadset }
+            ?: available.firstOrNull { it is AudioDevice.WiredHeadset }
+            ?: available.firstOrNull { it is AudioDevice.Earpiece }
+          if (target != null) {
+            delegate.selectDevice(target)
+          } else {
+            primeImmediateCommunicationRoute(false)
+          }
         }
       } catch (_: Throwable) {
       }
@@ -232,11 +420,17 @@ object NativeLiveKitEngine {
   }
 
   private const val TAG = "ChatterCall"
+  private const val HOLD_DATA_TOPIC = "chatter.call.hold"
+  private const val END_DATA_TOPIC = "chatter.call.end"
+  // Industry speech sweetspot (32 kbps Opus mono + RFC 2198 RED): studio-clear human voice
+  // without 48k Music + RED packet bloat that causes NetEq jitter bursts during video calls.
+  private const val VOICE_AUDIO_BITRATE_BPS = 32_000
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val mainHandler = Handler(Looper.getMainLooper())
   private val sessionGen = AtomicLong(0L)
   private val isConnectingAttempt = AtomicBoolean(false)
+  private val isEndingCall = AtomicBoolean(false)
   private val webRtcWarmedUp = AtomicBoolean(false)
   private val listeners = CopyOnWriteArrayList<Listener>()
   private val eglLock = Any()
@@ -298,7 +492,13 @@ object NativeLiveKitEngine {
   private var remoteLeftGraceJob: Job? = null
 
   @Volatile
+  private var emptyRoomWatchdogJob: Job? = null
+
+  @Volatile
   private var audioHealthJob: Job? = null
+
+  @Volatile
+  private var videoAutoPausedForNetwork: Boolean = false
 
   @Volatile
   private var publishTracksJob: Job? = null
@@ -525,7 +725,23 @@ object NativeLiveKitEngine {
 
   fun isCallActive(): Boolean = snapshot.active
 
+  fun isCallActiveForRoom(roomName: String?): Boolean {
+    if (!snapshot.active) return false
+    if (roomName.isNullOrBlank()) return true
+    return snapshot.roomName == roomName.trim()
+  }
+
   fun getActiveRoomName(): String = if (snapshot.active) snapshot.roomName else ""
+
+  /**
+   * Brings [ActiveCallActivity] back to the foreground when the user taps "Return to call"
+   * from a chat header or the chat list while a Pure Native call is active/minimized.
+   */
+  fun reopenActiveCallUi(context: Context): Boolean {
+    if (!snapshot.active) return false
+    launchActiveCallActivity(context.applicationContext)
+    return true
+  }
 
   fun getLocalVideoTrack(): VideoTrack? = currentLocalVideoTrack
 
@@ -646,6 +862,15 @@ object NativeLiveKitEngine {
           return@launch
         }
 
+        // Pre-connect ICE + DTLS + WebSocket silently during ringing with autoSubscribe = false so
+        // WebRtcAudioTrack NEVER initializes while Android is still in MODE_NORMAL/ringing (which
+        // causes speakerphone crackling on Qualcomm/MediaTek/Honor HALs when Accept switches to
+        // MODE_IN_COMMUNICATION!). On Accept tap, subscribeAllRemoteTracks() runs over the already-open
+        // single PeerConnection immediately after MODE_IN_COMMUNICATION + Speakerphone is active.
+        try {
+          newRoom.setSpeakerMute(true)
+        } catch (_: Throwable) {
+        }
         startRoomEventCollector(newRoom, gen, appCtx)
         Log.i(TAG, "prewarmIncoming: connecting room=$callId transport=$transport")
         val ok = connectRoomWithCellularFallback(
@@ -669,7 +894,11 @@ object NativeLiveKitEngine {
    * (or accepts in foreground). Promotes the pre-connected room immediately and launches
    * pure-native [ActiveCallActivity] with zero splash screen and zero React Native boot.
    */
-  fun acceptIncomingCall(context: Context, payload: NativeCallActionPayload) {
+  fun acceptIncomingCall(
+    context: Context,
+    payload: NativeCallActionPayload,
+    launchActivity: Boolean = true,
+  ) {
     val callId = payload.callId.trim()
     val callerId = payload.callerId.trim()
     if (callId.isEmpty() || callerId.isEmpty()) return
@@ -682,7 +911,9 @@ object NativeLiveKitEngine {
 
     // Deduplicate double Accept taps (e.g. IncomingCallActivity + MainActivity intent)
     if (snapshot.active && snapshot.roomName == callId) {
-      launchActiveCallActivity(appCtx)
+      if (launchActivity) {
+        launchActiveCallActivity(appCtx)
+      }
       return
     }
 
@@ -690,8 +921,13 @@ object NativeLiveKitEngine {
     val initialSpeaker = normalizedType == "video"
     val callerName = payload.callerName.trim().ifEmpty { "Incoming Caller" }
 
-    // 1. Mark accepted, promote FGS to MICROPHONE (+ CAMERA) immediately, and send HTTP accept at t=0ms
+    // 1. Mark accepted, register/activate Telecom connection, promote FGS to MICROPHONE (+ CAMERA),
+    //    and send HTTP accept at t=0ms
     CallPushBridge.markAcceptInitiated(callId)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.registerIncomingCall(appCtx, callId, callerName, normalizedType == "video")
+      ChatterConnectionService.markCallActive(callId)
+    }
     CallPushBridge.promoteIncomingToActiveFgs(
       context = appCtx,
       callerName = callerName,
@@ -716,7 +952,10 @@ object NativeLiveKitEngine {
       .ifEmpty { CallPushBridge.getLastKnownLiveKitUrl(appCtx) }
 
     val canPromote = synchronized(stateLock) {
-      room != null && prewarmRoomName == callId && (effectiveToken.isEmpty() || prewarmToken == effectiveToken)
+      room != null &&
+        prewarmRoomName == callId &&
+        !prewarmToken.isNullOrEmpty() &&
+        (effectiveToken.isEmpty() || prewarmToken == effectiveToken)
     }
 
     val gen: Long
@@ -746,6 +985,9 @@ object NativeLiveKitEngine {
       } catch (t: Throwable) {
         Log.e(TAG, "acceptIncomingCall: createConfiguredRoom failed", t)
         CallPushBridge.stopCallForegroundService(appCtx)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          ChatterConnectionService.endCall(callId, DisconnectCause.ERROR)
+        }
         return
       }
       inFlightPrewarm = null
@@ -757,10 +999,28 @@ object NativeLiveKitEngine {
       Log.i(TAG, "acceptIncomingCall: created fresh room=$callId")
     }
 
-    // 2. Activate communication audio session & native OS monitors (Wi-Fi<->4G handoff, GSM hold, screen-off)
+    // 2. Activate communication audio session BEFORE unmuting/subscribing or opening AudioRecord
+    //    so Android HAL binds the calibrated far-field speakerphone mic & AEC path cleanly.
     acceptTappedAtMs = System.currentTimeMillis()
     targetAudio.activate(initialSpeaker)
+    try {
+      targetRoom.setSpeakerMute(false)
+    } catch (_: Throwable) {
+    }
     CallPushBridge.setNativeCallMonitorsActive(appCtx, true)
+
+    // Pre-warm Android AudioRecord AFTER MODE_IN_COMMUNICATION + Speakerphone settles (~65ms)
+    if (hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
+      scope.launch {
+        try {
+          targetAudio.awaitRouteSettled()
+          if (sessionGen.get() == gen && room === targetRoom && snapshot.active) {
+            targetRoom.localParticipant.getOrCreateDefaultAudioTrack().prewarm()
+          }
+        } catch (_: Throwable) {
+        }
+      }
+    }
 
     // 3. Publish active state & immediately fire media pipeline before launching ActiveCallActivity!
     updateSnapshot(
@@ -788,22 +1048,28 @@ object NativeLiveKitEngine {
       )
     )
 
-    // At t=0ms of Accept tap: if prewarm room is ALREADY connected, subscribe & publish immediately.
-    // Otherwise connectJob waits until Room.State.CONNECTED so we never collide tracks mid-handshake.
-    if (targetRoom.state == Room.State.CONNECTED) {
-      subscribeAllRemoteTracks(targetRoom)
-      launchInitialTracksPublish(appCtx, targetRoom, gen)
+    // Launch ActiveCallActivity BEFORE publishing camera so Android 12–16 sees ActiveCallActivity
+    // moving to TOP/RESUMED before Camera2 opens (fixes in-app video answer camera eviction/no-video).
+    CallPushBridge.emitNativeCallStateToJs(snapshot)
+    if (launchActivity) {
+      launchActiveCallActivity(appCtx)
     }
 
-    CallPushBridge.emitNativeCallStateToJs(snapshot)
-    launchActiveCallActivity(appCtx)
+    // At t=0ms of Accept tap: if prewarm room is ALREADY connected, subscribe & publish immediately!
+    if (targetRoom.state == Room.State.CONNECTED) {
+      subscribeAllRemoteTracks(targetRoom)
+      syncTracksFromRoom(targetRoom)
+      checkMediaReady(targetRoom, gen, appCtx)
+      launchInitialTracksPublish(appCtx, targetRoom, gen)
+      startEmptyRoomWatchdog(appCtx, targetRoom, gen)
+    }
 
     // 4. Finish connect (0ms if already prewarmed!) -> subscribe all remote tracks -> publish mic & cam
     connectJob?.cancel()
     connectJob = scope.launch {
       try {
         if (inFlightPrewarm != null && inFlightPrewarm.isActive) {
-          val joined = withTimeoutOrNull(6000L) {
+          val joined = withTimeoutOrNull(3000L) {
             inFlightPrewarm.join()
             true
           } ?: false
@@ -817,9 +1083,9 @@ object NativeLiveKitEngine {
         }
         if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return@launch
 
-        // If prewarm signaling finished and ICE is actively completing, wait for it instead of reconnecting!
+        // If prewarm signaling finished and ICE is actively completing, wait briefly instead of reconnecting!
         if (targetRoom.state == Room.State.CONNECTING) {
-          awaitRoomConnected(targetRoom, gen, 4500L)
+          awaitRoomConnected(targetRoom, gen, 2500L)
         }
         if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return@launch
 
@@ -853,6 +1119,7 @@ object NativeLiveKitEngine {
         subscribeAllRemoteTracks(targetRoom)
         syncTracksFromRoom(targetRoom)
         checkMediaReady(targetRoom, gen, appCtx)
+        startEmptyRoomWatchdog(appCtx, targetRoom, gen)
 
         // Ensure local mic (+ camera if video) publish is running (0ms no-op if already launched!)
         launchInitialTracksPublish(appCtx, targetRoom, gen)
@@ -903,6 +1170,9 @@ object NativeLiveKitEngine {
       hasCamera = normalizedType == "video",
       connectedAtMs = 0L,
     )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.registerOutgoingCall(appCtx, cleanRoom, resolvedName, normalizedType == "video")
+    }
 
     val transport = CallPushBridge.getCurrentNetworkTransport(appCtx)
     val deferredAudio = DeferredCallAudioHandler(appCtx)
@@ -911,6 +1181,9 @@ object NativeLiveKitEngine {
     } catch (t: Throwable) {
       Log.e(TAG, "startOutgoingCall: createConfiguredRoom failed", t)
       CallPushBridge.stopCallForegroundService(appCtx)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        ChatterConnectionService.endCall(cleanRoom, DisconnectCause.ERROR)
+      }
       return
     }
     deferredAudio.activate(initialSpeaker)
@@ -921,6 +1194,20 @@ object NativeLiveKitEngine {
       audioHandler = deferredAudio
     }
     startRoomEventCollector(newRoom, gen, appCtx)
+
+    // Pre-warm Android AudioRecord AFTER MODE_IN_COMMUNICATION + Speakerphone route settles
+    // so video calls always capture via the far-field speakerphone mic calibration instead of handset gain.
+    if (hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
+      scope.launch {
+        try {
+          deferredAudio.awaitRouteSettled()
+          if (sessionGen.get() == gen && room === newRoom) {
+            newRoom.localParticipant.getOrCreateDefaultAudioTrack().prewarm()
+          }
+        } catch (_: Throwable) {
+        }
+      }
+    }
 
     // Pre-warm LiveKit DNS + TLS + nearest regional edge socket at t=0ms in parallel with `callUser` signaling
     val knownLkUrl = CallPushBridge.getLastKnownLiveKitUrl(appCtx)
@@ -1066,8 +1353,13 @@ object NativeLiveKitEngine {
   fun onPermissionsGranted(context: Context) {
     val appCtx = context.applicationContext
     appContextRef = appCtx
+    if (!snapshot.active) return
+    // CRITICAL: Always upgrade CallForegroundService immediately after RECORD_AUDIO / CAMERA grant
+    // so Android 14–16 grants FOREGROUND_SERVICE_TYPE_MICROPHONE / CAMERA even if initial
+    // startForeground ran before the permission prompt completed!
+    updateOngoingFgs()
     val targetRoom = room ?: return
-    if (!snapshot.active || targetRoom.state != Room.State.CONNECTED) return
+    if (targetRoom.state != Room.State.CONNECTED) return
     val gen = sessionGen.get()
     // Route through deduplicated launchInitialTracksPublish so we NEVER open two Camera2 sessions in parallel!
     launchInitialTracksPublish(appCtx, targetRoom, gen)
@@ -1075,8 +1367,8 @@ object NativeLiveKitEngine {
 
   /**
    * Called from [ActiveCallActivity.onResume] once the call UI is genuinely in the foreground.
-   * Recovers local camera capture if an earlier background/lock-screen accept attempt was rejected
-   * by Android 14/15 background camera restrictions.
+   * Ensures Android 14–16 FOREGROUND_SERVICE_TYPE_MICROPHONE is promoted from TOP Activity state,
+   * and recovers both local microphone and camera capture if a lock-screen/background accept missed them.
    */
   fun onActivityResumed(context: Context) {
     val appCtx = context.applicationContext
@@ -1084,25 +1376,53 @@ object NativeLiveKitEngine {
     if (!snapshot.active) return
     val targetRoom = room ?: return
     val gen = sessionGen.get()
+
+    // If CallForegroundService fell back to PHONE_CALL-only during background/lock-screen accept,
+    // immediately re-promote now that ActiveCallActivity is RESUMED/TOP so screen-off NEVER silences mic!
+    if (
+      (!CallForegroundService.hasMicrophoneFgsCapability && hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) ||
+      (snapshot.callType == "video" && !snapshot.isCameraOff && !CallForegroundService.hasCameraFgsCapability && hasPermission(appCtx, Manifest.permission.CAMERA))
+    ) {
+      Log.i(TAG, "onActivityResumed: upgrading FGS from TOP Activity to acquire MICROPHONE/CAMERA capability")
+      updateOngoingFgs()
+    }
+
     if (cameraAutoPausedForPrivacy) {
       setCameraAutoPaused(false)
     }
-    if (
-      snapshot.callType == "video" &&
-      !snapshot.isCameraOff &&
-      !snapshot.isOnExternalHold &&
-      targetRoom.state == Room.State.CONNECTED &&
-      hasPermission(appCtx, Manifest.permission.CAMERA)
-    ) {
+
+    if (targetRoom.state == Room.State.CONNECTED && !snapshot.isOnExternalHold) {
       scope.launch {
-        if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isCameraOff || cameraAutoPausedForPrivacy) {
+        if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isOnExternalHold) {
           return@launch
         }
-        val camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
-        if (camPub == null || camPub.track == null || camPub.muted) {
-          ensureLocalCameraPublished(appCtx, targetRoom, gen)
-          syncTracksFromRoom(targetRoom)
+        // Recover local microphone if initial publish failed before permission or FGS promotion
+        if (!snapshot.isMicMuted && hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
+          val micPub = targetRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
+          if (micPub == null || micPub.track == null || micPub.muted) {
+            awaitOngoingFgsReady(450L)
+            try {
+              val ok = targetRoom.localParticipant.setMicrophoneEnabled(true)
+              Log.i(TAG, "onActivityResumed: recovered microphone published=$ok")
+            } catch (t: Throwable) {
+              Log.w(TAG, "onActivityResumed: mic recovery failed: ${t.message}")
+            }
+          }
         }
+        // Recover local camera if video call is unmuted
+        if (
+          snapshot.callType == "video" &&
+          !snapshot.isCameraOff &&
+          !cameraAutoPausedForPrivacy &&
+          !videoAutoPausedForNetwork &&
+          hasPermission(appCtx, Manifest.permission.CAMERA)
+        ) {
+          val camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+          if (camPub == null || camPub.track == null || camPub.muted) {
+            ensureLocalCameraPublished(appCtx, targetRoom, gen)
+          }
+        }
+        syncTracksFromRoom(targetRoom)
       }
     }
   }
@@ -1133,8 +1453,14 @@ object NativeLiveKitEngine {
       cameraAutoPausedForPrivacy = false
       releasePreviewTrack()
     }
-    val nextType = if (!nextCameraOff && snapshot.callType == "voice") "video" else snapshot.callType
-    updateSnapshot(snapshot.copy(isCameraOff = nextCameraOff, callType = nextType))
+    val upgradingToVideo = !nextCameraOff && snapshot.callType == "voice"
+    val nextType = if (upgradingToVideo) "video" else snapshot.callType
+    val shouldAutoSpeaker = upgradingToVideo && !snapshot.isSpeakerOn && audioHandler?.hasExternalAudioAccessory() != true
+    val nextSpeaker = if (shouldAutoSpeaker) true else snapshot.isSpeakerOn
+    updateSnapshot(snapshot.copy(isCameraOff = nextCameraOff, callType = nextType, isSpeakerOn = nextSpeaker))
+    if (shouldAutoSpeaker) {
+      audioHandler?.selectOutput(true)
+    }
     updateOngoingFgs()
     val targetRoom = room ?: return
     val appCtx = appContextRef
@@ -1145,7 +1471,11 @@ object NativeLiveKitEngine {
           return@launch
         }
         cameraMutex.withLock {
-          targetRoom.localParticipant.setCameraEnabled(!nextCameraOff)
+          val desiredEnabled = !snapshot.isCameraOff &&
+            !snapshot.isOnExternalHold &&
+            !cameraAutoPausedForPrivacy &&
+            !videoAutoPausedForNetwork
+          targetRoom.localParticipant.setCameraEnabled(desiredEnabled)
         }
         syncTracksFromRoom(targetRoom)
       } catch (t: Throwable) {
@@ -1155,29 +1485,105 @@ object NativeLiveKitEngine {
   }
 
   /**
-   * Automatically pauses local mic & camera when an external GSM/SIM phone call or another VoIP
-   * app takes Android AudioFocus, and seamlessly restores them once the external call finishes.
+   * Updates remote hold status received via Socket.IO `callHold` or LiveKit DataChannel.
+   */
+  fun setRemoteCallHold(roomName: String?, onHold: Boolean) {
+    if (!snapshot.active) return
+    if (!roomName.isNullOrBlank() && snapshot.roomName != roomName.trim()) return
+    if (snapshot.remoteOnHold == onHold) return
+    updateSnapshot(snapshot.copy(remoteOnHold = onHold))
+  }
+
+  private fun setRemoteAudioPlayoutMuted(targetRoom: Room, muted: Boolean) {
+    try {
+      targetRoom.setSpeakerMute(muted)
+    } catch (_: Throwable) {
+    }
+    try {
+      for (participant in targetRoom.remoteParticipants.values) {
+        for (pub in participant.audioTrackPublications) {
+          val remotePub = pub.first as? RemoteTrackPublication
+          val remoteAudio = pub.second as? RemoteAudioTrack
+          try {
+            remoteAudio?.setVolume(if (muted) 0.0 else 1.0)
+          } catch (_: Throwable) {
+          }
+          try {
+            remotePub?.setEnabled(!muted)
+          } catch (_: Throwable) {
+          }
+        }
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  /**
+   * Automatically pauses local mic, camera, AND remote speaker playout when an external GSM/SIM
+   * phone call or another VoIP app (WhatsApp/Telegram/etc.) takes Android Telecom or AudioFocus,
+   * notifies the peer "On hold" via LiveKit DataChannel + HTTP signal, and cleanly restores
+   * audio focus, routing, and media once the external call finishes.
    */
   fun setExternalCallHold(onHold: Boolean) {
     if (!snapshot.active) return
     if (snapshot.isOnExternalHold == onHold) return
     val targetRoom = room ?: return
     val appCtx = appContextRef
+    val snap = snapshot
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.markCallHold(snap.roomName, onHold)
+    }
 
     if (onHold) {
-      preHoldMicMuted = snapshot.isMicMuted
-      preHoldCameraOff = snapshot.isCameraOff
-      Log.i(TAG, "setExternalCallHold(true): pausing Chatter mic/cam for external GSM call")
-      updateSnapshot(snapshot.copy(isOnExternalHold = true))
+      preHoldMicMuted = snap.isMicMuted
+      preHoldCameraOff = snap.isCameraOff
+      Log.i(TAG, "setExternalCallHold(true): holding Chatter mic/speaker/cam for external call")
+      updateSnapshot(snap.copy(isOnExternalHold = true))
+      updateOngoingFgs()
+
+      // Immediately silence remote audio playout & release AudioFocus so both calls NEVER mix!
+      setRemoteAudioPlayoutMuted(targetRoom, muted = true)
+      try {
+        targetRoom.setMicrophoneMute(true)
+      } catch (_: Throwable) {
+      }
+      audioHandler?.pauseForHold()
+
+      if (appCtx != null && snap.peerId.isNotEmpty() && snap.roomName.isNotEmpty()) {
+        CallPushBridge.sendNativeCallSignal(
+          context = appCtx,
+          action = "hold",
+          callerId = snap.peerId,
+          callId = snap.roomName,
+          signalToken = snap.signalToken,
+        )
+      }
+
       scope.launch {
+        if (!snapshot.active || !snapshot.isOnExternalHold) return@launch
+        try {
+          val holdJson = JSONObject().put("onHold", true).toString().toByteArray(Charsets.UTF_8)
+          targetRoom.localParticipant.publishData(
+            data = holdJson,
+            reliability = DataPublishReliability.RELIABLE,
+            topic = HOLD_DATA_TOPIC,
+          )
+        } catch (_: Throwable) {
+        }
+        if (!snapshot.active || !snapshot.isOnExternalHold) return@launch
         try {
           targetRoom.localParticipant.setMicrophoneEnabled(false)
         } catch (_: Throwable) {
         }
         try {
-          if (!preHoldCameraOff) {
+          if (!preHoldCameraOff && snapshot.isOnExternalHold) {
             cameraMutex.withLock {
-              targetRoom.localParticipant.setCameraEnabled(false)
+              // Re-verify hold state INSIDE cameraMutex so a queued disable coroutine can NEVER
+              // overwrite a subsequent unhold/enable and leave outgoing video permanently off!
+              if (snapshot.active && snapshot.isOnExternalHold) {
+                targetRoom.localParticipant.setCameraEnabled(false)
+              }
             }
           }
         } catch (_: Throwable) {
@@ -1185,20 +1591,52 @@ object NativeLiveKitEngine {
         syncTracksFromRoom(targetRoom)
       }
     } else {
-      Log.i(TAG, "setExternalCallHold(false): resuming Chatter mic/cam after external GSM call")
-      updateSnapshot(snapshot.copy(isOnExternalHold = false))
-      audioHandler?.activate(snapshot.isSpeakerOn)
+      Log.i(TAG, "setExternalCallHold(false): resuming Chatter audio/mic/cam after external call")
+      updateSnapshot(snap.copy(isOnExternalHold = false))
+      updateOngoingFgs()
+
+      // Re-acquire MODE_IN_COMMUNICATION + AudioFocus + speaker/earpiece/BT route BEFORE unmuting
+      audioHandler?.reactivateAfterHold(snap.isSpeakerOn)
+      try {
+        targetRoom.setMicrophoneMute(false)
+      } catch (_: Throwable) {
+      }
+      setRemoteAudioPlayoutMuted(targetRoom, muted = false)
+
+      if (appCtx != null && snap.peerId.isNotEmpty() && snap.roomName.isNotEmpty()) {
+        CallPushBridge.sendNativeCallSignal(
+          context = appCtx,
+          action = "unhold",
+          callerId = snap.peerId,
+          callId = snap.roomName,
+          signalToken = snap.signalToken,
+        )
+      }
+
       scope.launch {
+        if (!snapshot.active || snapshot.isOnExternalHold) return@launch
         try {
-          if (!preHoldMicMuted && !snapshot.isMicMuted && (appCtx == null || hasPermission(appCtx, Manifest.permission.RECORD_AUDIO))) {
+          val unholdJson = JSONObject().put("onHold", false).toString().toByteArray(Charsets.UTF_8)
+          targetRoom.localParticipant.publishData(
+            data = unholdJson,
+            reliability = DataPublishReliability.RELIABLE,
+            topic = HOLD_DATA_TOPIC,
+          )
+        } catch (_: Throwable) {
+        }
+        if (!snapshot.active || snapshot.isOnExternalHold) return@launch
+        try {
+          if (!preHoldMicMuted && !snapshot.isMicMuted && !snapshot.isOnExternalHold && (appCtx == null || hasPermission(appCtx, Manifest.permission.RECORD_AUDIO))) {
             targetRoom.localParticipant.setMicrophoneEnabled(true)
           }
         } catch (_: Throwable) {
         }
         try {
-          if (!preHoldCameraOff && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy && (appCtx == null || hasPermission(appCtx, Manifest.permission.CAMERA))) {
+          if (!preHoldCameraOff && !snapshot.isCameraOff && !snapshot.isOnExternalHold && !cameraAutoPausedForPrivacy && !videoAutoPausedForNetwork && (appCtx == null || hasPermission(appCtx, Manifest.permission.CAMERA))) {
             cameraMutex.withLock {
-              targetRoom.localParticipant.setCameraEnabled(true)
+              if (snapshot.active && !snapshot.isCameraOff && !snapshot.isOnExternalHold && !cameraAutoPausedForPrivacy && !videoAutoPausedForNetwork) {
+                targetRoom.localParticipant.setCameraEnabled(true)
+              }
             }
           }
         } catch (_: Throwable) {
@@ -1221,7 +1659,9 @@ object NativeLiveKitEngine {
         scope.launch {
           try {
             cameraMutex.withLock {
-              targetRoom.localParticipant.setCameraEnabled(false)
+              if (snapshot.active && cameraAutoPausedForPrivacy) {
+                targetRoom.localParticipant.setCameraEnabled(false)
+              }
             }
             syncTracksFromRoom(targetRoom)
           } catch (_: Throwable) {
@@ -1236,7 +1676,9 @@ object NativeLiveKitEngine {
           try {
             if (appCtx != null && hasPermission(appCtx, Manifest.permission.CAMERA)) {
               cameraMutex.withLock {
-                targetRoom.localParticipant.setCameraEnabled(true)
+                if (snapshot.active && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy && !snapshot.isOnExternalHold && !videoAutoPausedForNetwork) {
+                  targetRoom.localParticipant.setCameraEnabled(true)
+                }
               }
               syncTracksFromRoom(targetRoom)
             }
@@ -1265,9 +1707,9 @@ object NativeLiveKitEngine {
       scope.launch {
         try {
           targetRoom.audioTrackPublishDefaults = AudioTrackPublishDefaults(
-            audioBitrate = AudioPresets.SPEECH.maxBitrate,
-            dtx = true,
-            red = false,
+            audioBitrate = VOICE_AUDIO_BITRATE_BPS,
+            dtx = false,
+            red = true,
           )
         } catch (_: Throwable) {
         }
@@ -1341,12 +1783,20 @@ object NativeLiveKitEngine {
     }
   }
 
+  /**
+   * Handles pre-accept `call_cancelled` signals (caller hung up before answer).
+   * Protects an already-accepted active incoming call from a delayed/stale pre-accept FCM cancel.
+   */
   fun handleRemoteCancelled(context: Context, roomName: String?) {
     val cleanId = roomName?.trim().orEmpty()
     val matchesPrewarm = cleanId.isEmpty() || prewarmRoomName == cleanId
     val matchesActive = snapshot.active && (cleanId.isEmpty() || snapshot.roomName == cleanId)
 
     if (matchesActive) {
+      if (!snapshot.isCaller && snapshot.callAccepted && CallPushBridge.isRecentlyAcceptedCall(snapshot.roomName)) {
+        Log.i(TAG, "handleRemoteCancelled ignored for recently accepted room=${snapshot.roomName}")
+        return
+      }
       Log.i(TAG, "handleRemoteCancelled: ending active room=${snapshot.roomName}")
       endCall(context, notifyRemote = false, reason = "ended")
     } else if (matchesPrewarm && prewarmRoomName != null) {
@@ -1354,59 +1804,138 @@ object NativeLiveKitEngine {
     }
   }
 
+  /**
+   * Handles explicit `call_ended` (answered call hung up by remote peer via Socket.IO or FCM).
+   * Always tears down the matching active room cleanly.
+   */
+  fun handleRemoteEnded(context: Context, roomName: String?) {
+    val cleanId = roomName?.trim().orEmpty()
+    val matchesPrewarm = cleanId.isEmpty() || prewarmRoomName == cleanId
+    val matchesActive = snapshot.active && (cleanId.isEmpty() || snapshot.roomName == cleanId)
+
+    if (matchesActive) {
+      Log.i(TAG, "handleRemoteEnded: ending active room=${snapshot.roomName}")
+      endCall(context, notifyRemote = false, reason = "ended")
+    } else if (matchesPrewarm && prewarmRoomName != null) {
+      teardownRoomOnly()
+    }
+  }
+
   fun endCall(context: Context, notifyRemote: Boolean = true, reason: String = "ended") {
-    val appCtx = context.applicationContext
-    appContextRef = appCtx
-
-    val prev = snapshot
-    val wasActive = prev.active
-    if (wasActive) {
-      lastCallEndedAtMs = System.currentTimeMillis()
-      Log.i(TAG, "endCall: room=${prev.roomName} notifyRemote=$notifyRemote reason=$reason")
+    if (!isEndingCall.compareAndSet(false, true)) {
+      return
     }
-    stopRingbackTone()
-    prewarmExpiryJob?.cancel()
-    prewarmExpiryJob = null
-    mediaReadyFallbackJob?.cancel()
-    mediaReadyFallbackJob = null
-    remoteLeftGraceJob?.cancel()
-    remoteLeftGraceJob = null
-    audioHealthJob?.cancel()
-    audioHealthJob = null
-    connectJob?.cancel()
-    connectJob = null
+    try {
+      val appCtx = context.applicationContext
+      appContextRef = appCtx
 
-    teardownRoomOnly()
-    CallPushBridge.setNativeCallMonitorsActive(appCtx, false)
-    CallPushBridge.stopCallForegroundService(appCtx)
+      val prev = snapshot
+      val wasActive = prev.active
+      val liveRoomForEndSignal = if (notifyRemote && wasActive) room else null
 
-    if (wasActive) {
-      playShortCueTone(ToneGenerator.TONE_PROP_ACK, 150, 42)
-      updateSnapshot(NativeCallSnapshot(active = false, status = "ended"))
-      CallPushBridge.emitNativeCallStateToJs(snapshot)
-      if (notifyRemote && prev.peerId.isNotEmpty() && prev.roomName.isNotEmpty()) {
-        // Always fire native HTTP end signal (works even if React Native was never booted!)
-        CallPushBridge.sendNativeCallSignal(
-          context = appCtx,
-          action = "end",
-          callerId = prev.peerId,
-          callId = prev.roomName,
-          signalToken = prev.signalToken,
+      // 1. Immediately close ActiveCallActivity at t=0ms (NEVER block UI thread on teardown!)
+      val actToClose = activeActivityRef?.get()
+      if (actToClose != null) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+          try {
+            actToClose.finishAndRemoveTaskSafely()
+          } catch (_: Throwable) {
+          }
+        } else {
+          mainHandler.post {
+            try {
+              actToClose.finishAndRemoveTaskSafely()
+            } catch (_: Throwable) {
+            }
+          }
+        }
+      }
+
+      if (wasActive) {
+        lastCallEndedAtMs = System.currentTimeMillis()
+        Log.i(TAG, "endCall: room=${prev.roomName} notifyRemote=$notifyRemote reason=$reason")
+        // Clear snapshot.active immediately so concurrent callers never double-enter end logic
+        updateSnapshot(NativeCallSnapshot(active = false, status = "ended"))
+      }
+
+      stopRingbackTone()
+      prewarmExpiryJob?.cancel()
+      prewarmExpiryJob = null
+      mediaReadyFallbackJob?.cancel()
+      mediaReadyFallbackJob = null
+      remoteLeftGraceJob?.cancel()
+      remoteLeftGraceJob = null
+      emptyRoomWatchdogJob?.cancel()
+      emptyRoomWatchdogJob = null
+      audioHealthJob?.cancel()
+      audioHealthJob = null
+      connectJob?.cancel()
+      connectJob = null
+
+      // 2. Fire remote hangup signals IMMEDIATELY (DataChannel + HTTP + Socket) before tearing down
+      if (wasActive) {
+        if (notifyRemote && prev.peerId.isNotEmpty() && prev.roomName.isNotEmpty()) {
+          // Fast peer-to-peer WebRTC DataChannel end cue (~50ms delivery even without Socket.IO!)
+          if (liveRoomForEndSignal != null && liveRoomForEndSignal.state == Room.State.CONNECTED) {
+            scope.launch {
+              try {
+                val endBytes = JSONObject().put("ended", true).toString().toByteArray(Charsets.UTF_8)
+                liveRoomForEndSignal.localParticipant.publishData(
+                  data = endBytes,
+                  reliability = DataPublishReliability.RELIABLE,
+                  topic = END_DATA_TOPIC,
+                )
+              } catch (_: Throwable) {
+              }
+            }
+          }
+          // Always fire native HTTP end signal (works even if React Native was never booted!)
+          CallPushBridge.sendNativeCallSignal(
+            context = appCtx,
+            action = "end",
+            callerId = prev.peerId,
+            callId = prev.roomName,
+            signalToken = prev.signalToken,
+          )
+        }
+        CallPushBridge.emitNativeCallStateToJs(snapshot)
+        CallPushBridge.emitNativeCallEndedToJs(
+          roomName = prev.roomName,
+          peerId = prev.peerId,
+          notifyRemote = notifyRemote,
+          reason = reason,
         )
+        playShortCueTone(ToneGenerator.TONE_PROP_ACK, 150, 42)
       }
-      CallPushBridge.emitNativeCallEndedToJs(
-        roomName = prev.roomName,
-        peerId = prev.peerId,
-        notifyRemote = notifyRemote,
-        reason = reason,
-      )
-    }
 
-    mainHandler.post {
-      try {
-        activeActivityRef?.get()?.finishAndRemoveTaskSafely()
-      } catch (_: Throwable) {
+      // 3. Detach renderers & swap state immediately, then run heavy audio/FGS/Telecom teardown off UI thread
+      teardownRoomOnly(delayDisconnectMs = if (liveRoomForEndSignal != null) 120L else 0L)
+      CallPushBridge.clearLastAcceptedCallId(prev.roomName)
+      scope.launch {
+        try {
+          CallPushBridge.setNativeCallMonitorsActive(appCtx, false)
+        } catch (_: Throwable) {
+        }
+        try {
+          CallPushBridge.stopCallForegroundService(appCtx)
+        } catch (_: Throwable) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val cause = when (reason) {
+            "declined" -> DisconnectCause.REJECTED
+            "no_answer" -> DisconnectCause.MISSED
+            "remote_left", "disconnected" -> DisconnectCause.REMOTE
+            "busy" -> DisconnectCause.BUSY
+            else -> DisconnectCause.LOCAL
+          }
+          try {
+            ChatterConnectionService.endCall(prev.roomName.ifEmpty { null }, cause)
+          } catch (_: Throwable) {
+          }
+        }
       }
+    } finally {
+      isEndingCall.set(false)
     }
   }
 
@@ -1512,10 +2041,11 @@ object NativeLiveKitEngine {
     }
   }
 
-  private fun teardownRoomOnly() {
+  private fun teardownRoomOnly(delayDisconnectMs: Long = 0L) {
     sessionGen.incrementAndGet()
     isConnectingAttempt.set(false)
     cameraAutoPausedForPrivacy = false
+    videoAutoPausedForNetwork = false
     eventCollectorJob?.cancel()
     eventCollectorJob = null
     prewarmConnectJob?.cancel()
@@ -1526,6 +2056,8 @@ object NativeLiveKitEngine {
     mediaReadyFallbackJob = null
     remoteLeftGraceJob?.cancel()
     remoteLeftGraceJob = null
+    emptyRoomWatchdogJob?.cancel()
+    emptyRoomWatchdogJob = null
     audioHealthJob?.cancel()
     audioHealthJob = null
     publishTracksJob?.cancel()
@@ -1556,14 +2088,10 @@ object NativeLiveKitEngine {
 
     if (oldRoom != null) {
       val wasConnecting = oldRoom.state == Room.State.CONNECTING
+      val waitMs = if (wasConnecting) 450L else delayDisconnectMs
       scope.launch {
-        // Workaround for upstream livekit-android v2.31.0 PeerConnectionTransport.setRemoteDescription
-        // use-after-free SIGSEGV: if disconnect()/dispose() runs while setRemoteDescription() is
-        // suspended mid-handshake, resuming into pendingCandidates.forEach { addIceCandidate() }
-        // dereferences the freed C++ PeerConnection (0xaaaa...). Letting an in-flight SDP handshake
-        // settle for 450ms in the background (UI & audio are already closed at 0ms) eliminates it.
-        if (wasConnecting) {
-          delay(450L)
+        if (waitMs > 0L) {
+          delay(waitMs)
         }
         try {
           oldRoom.disconnect()
@@ -1575,9 +2103,13 @@ object NativeLiveKitEngine {
         }
       }
     }
-    try {
-      oldAudio?.stop()
-    } catch (_: Throwable) {
+    if (oldAudio != null) {
+      scope.launch {
+        try {
+          oldAudio.stop()
+        } catch (_: Throwable) {
+        }
+      }
     }
   }
 
@@ -1588,18 +2120,21 @@ object NativeLiveKitEngine {
     deferredAudio: DeferredCallAudioHandler,
   ): Room {
     val isWifi = transport == "wifi"
-    // Match the old low-latency WebView build's lean speech & 360p/180p simulcast profile
-    // so neither Wi-Fi nor mobile-data uplinks suffer router/carrier bufferbloat!
-    val audioBitrate = AudioPresets.SPEECH.maxBitrate // 24 kbps clear voice
+    // Clean 1-on-1 VoIP speech sweetspot (32 kbps Opus mono + RFC 2198 RED, DTX disabled):
+    // - Clear natural speech without 48k Music + RED packet bloat causing NetEq jitter/crackling.
+    // - Disabling DTX avoids syllable clipping and false frozen-RTP mic watchdog restarts.
+    val audioBitrate = VOICE_AUDIO_BITRATE_BPS
     val videoCapture = VideoCaptureParameter(
       width = 640,
       height = 360,
       maxFps = if (isWifi) 24 else 20,
     )
+    // Single adaptive H.264 stream (no dual-encode simulcast in 1-to-1 calls!):
+    // Cuts MediaCodec encoder + EGL bus + uplink load in half so audio never crackles or starves.
     val videoEncoding = if (isWifi) {
-      VideoEncoding(maxBitrate = 450_000, maxFps = 24)
+      VideoEncoding(maxBitrate = 550_000, maxFps = 24)
     } else {
-      VideoEncoding(maxBitrate = 300_000, maxFps = 20)
+      VideoEncoding(maxBitrate = 350_000, maxFps = 20)
     }
 
     val roomOptions = RoomOptions(
@@ -1610,6 +2145,7 @@ object NativeLiveKitEngine {
         echoCancellation = true,
         autoGainControl = true,
         highPassFilter = true,
+        // Disable desktop keyboard-clack suppressor which ducks mobile speech consonants on speakerphone
         typingNoiseDetection = false,
       ),
       videoTrackCaptureDefaults = LocalVideoTrackOptions(
@@ -1618,20 +2154,20 @@ object NativeLiveKitEngine {
       ),
       audioTrackPublishDefaults = AudioTrackPublishDefaults(
         audioBitrate = audioBitrate,
-        dtx = true,
-        red = false,
+        dtx = false,
+        red = true,
       ),
       videoTrackPublishDefaults = VideoTrackPublishDefaults(
         videoEncoding = videoEncoding,
-        simulcast = true,
-        simulcastLayers = listOf(VideoPreset169.H180),
+        simulcast = false,
+        simulcastLayers = emptyList(),
         videoCodec = "h264",
         backupCodec = BackupVideoCodec(
           codec = "vp8",
-          encoding = VideoEncoding(maxBitrate = 300_000, maxFps = 20),
+          encoding = VideoEncoding(maxBitrate = 320_000, maxFps = 20),
           simulcast = false,
         ),
-        degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE,
+        degradationPreference = RtpParameters.DegradationPreference.BALANCED,
       ),
     )
 
@@ -1650,12 +2186,23 @@ object NativeLiveKitEngine {
         audioOutputType = AudioType.CallAudioType(),
         audioHandler = deferredAudio,
         javaAudioDeviceModuleCustomizer = { builder ->
-          // Disable OEM hardware NoiseSuppressor (often forces narrowband 8kHz telephone DSP &
-          // double-processes on top of WebRTC's fullband 48kHz software NS), while keeping
-          // hardware AEC and Android's standard VOICE_COMMUNICATION audio path (never force
-          // setUseLowLatency(true) FAST-mixer, which causes HAL underruns & NetEQ jitter-buffer
-          // latency blowup on Honor/Xiaomi/MediaTek devices).
+          // Industry Android VoIP audio sweetspot (WhatsApp / Signal / Google Meet pattern):
+          // 1. Explicit VOICE_COMMUNICATION source for calibrated speakerphone mic + AEC delay path.
+          // 2. Keep OEM Hardware AEC on API 29+ (when natively supported) so loudspeaker echo is
+          //    cancelled cleanly at the HAL before reaching WebRTC.
+          // 3. Disable OEM Hardware NoiseSuppressor: OEM HW NS aggressively crushes far-field
+          //    video-call voices (35–50cm from mic) and introduces metallic crackling on speakerphone.
+          //    WebRTC's C++ NS + AGC2 lifts speech cleanly into the natural -18 dBFS sweetspot.
+          // 4. Explicit setUseLowLatency(false) prevents FAST-mixer AudioTrack underruns/crackling
+          //    when Camera2 + H.264 encoder run concurrently in video calls.
+          val useHwAec = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported()
+          builder.setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+          builder.setUseHardwareAcousticEchoCanceler(useHwAec)
           builder.setUseHardwareNoiseSuppressor(false)
+          builder.setUseLowLatency(false)
+          builder.setUseStereoInput(false)
+          builder.setUseStereoOutput(false)
         },
       ),
     )
@@ -1666,9 +2213,8 @@ object NativeLiveKitEngine {
 
   private fun buildRtcConfig(forceRelay: Boolean): PeerConnection.RTCConfiguration {
     return PeerConnection.RTCConfiguration(emptyList()).apply {
-      // With singlePeerConnection + MAXBUNDLE + REQUIRE there is 1 bundled ICE transport;
-      // a pool size of 2 gives instant pre-gathered candidates without allocating 8x extra sockets.
-      iceCandidatePoolSize = 2
+      // Pre-gather a small candidate pool for instant ICE connectivity checks on 1-RTT single-PC
+      iceCandidatePoolSize = 4
       bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
       rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
       if (forceRelay) {
@@ -1734,18 +2280,22 @@ object NativeLiveKitEngine {
       Attempt(
         url = primaryUrl,
         isRegional = usedRegional,
-        singlePeerConnection = false,
+        // 1-RTT Single PeerConnection (/rtc/v1) so prewarmIncoming shares ONE already-connected
+        // PeerConnection for both Subscribe and Publish (0ms Publisher ICE/DTLS on Accept!).
+        // LiveKit Android SDK 2.31.0 automatically retries legacy dual-PC if a server lacks /rtc/v1.
+        singlePeerConnection = true,
         forceRelay = false,
-        timeoutMs = 5500L,
+        timeoutMs = 4500L,
         delayBeforeMs = 0L,
       ),
       Attempt(
         url = cleanRawUrl,
         isRegional = false,
+        // True canonical dual-PC + TURN/TLS relay fallback for restrictive CGNAT / corporate firewalls
         singlePeerConnection = false,
         forceRelay = true,
-        timeoutMs = 9500L,
-        delayBeforeMs = 120L,
+        timeoutMs = 8500L,
+        delayBeforeMs = 60L,
       ),
     )
 
@@ -1778,7 +2328,7 @@ object NativeLiveKitEngine {
           } ?: false
           val signalMs = System.currentTimeMillis() - attemptStart
           if (signalOk) {
-            val remainingMs = (attempt.timeoutMs - signalMs).coerceAtLeast(2500L)
+            val remainingMs = (attempt.timeoutMs - signalMs).coerceAtLeast(1800L)
             val iceConnected = awaitRoomConnected(targetRoom, gen, remainingMs)
             if (iceConnected && targetRoom.state == Room.State.CONNECTED) {
               val totalMs = System.currentTimeMillis() - attemptStart
@@ -1837,16 +2387,37 @@ object NativeLiveKitEngine {
     }
   }
 
-  private suspend fun awaitOngoingFgsReady(timeoutMs: Long = 250L) {
-    if (CallForegroundService.isOngoingForegroundActive) return
+  private suspend fun awaitOngoingFgsReady(timeoutMs: Long = 450L, requireCamera: Boolean = false) {
+    if (
+      CallForegroundService.isOngoingForegroundActive &&
+      CallForegroundService.hasMicrophoneFgsCapability &&
+      (!requireCamera || CallForegroundService.hasCameraFgsCapability)
+    ) {
+      return
+    }
     withTimeoutOrNull(timeoutMs) {
       suspendCancellableCoroutine<Unit> { cont ->
-        CallForegroundService.whenOngoingForegroundReady(timeoutMs) {
+        CallForegroundService.whenOngoingForegroundReady(timeoutMs, requireCamera = requireCamera) {
           if (cont.isActive) {
             cont.resume(Unit)
           }
         }
       }
+    }
+  }
+
+  /**
+   * Waits briefly (max ~350ms) for [ActiveCallActivity] to attach on in-app video answer so
+   * Camera2 opens while ActiveCallActivity is TOP/RESUMED rather than mid-transition from
+   * MainActivity (which causes Android 12–16 CameraService to evict/silence the camera stream).
+   */
+  private suspend fun awaitActiveCallActivityAttached(gen: Long, timeoutMs: Long = 350L) {
+    if (activeActivityRef?.get() != null) return
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+      if (sessionGen.get() != gen || !snapshot.active) return
+      if (activeActivityRef?.get() != null) return
+      delay(25L)
     }
   }
 
@@ -1879,6 +2450,10 @@ object NativeLiveKitEngine {
     if (inFlightPreview != null && inFlightPreview.isActive) {
       withTimeoutOrNull(1200L) { inFlightPreview.join() }
     }
+    // Ensure ActiveCallActivity is attached AND FGS CAMERA capability is active (when starting
+    // an in-app answered video call) before opening Camera2 so Android never evicts the capture!
+    awaitActiveCallActivityAttached(gen, 350L)
+    awaitOngoingFgsReady(350L, requireCamera = true)
     cameraMutex.withLock {
       try {
         if (
@@ -1887,7 +2462,9 @@ object NativeLiveKitEngine {
           !snapshot.active ||
           snapshot.callType != "video" ||
           snapshot.isCameraOff ||
+          snapshot.isOnExternalHold ||
           cameraAutoPausedForPrivacy ||
+          videoAutoPausedForNetwork ||
           !hasPermission(appCtx, Manifest.permission.CAMERA)
         ) {
           releasePreviewTrackLocked()
@@ -1928,8 +2505,15 @@ object NativeLiveKitEngine {
             Log.i(TAG, "ensureLocalCameraPublished: fallback setCameraEnabled=$ok")
           }
         } else {
-          val ok = targetRoom.localParticipant.setCameraEnabled(true)
-          Log.i(TAG, "ensureLocalCameraPublished: setCameraEnabled=$ok")
+          var ok = targetRoom.localParticipant.setCameraEnabled(true)
+          Log.i(TAG, "ensureLocalCameraPublished: setCameraEnabled attempt #1 ok=$ok")
+          if (!ok && sessionGen.get() == gen && room === targetRoom && snapshot.active && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy) {
+            delay(400L)
+            if (sessionGen.get() == gen && room === targetRoom && snapshot.active && !snapshot.isCameraOff && !cameraAutoPausedForPrivacy) {
+              ok = targetRoom.localParticipant.setCameraEnabled(true)
+              Log.i(TAG, "ensureLocalCameraPublished: setCameraEnabled attempt #2 ok=$ok")
+            }
+          }
         }
       } catch (ce: CancellationException) {
         throw ce
@@ -1962,28 +2546,41 @@ object NativeLiveKitEngine {
     if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return
     val snap = snapshot
 
-    // Wait briefly (0ms if already ready, max 250ms on cold-start accept) so Android 14/15
-    // FOREGROUND_SERVICE_TYPE_MICROPHONE is active before AudioRecord opens.
-    awaitOngoingFgsReady(250L)
+    // Wait briefly (0ms if already ready, max 150ms on cold-start accept) so Android 14–16
+    // FOREGROUND_SERVICE_TYPE_MICROPHONE is active AND MODE_IN_COMMUNICATION + Speakerphone route
+    // has settled before AudioRecord opens.
+    awaitOngoingFgsReady(150L)
+    audioHandler?.awaitRouteSettled()
     if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active) return
 
     // Publish microphone and camera concurrently so incoming video calls stay snappy
     // while cameraMutex prevents any duplicate Camera2 open from racing!
     coroutineScope {
-      if (!snap.isMicMuted && hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
+      if (!snap.isMicMuted && !snap.isOnExternalHold && hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
         launch {
-          try {
-            if (sessionGen.get() == gen && room === targetRoom && snapshot.active && !snapshot.isMicMuted) {
+          val retryDelays = longArrayOf(0L, 250L, 650L)
+          for ((attemptIdx, backoffMs) in retryDelays.withIndex()) {
+            if (backoffMs > 0L) delay(backoffMs)
+            if (sessionGen.get() != gen || room !== targetRoom || !snapshot.active || snapshot.isMicMuted || snapshot.isOnExternalHold) {
+              break
+            }
+            try {
               val t0 = System.currentTimeMillis()
               val ok = targetRoom.localParticipant.setMicrophoneEnabled(true)
               val acceptMs = acceptTappedAtMs
               val sinceAccept = if (acceptMs > 0L) " (sinceAccept=${System.currentTimeMillis() - acceptMs}ms)" else ""
-              Log.i(TAG, "publishInitialLocalTracks: mic published=$ok in ${System.currentTimeMillis() - t0}ms$sinceAccept")
+              Log.i(TAG, "publishInitialLocalTracks: mic attempt #${attemptIdx + 1} published=$ok in ${System.currentTimeMillis() - t0}ms$sinceAccept")
+              if (ok) {
+                val micPub = targetRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
+                if (micPub != null && !micPub.muted) {
+                  break
+                }
+              }
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (t: Throwable) {
+              Log.e(TAG, "publishInitialLocalTracks: mic attempt #${attemptIdx + 1} failed", t)
             }
-          } catch (ce: CancellationException) {
-            throw ce
-          } catch (t: Throwable) {
-            Log.e(TAG, "publishInitialLocalTracks: mic failed", t)
           }
         }
       }
@@ -2043,6 +2640,8 @@ object NativeLiveKitEngine {
           is RoomEvent.ParticipantConnected -> {
             remoteLeftGraceJob?.cancel()
             remoteLeftGraceJob = null
+            emptyRoomWatchdogJob?.cancel()
+            emptyRoomWatchdogJob = null
             if (snapshot.active) {
               subscribeAllRemoteTracks(targetRoom)
               syncTracksFromRoom(targetRoom)
@@ -2096,14 +2695,58 @@ object NativeLiveKitEngine {
 
           is RoomEvent.TrackSubscribed -> {
             if (snapshot.active) {
+              emptyRoomWatchdogJob?.cancel()
+              emptyRoomWatchdogJob = null
               val acceptMs = acceptTappedAtMs
               if (acceptMs > 0L && event.publication.source == Track.Source.MICROPHONE) {
                 Log.i(TAG, "TrackSubscribed(remote audio): sinceAccept=${System.currentTimeMillis() - acceptMs}ms")
               } else if (event.track is VideoTrack) {
                 Log.i(TAG, "TrackSubscribed(remote video): sid=${event.publication.sid} source=${event.publication.source} muted=${event.publication.muted}")
               }
+              // Keep remote audio silenced if we are currently on external Telecom/VoIP hold,
+              // otherwise ensure crisp unity playback gain (1.0) on newly subscribed audio tracks.
+              val remoteAudio = event.track as? RemoteAudioTrack
+              if (remoteAudio != null) {
+                if (snapshot.isOnExternalHold) {
+                  setRemoteAudioPlayoutMuted(targetRoom, muted = true)
+                } else {
+                  try {
+                    remoteAudio.setVolume(1.0)
+                  } catch (_: Throwable) {
+                  }
+                }
+              }
+              // If caller missed Socket.IO `callAccepted`, an unmuted audio track published by the
+              // callee proves callee accepted (prewarm never publishes mic!) — immediately stop
+              // ringback & flip to "connected" instead of streaming audio under ringback until 45s timeout!
+              if (
+                snapshot.isCaller &&
+                !snapshot.callAccepted &&
+                event.publication.source == Track.Source.MICROPHONE &&
+                !event.publication.muted
+              ) {
+                Log.i(TAG, "TrackSubscribed: callee published audio before socket callAccepted -> marking accepted")
+                setRemoteAccepted(snapshot.roomName)
+              }
               syncTracksFromRoom(targetRoom)
               checkMediaReady(targetRoom, gen, appCtx)
+            }
+          }
+
+          is RoomEvent.DataReceived -> {
+            if (snapshot.active && event.topic == HOLD_DATA_TOPIC) {
+              try {
+                val json = JSONObject(String(event.data, Charsets.UTF_8))
+                if (json.has("onHold")) {
+                  val peerOnHold = json.optBoolean("onHold", false)
+                  Log.i(TAG, "DataReceived($HOLD_DATA_TOPIC): remoteOnHold=$peerOnHold")
+                  setRemoteCallHold(snapshot.roomName, peerOnHold)
+                }
+              } catch (_: Throwable) {
+              }
+            } else if (snapshot.active && event.topic == END_DATA_TOPIC) {
+              Log.i(TAG, "DataReceived($END_DATA_TOPIC): remote peer hung up -> ending immediately")
+              handleRemoteEnded(appCtx, snapshot.roomName)
             }
           }
 
@@ -2200,11 +2843,37 @@ object NativeLiveKitEngine {
     }
   }
 
+  /**
+   * Callee safety watchdog: if the callee accepted from a killed-app notification and joined LiveKit
+   * cleanly, yet the caller never arrives (e.g. caller hung up right before joining LiveKit and
+   * callee's Socket.IO isn't booted), end cleanly after 22s instead of stalling on "Connecting...".
+   */
+  private fun startEmptyRoomWatchdog(appCtx: Context, targetRoom: Room, gen: Long) {
+    if (snapshot.isCaller) return
+    if (targetRoom.remoteParticipants.isNotEmpty()) return
+    if (emptyRoomWatchdogJob?.isActive == true) return
+    emptyRoomWatchdogJob = scope.launch {
+      delay(22_000L)
+      if (
+        sessionGen.get() == gen &&
+        room === targetRoom &&
+        snapshot.active &&
+        snapshot.status != "connected" &&
+        targetRoom.remoteParticipants.isEmpty()
+      ) {
+        Log.w(TAG, "Empty room watchdog expired (22s) on callee -> ending room=${snapshot.roomName}")
+        endCall(appCtx, notifyRemote = false, reason = "ended")
+      }
+    }
+  }
+
   private fun markCallConnected(appCtx: Context) {
     mediaReadyFallbackJob?.cancel()
     mediaReadyFallbackJob = null
     prewarmExpiryJob?.cancel()
     prewarmExpiryJob = null
+    emptyRoomWatchdogJob?.cancel()
+    emptyRoomWatchdogJob = null
     stopRingbackTone()
 
     val wasAlreadyConnected = snapshot.status == "connected"
@@ -2216,6 +2885,9 @@ object NativeLiveKitEngine {
         connectedAtMs = connectedAt,
       )
     )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.markCallActive(snapshot.roomName)
+    }
     updateOngoingFgs()
     CallPushBridge.emitNativeCallStateToJs(snapshot)
     if (!wasAlreadyConnected) {
@@ -2232,9 +2904,10 @@ object NativeLiveKitEngine {
   }
 
   /**
-   * Periodic WebRTC outbound audio RTP watchdog (mirrors WhatsApp / Discord frozen-mic self-healer).
-   * Detects silent/stalled Android AudioRecord HALs (0 outbound audio byte progress for ~6s while
-   * connected and unmuted) and automatically restarts the local microphone track up to 3 times.
+   * Periodic WebRTC outbound audio RTP watchdog + audio-first video congestion protector.
+   * Because DTX is disabled, continuous RTP audio flows while unmuted; we require 3 consecutive
+   * stalled 3s ticks (~9s of zero progress) before restarting the mic, and automatically step
+   * down / pause video on sustained POOR/LOST links so Opus audio stays crisp and low-latency.
    */
   private fun startAudioHealthWatchdog(targetRoom: Room, gen: Long) {
     if (audioHealthJob?.isActive == true) return
@@ -2242,10 +2915,19 @@ object NativeLiveKitEngine {
       var lastBytesSent = -1L
       var frozenTicks = 0
       var healCount = 0
-      delay(3500L)
+      var lastVideoBytesSent = -1L
+      var lastVideoFramesEncoded = -1L
+      var frozenVideoTicks = 0
+      var videoHealCount = 0
+      var poorNetTicks = 0
+      var goodNetTicks = 0
+      delay(2500L)
       while (sessionGen.get() == gen && room === targetRoom && snapshot.active) {
         try {
           val s = snapshot
+          val appCtx = appContextRef
+
+          // 1. Outbound audio RTP health check (requires 3 consecutive stalled ticks = ~9s)
           if (s.status == "connected" && !s.isMicMuted && !s.isOnExternalHold && healCount < 3) {
             val micPub = targetRoom.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
             val micTrack = micPub?.track as? LocalAudioTrack
@@ -2266,13 +2948,16 @@ object NativeLiveKitEngine {
               if (curBytes >= 0L) {
                 if (lastBytesSent >= 0L && curBytes <= lastBytesSent) {
                   frozenTicks += 1
-                  if (frozenTicks >= 2) {
+                  if (frozenTicks >= 3) {
                     frozenTicks = 0
                     healCount += 1
-                    Log.w(TAG, "Outbound audio RTP frozen ($curBytes bytes) — auto-restarting mic (#$healCount)")
+                    Log.w(TAG, "Outbound audio RTP frozen ($curBytes bytes for ~9s) — auto-restarting mic (#$healCount)")
                     try {
+                      if (!CallForegroundService.hasMicrophoneFgsCapability) {
+                        updateOngoingFgs()
+                      }
                       targetRoom.localParticipant.setMicrophoneEnabled(false)
-                      delay(120L)
+                      delay(150L)
                       if (sessionGen.get() == gen && room === targetRoom && snapshot.active && !snapshot.isMicMuted && !snapshot.isOnExternalHold) {
                         targetRoom.localParticipant.setMicrophoneEnabled(true)
                         audioHandler?.selectOutput(snapshot.isSpeakerOn)
@@ -2287,6 +2972,17 @@ object NativeLiveKitEngine {
                   lastBytesSent = curBytes
                 }
               }
+            } else if (appCtx != null && hasPermission(appCtx, Manifest.permission.RECORD_AUDIO)) {
+              // Mic track missing/muted while user didn't mute it -> attempt recovery once
+              frozenTicks += 1
+              if (frozenTicks >= 2) {
+                frozenTicks = 0
+                healCount += 1
+                try {
+                  targetRoom.localParticipant.setMicrophoneEnabled(true)
+                } catch (_: Throwable) {
+                }
+              }
             } else {
               frozenTicks = 0
               lastBytesSent = -1L
@@ -2294,6 +2990,160 @@ object NativeLiveKitEngine {
           } else {
             frozenTicks = 0
             lastBytesSent = -1L
+          }
+
+          // 2. Outbound Video RTP health check & auto-recovery: catches any silent Camera2 eviction
+          //    during MainActivity -> ActiveCallActivity in-app video answer (or transient FGS race)
+          //    where the camera publication exists yet encodes/sends 0 frames to the remote peer!
+          if (
+            s.status == "connected" &&
+            s.callType == "video" &&
+            !s.isCameraOff &&
+            !s.isOnExternalHold &&
+            !cameraAutoPausedForPrivacy &&
+            !videoAutoPausedForNetwork &&
+            videoHealCount < 3 &&
+            appCtx != null &&
+            hasPermission(appCtx, Manifest.permission.CAMERA)
+          ) {
+            val camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+            val camTrack = camPub?.track as? LocalVideoTrack
+            if (camTrack == null || camPub.muted) {
+              frozenVideoTicks += 1
+              if (frozenVideoTicks >= 1) {
+                frozenVideoTicks = 0
+                videoHealCount += 1
+                Log.w(TAG, "Outbound video missing/muted while camera ON — auto-publishing camera (#$videoHealCount)")
+                if (!CallForegroundService.hasCameraFgsCapability) {
+                  updateOngoingFgs()
+                }
+                ensureLocalCameraPublished(appCtx, targetRoom, gen)
+                syncTracksFromRoom(targetRoom)
+              }
+              lastVideoBytesSent = -1L
+              lastVideoFramesEncoded = -1L
+            } else {
+              val vReport = camTrack.getRTCStats()
+              var curVBytes = -1L
+              var curVFrames = -1L
+              if (vReport != null) {
+                for (stat in vReport.statsMap.values) {
+                  if (stat.type == "outbound-rtp") {
+                    val kind = (stat.members["kind"] ?: stat.members["mediaType"])?.toString()
+                    if (kind == "video") {
+                      val b = (stat.members["bytesSent"] as? Number)?.toLong() ?: -1L
+                      val f = (stat.members["framesEncoded"] as? Number)?.toLong() ?: -1L
+                      if (b >= 0L) curVBytes = maxOf(curVBytes, b)
+                      if (f >= 0L) curVFrames = maxOf(curVFrames, f)
+                    }
+                  }
+                }
+              }
+              val noProgress =
+                (curVBytes == 0L && curVFrames <= 0L) ||
+                  (lastVideoBytesSent >= 0L && curVBytes >= 0L && curVBytes <= lastVideoBytesSent &&
+                    (lastVideoFramesEncoded < 0L || curVFrames <= lastVideoFramesEncoded))
+              if (noProgress) {
+                frozenVideoTicks += 1
+                if (frozenVideoTicks >= 2) {
+                  frozenVideoTicks = 0
+                  videoHealCount += 1
+                  Log.w(TAG, "Outbound video RTP stalled (bytes=$curVBytes frames=$curVFrames) — auto-restarting camera (#$videoHealCount)")
+                  try {
+                    if (!CallForegroundService.hasCameraFgsCapability) {
+                      updateOngoingFgs()
+                    }
+                    cameraMutex.withLock {
+                      if (
+                        sessionGen.get() == gen &&
+                        room === targetRoom &&
+                        snapshot.active &&
+                        !snapshot.isCameraOff &&
+                        !snapshot.isOnExternalHold &&
+                        !cameraAutoPausedForPrivacy &&
+                        !videoAutoPausedForNetwork
+                      ) {
+                        targetRoom.localParticipant.setCameraEnabled(false)
+                        delay(180L)
+                        if (
+                          sessionGen.get() == gen &&
+                          room === targetRoom &&
+                          snapshot.active &&
+                          !snapshot.isCameraOff &&
+                          !snapshot.isOnExternalHold &&
+                          !cameraAutoPausedForPrivacy &&
+                          !videoAutoPausedForNetwork
+                        ) {
+                          val ok = targetRoom.localParticipant.setCameraEnabled(true)
+                          Log.i(TAG, "Outbound video self-heal restart ok=$ok")
+                        }
+                      }
+                    }
+                    syncTracksFromRoom(targetRoom)
+                  } catch (t: Throwable) {
+                    Log.e(TAG, "Frozen-video self-heal failed", t)
+                  }
+                  lastVideoBytesSent = -1L
+                  lastVideoFramesEncoded = -1L
+                }
+              } else {
+                frozenVideoTicks = 0
+                if (curVBytes >= 0L) lastVideoBytesSent = curVBytes
+                if (curVFrames >= 0L) lastVideoFramesEncoded = curVFrames
+              }
+            }
+          } else {
+            frozenVideoTicks = 0
+            lastVideoBytesSent = -1L
+            lastVideoFramesEncoded = -1L
+          }
+
+          // 3. Audio-First Video Congestion Ladder: single-layer adaptive H.264 with BALANCED
+          //    degradation already scales down resolution/fps smoothly on moderate congestion.
+          //    Only auto-pause local camera on sustained LOST links so video stays reliable like WhatsApp.
+          if (s.status == "connected" && s.callType == "video" && !s.isCameraOff && !s.isOnExternalHold && !cameraAutoPausedForPrivacy) {
+            when (s.connectionQuality) {
+              "lost" -> {
+                poorNetTicks += 1
+                goodNetTicks = 0
+                if (poorNetTicks >= 3 && !videoAutoPausedForNetwork) {
+                  videoAutoPausedForNetwork = true
+                  Log.w(TAG, "Sustained ${s.connectionQuality} link -> auto-pausing local video to protect voice clarity")
+                  try {
+                    cameraMutex.withLock {
+                      if (snapshot.active && videoAutoPausedForNetwork) {
+                        targetRoom.localParticipant.setCameraEnabled(false)
+                      }
+                    }
+                    syncTracksFromRoom(targetRoom)
+                  } catch (_: Throwable) {
+                  }
+                }
+              }
+              "good", "excellent", "poor" -> {
+                poorNetTicks = 0
+                if (videoAutoPausedForNetwork && (s.connectionQuality == "good" || s.connectionQuality == "excellent")) {
+                  goodNetTicks += 1
+                  if (goodNetTicks >= 2 && appCtx != null && hasPermission(appCtx, Manifest.permission.CAMERA)) {
+                    videoAutoPausedForNetwork = false
+                    goodNetTicks = 0
+                    Log.i(TAG, "Network recovered (${s.connectionQuality}) -> resuming local video")
+                    try {
+                      cameraMutex.withLock {
+                        if (snapshot.active && !snapshot.isCameraOff && !snapshot.isOnExternalHold && !cameraAutoPausedForPrivacy && !videoAutoPausedForNetwork) {
+                          targetRoom.localParticipant.setCameraEnabled(true)
+                        }
+                      }
+                      syncTracksFromRoom(targetRoom)
+                    } catch (_: Throwable) {
+                    }
+                  }
+                }
+              }
+              else -> {
+                poorNetTicks = 0
+              }
+            }
           }
         } catch (_: Throwable) {
         }

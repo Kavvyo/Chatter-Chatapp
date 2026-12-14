@@ -13,7 +13,7 @@ import { Clock, FileArchive, FolderOpen, ImagePlus, Plus, X } from 'lucide-react
 import { useStickerStore } from '../../store/useStickerStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
-import type { StickerItem } from '../../lib/stickers';
+import { prewarmStickersBase64, type StickerItem } from '../../lib/stickers';
 
 interface StickerPickerProps {
   onSelectSticker: (sticker: StickerItem) => void;
@@ -60,6 +60,13 @@ export const StickerPicker: React.FC<StickerPickerProps> = React.memo(({ onSelec
     if (selectedTab === 'recent') return recentStickers;
     return activePack?.stickers || [];
   }, [selectedTab, recentStickers, activePack]);
+
+  // Pre-warm visible stickers into memory Base64 cache so tapping a sticker starts sending in 0ms
+  useEffect(() => {
+    if (visibleStickers.length > 0) {
+      prewarmStickersBase64(visibleStickers);
+    }
+  }, [visibleStickers]);
 
   const runImport = async (
     action: () => Promise<{ ok: boolean; message: string; pack?: { id: string } }>

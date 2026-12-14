@@ -1,11 +1,13 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
+  BackHandler,
   Dimensions,
   Easing,
-  Modal,
+  LayoutChangeEvent,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -13,15 +15,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import * as Clipboard from 'expo-clipboard';
-import { Image } from 'expo-image';
-import { Copy, CornerUpLeft, Mic, Pencil, RotateCcw, Sticker, Trash2 } from 'lucide-react-native';
+import { Copy, CornerUpLeft, Pencil, RotateCcw, Trash2 } from 'lucide-react-native';
 import { useChatStore, type Message } from '../../store/useChatStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
-import { resolveLocalStickerUri } from '../../lib/stickers';
-import { formatVoiceDuration } from '../../lib/voiceMessages';
 import { triggerHaptic } from '../../lib/callAudio';
-import { LiquidGlassView } from '../ui/LiquidPrimitives';
+import { MessageBubble } from './MessageBubble';
 
 export interface MessageAnchorRect {
   y: number;
@@ -33,392 +32,425 @@ interface MessageActionModalProps {
   message: Message | null;
   isSender: boolean;
   peerId: string;
+  peerName?: string;
   anchor?: MessageAnchorRect | null;
   blurTarget?: React.RefObject<React.ComponentRef<typeof View> | null>;
   onClose: () => void;
 }
 
-function formatTime(dateString?: string) {
-  if (!dateString) return '';
-  const date = new Date(dateString);
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+const MENU_WIDTH = 232;
+const MENU_ROW_HEIGHT = 49;
+const MENU_GAP = 12;
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
 }
 
-export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(({
-  visible,
-  message,
-  isSender,
-  peerId,
-  anchor,
-  blurTarget,
-  onClose,
-}) => {
-  const insets = useSafeAreaInsets();
-  const theme = useThemeStore((s) => s.theme);
-  const showAlert = useToastStore((s) => s.showAlert);
-  const showToast = useToastStore((s) => s.showToast);
-  const setEditingMessage = useChatStore((s) => s.setEditingMessage);
-  const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
-  const retryMessage = useChatStore((s) => s.retryMessage);
-  const deleteMessage = useChatStore((s) => s.deleteMessage);
+export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
+  ({ visible, message, isSender, peerId, peerName, anchor, blurTarget, onClose }) => {
+    const insets = useSafeAreaInsets();
+    const theme = useThemeStore((s) => s.theme);
+    const showAlert = useToastStore((s) => s.showAlert);
+    const showToast = useToastStore((s) => s.showToast);
+    const setEditingMessage = useChatStore((s) => s.setEditingMessage);
+    const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
+    const retryMessage = useChatStore((s) => s.retryMessage);
+    const deleteMessage = useChatStore((s) => s.deleteMessage);
 
-  const backdropOpacity = useRef(new Animated.Value(0)).current;
-  const menuScale = useRef(new Animated.Value(0.92)).current;
-  const menuTranslateY = useRef(new Animated.Value(-8)).current;
-  const bubbleScale = useRef(new Animated.Value(0.97)).current;
+    const rootRef = useRef<React.ComponentRef<typeof View>>(null);
+    const [containerHeight, setContainerHeight] = useState(
+      () => Dimensions.get('window').height
+    );
+    const [rootWindowY, setRootWindowY] = useState(0);
+    const [measuredMenuHeight, setMeasuredMenuHeight] = useState<number | null>(null);
+    const [androidBlurMethodReady, setAndroidBlurMethodReady] = useState(false);
 
-  useEffect(() => {
-    if (!visible) return;
-    backdropOpacity.setValue(0);
-    menuScale.setValue(0.9);
-    menuTranslateY.setValue(-10);
-    bubbleScale.setValue(0.96);
+    useEffect(() => {
+      if (!visible || Platform.OS !== 'android') {
+        setAndroidBlurMethodReady(false);
+        return;
+      }
+      // Wait 1 frame so BlurView attaches blurTargetId BEFORE setting blurMethod='dimezisBlurView'
+      const raf = requestAnimationFrame(() => setAndroidBlurMethodReady(true));
+      return () => cancelAnimationFrame(raf);
+    }, [visible]);
 
-    Animated.parallel([
-      Animated.timing(backdropOpacity, {
-        toValue: 1,
-        duration: 95,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }),
-      Animated.timing(bubbleScale, {
-        toValue: 1,
-        duration: 110,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-      Animated.timing(menuScale, {
-        toValue: 1,
-        duration: 115,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-      Animated.timing(menuTranslateY, {
-        toValue: 0,
-        duration: 115,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-    ]).start();
-  }, [visible, backdropOpacity, menuScale, menuTranslateY, bubbleScale]);
+    const backdropOpacity = useRef(new Animated.Value(0)).current;
+    const bubbleScale = useRef(new Animated.Value(0.95)).current;
+    const menuScale = useRef(new Animated.Value(0.88)).current;
+    const menuTranslateY = useRef(new Animated.Value(0)).current;
 
-  if (!visible || !message) return null;
-
-  const hasText = Boolean(message.text && message.text.trim().length > 0);
-  const canCopy = hasText;
-  const canEdit = Boolean(
-    isSender &&
-      hasText &&
-      !message.isSticker &&
-      !message.isVoice &&
-      !message._id.startsWith('temp_')
-  );
-
-  const actions: Array<{
-    key: string;
-    label: string;
-    destructive?: boolean;
-    Icon: React.ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
-    onPress: () => void;
-  }> = [];
-
-  if (isSender && message.status === 'failed') {
-    actions.push({
-      key: 'retry',
-      label: 'Retry Send',
-      Icon: RotateCcw,
-      onPress: () => {
-        onClose();
-        retryMessage(message.localId || message._id, peerId);
-      },
-    });
-  }
-
-  if (!message._id.startsWith('temp_')) {
-    actions.push({
-      key: 'reply',
-      label: 'Reply',
-      Icon: CornerUpLeft,
-      onPress: () => {
-        onClose();
-        setReplyingToMessage(message);
-      },
-    });
-  }
-
-  if (canCopy) {
-    actions.push({
-      key: 'copy',
-      label: 'Copy',
-      Icon: Copy,
-      onPress: async () => {
-        const textToCopy = message.text || '';
-        onClose();
-        try {
-          await Clipboard.setStringAsync(textToCopy);
-          showToast('Copied to clipboard', 'info');
-        } catch {
-          showToast('Could not copy message', 'error');
+    const handleRootLayout = useCallback((e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (h > 0) {
+        setContainerHeight((prev) => (prev === h ? prev : h));
+      }
+      const node = rootRef.current as
+        | { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void }
+        | null;
+      node?.measureInWindow?.((_x, y) => {
+        if (typeof y === 'number' && !Number.isNaN(y)) {
+          setRootWindowY((prev) => (prev === y ? prev : y));
         }
-      },
-    });
-  }
+      });
+    }, []);
 
-  if (canEdit) {
-    actions.push({
-      key: 'edit',
-      label: 'Edit',
-      Icon: Pencil,
-      onPress: () => {
+    const handleMenuLayout = useCallback((e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (h > 0) {
+        setMeasuredMenuHeight((prev) => (prev === h ? prev : h));
+      }
+    }, []);
+
+    // Close cleanly on Android hardware Back press while overlay is open
+    useEffect(() => {
+      if (!visible) return;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
         onClose();
-        setEditingMessage(message);
-      },
-    });
-  }
+        return true;
+      });
+      return () => sub.remove();
+    }, [visible, onClose]);
 
-  actions.push({
-    key: 'delete',
-    label: 'Delete',
-    destructive: true,
-    Icon: Trash2,
-    onPress: () => {
-      onClose();
-      showAlert(
-        'Delete Message',
-        'Delete this message from both devices and the server?',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Delete',
-            style: 'destructive',
-            onPress: async () => {
-              await deleteMessage(message._id, peerId);
-              showToast('Message deleted', 'info');
-            },
+    const hasText = Boolean(message?.text && message.text.trim().length > 0);
+    const canCopy = Boolean(message && !message.isDeleted && hasText);
+    const canEdit = Boolean(
+      message &&
+        isSender &&
+        !message.isDeleted &&
+        hasText &&
+        !message.isSticker &&
+        !message.isVoice &&
+        !message._id.startsWith('temp_')
+    );
+
+    const actions: Array<{
+      key: string;
+      label: string;
+      destructive?: boolean;
+      Icon: React.ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
+      onPress: () => void;
+    }> = [];
+
+    if (message && !message.isDeleted) {
+      if (isSender && message.status === 'failed') {
+        actions.push({
+          key: 'retry',
+          label: 'Retry Send',
+          Icon: RotateCcw,
+          onPress: () => {
+            onClose();
+            retryMessage(message.localId || message._id, peerId);
           },
-        ]
-      );
-    },
-  });
+        });
+      }
 
-  // Compute safe vertical position anchored right near the pressed bubble
-  const screenHeight = Dimensions.get('window').height;
-  const estimatedBubbleH = Math.min(Math.max(anchor?.height || 64, 52), 190);
-  const estimatedMenuH = actions.length * 48 + 8;
-  const estimatedBlockH = estimatedBubbleH + 10 + estimatedMenuH;
-  const minTop = insets.top + 20;
-  const maxTop = Math.max(minTop, screenHeight - insets.bottom - estimatedBlockH - 20);
-  const targetTop =
-    typeof anchor?.y === 'number'
-      ? Math.max(minTop, Math.min(anchor.y, maxTop))
-      : Math.max(minTop, Math.min((screenHeight - estimatedBlockH) * 0.48, maxTop));
+      if (!message._id.startsWith('temp_')) {
+        actions.push({
+          key: 'reply',
+          label: 'Reply',
+          Icon: CornerUpLeft,
+          onPress: () => {
+            onClose();
+            setReplyingToMessage(message);
+          },
+        });
+      }
 
-  const resolvedStickerUri = message.isSticker
-    ? message.stickerUri ||
-      (message.stickerHash ? resolveLocalStickerUri(message.stickerHash) : null)
-    : null;
+      if (canCopy) {
+        actions.push({
+          key: 'copy',
+          label: 'Copy',
+          Icon: Copy,
+          onPress: async () => {
+            const textToCopy = message.text || '';
+            onClose();
+            try {
+              await Clipboard.setStringAsync(textToCopy);
+              showToast('Copied to clipboard', 'info');
+            } catch {
+              showToast('Could not copy message', 'error');
+            }
+          },
+        });
+      }
 
-  const menuBg = theme.glassStrongBg;
-  const menuBorder = theme.glassBorder;
-  const menuDivider = theme.hairline;
-  const pressedRowBg = theme.subtleSurface;
-  const bubbleBg = isSender ? theme.bubbleOutgoing : theme.bubbleIncoming;
-  const bubbleFg = isSender ? theme.bubbleOutgoingText : theme.bubbleIncomingText;
-  const bubbleMuted = isSender
-    ? theme.bubbleOutgoingText + '95'
-    : theme.baseContentMuted;
+      if (canEdit) {
+        actions.push({
+          key: 'edit',
+          label: 'Edit',
+          Icon: Pencil,
+          onPress: () => {
+            onClose();
+            setEditingMessage(message);
+          },
+        });
+      }
 
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="none"
-      statusBarTranslucent
-      onRequestClose={onClose}
-    >
-      <View style={styles.root}>
-        {/* Backdrop scrim (real GPU blur on iOS; zero-jank translucent scrim on Android) */}
+      if (isSender) {
+        const isLocalDraft = message._id.startsWith('temp_');
+        actions.push({
+          key: 'delete',
+          label: 'Delete',
+          destructive: true,
+          Icon: Trash2,
+          onPress: () => {
+            onClose();
+            showAlert(
+              'Delete Message',
+              isLocalDraft
+                ? 'Remove this unsent message?'
+                : 'Delete this message for everyone?',
+              [
+                { text: 'Cancel', style: 'cancel' },
+                {
+                  text: 'Delete',
+                  style: 'destructive',
+                  onPress: async () => {
+                    await deleteMessage(message._id, peerId);
+                    showToast('Message deleted', 'info');
+                  },
+                },
+              ]
+            );
+          },
+        });
+      }
+    }
+
+    // Dynamic free-space layout solver:
+    // - Bottom bubbles -> menu opens ON TOP
+    // - Top or middle bubbles -> menu opens ON BOTTOM (unless space below is insufficient)
+    // - Giant/tight bubbles -> dynamically picks the roomier side & shifts minimally inside safe bounds
+    const safeTop = insets.top + 14;
+    const safeBottom = Math.max(safeTop + 200, containerHeight - insets.bottom - 14);
+    const usableH = safeBottom - safeTop;
+    const estimatedMenuH = actions.length * MENU_ROW_HEIGHT + 2;
+    const menuH = measuredMenuHeight ?? estimatedMenuH;
+
+    const maxAllowedBubbleH = Math.max(96, usableH - menuH - MENU_GAP);
+    const rawBubbleH = Math.max(anchor?.height || 58, 44);
+    const bubbleH = Math.min(rawBubbleH, maxAllowedBubbleH);
+    const isBubbleClamped = rawBubbleH > maxAllowedBubbleH;
+
+    const rawBubbleY =
+      typeof anchor?.y === 'number'
+        ? anchor.y - rootWindowY
+        : safeTop + (usableH - bubbleH - MENU_GAP - menuH) * 0.42;
+
+    const spaceBelow = safeBottom - (rawBubbleY + bubbleH + MENU_GAP);
+    const spaceAbove = rawBubbleY - MENU_GAP - safeTop;
+    const bubbleCenterRatio = (rawBubbleY + bubbleH / 2 - safeTop) / Math.max(1, usableH);
+
+    let menuOnTop = false;
+    if (bubbleCenterRatio > 0.56) {
+      // Bottom area: place menu on top unless only bottom has room
+      menuOnTop = spaceAbove >= menuH || spaceAbove >= spaceBelow;
+    } else {
+      // Top or middle area: place menu on bottom if room allows, else dynamically flip on top
+      if (spaceBelow >= menuH) {
+        menuOnTop = false;
+      } else if (spaceAbove >= menuH || spaceAbove > spaceBelow) {
+        menuOnTop = true;
+      } else {
+        menuOnTop = false;
+      }
+    }
+
+    const bubbleTop = menuOnTop
+      ? clamp(rawBubbleY, safeTop + menuH + MENU_GAP, safeBottom - bubbleH)
+      : clamp(rawBubbleY, safeTop, safeBottom - bubbleH - MENU_GAP - menuH);
+
+    const menuTop = menuOnTop
+      ? Math.max(safeTop, bubbleTop - MENU_GAP - menuH)
+      : Math.min(safeBottom - menuH, bubbleTop + bubbleH + MENU_GAP);
+
+    useEffect(() => {
+      if (!visible || !message) return;
+      backdropOpacity.setValue(0);
+      bubbleScale.setValue(0.94);
+      menuScale.setValue(0.86);
+      menuTranslateY.setValue(menuOnTop ? 14 : -14);
+
+      Animated.parallel([
+        Animated.timing(backdropOpacity, {
+          toValue: 1,
+          duration: 155,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.spring(bubbleScale, {
+          toValue: 1,
+          tension: 120,
+          friction: 11,
+          useNativeDriver: true,
+        }),
+        Animated.spring(menuScale, {
+          toValue: 1,
+          tension: 130,
+          friction: 12,
+          useNativeDriver: true,
+        }),
+        Animated.spring(menuTranslateY, {
+          toValue: 0,
+          tension: 130,
+          friction: 12,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }, [visible, message, menuOnTop, backdropOpacity, bubbleScale, menuScale, menuTranslateY]);
+
+    if (!visible || !message || message.isDeleted || actions.length === 0) return null;
+
+    const menuCardBg = theme.isDark
+      ? 'rgba(22, 25, 34, 0.90)'
+      : 'rgba(255, 255, 255, 0.92)';
+    const menuBorderColor = theme.isDark
+      ? 'rgba(255, 255, 255, 0.16)'
+      : 'rgba(15, 23, 42, 0.08)';
+    const menuDivider = theme.isDark
+      ? 'rgba(255, 255, 255, 0.09)'
+      : 'rgba(15, 23, 42, 0.07)';
+    const pressedRowBg = theme.isDark
+      ? 'rgba(255, 255, 255, 0.08)'
+      : 'rgba(15, 23, 42, 0.05)';
+    const scrimBg = blurTarget
+      ? theme.isDark
+        ? 'rgba(3, 5, 10, 0.40)'
+        : 'rgba(10, 14, 24, 0.24)'
+      : theme.isDark
+        ? 'rgba(6, 8, 14, 0.72)'
+        : 'rgba(12, 16, 26, 0.52)';
+
+    return (
+      <View ref={rootRef} style={styles.root} onLayout={handleRootLayout}>
+        {/* Frosted live blur backdrop over the chat conversation */}
         <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
           {Platform.OS === 'ios' ? (
             <BlurView
-              intensity={34}
+              intensity={24}
+              tint={theme.isDark ? 'systemMaterialDark' : 'systemMaterialLight'}
+              style={StyleSheet.absoluteFill}
+            />
+          ) : blurTarget ? (
+            <BlurView
+              blurTarget={blurTarget}
+              blurMethod={androidBlurMethodReady ? 'dimezisBlurView' : 'none'}
+              intensity={28}
+              blurReductionFactor={4}
               tint={theme.isDark ? 'dark' : 'default'}
-              style={styles.backdrop}
+              style={StyleSheet.absoluteFill}
             />
           ) : null}
-          <View
-            style={[
-              styles.backdrop,
-              {
-                backgroundColor:
-                  Platform.OS === 'android'
-                    ? theme.isDark
-                      ? 'rgba(6, 9, 14, 0.72)'
-                      : 'rgba(12, 18, 28, 0.54)'
-                    : theme.isDark
-                      ? 'rgba(6, 9, 14, 0.56)'
-                      : 'rgba(12, 18, 28, 0.42)',
-              },
-            ]}
-          />
-          <Pressable style={styles.backdrop} onPress={onClose} />
+          <View style={[StyleSheet.absoluteFill, { backgroundColor: scrimBg }]} />
+          <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
         </Animated.View>
 
-        {/* Anchored lifted bubble + compact floating context menu */}
-        <View
-          pointerEvents="box-none"
+        {/* Lifted live bubble matching the exact chat UI */}
+        <Animated.View
+          pointerEvents={isBubbleClamped ? 'box-none' : 'none'}
           style={[
-            styles.anchorContainer,
+            styles.liftedBubbleLayer,
             {
-              top: targetTop,
+              top: bubbleTop,
               alignItems: isSender ? 'flex-end' : 'flex-start',
+              opacity: backdropOpacity,
+              transform: [{ scale: bubbleScale }],
             },
           ]}
         >
-          {/* Lifted bubble preview matching actual chat styling */}
-          <Animated.View
+          {isBubbleClamped ? (
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+              style={{ maxHeight: maxAllowedBubbleH }}
+              contentContainerStyle={styles.clampedScrollContent}
+            >
+              <View pointerEvents="none" style={styles.bubbleShadowWrap}>
+                <MessageBubble
+                  message={message}
+                  theme={theme}
+                  isSender={isSender}
+                  peerName={peerName}
+                  previewOnly
+                />
+              </View>
+            </ScrollView>
+          ) : (
+            <View pointerEvents="none" style={styles.bubbleShadowWrap}>
+              <MessageBubble
+                message={message}
+                theme={theme}
+                isSender={isSender}
+                peerName={peerName}
+                previewOnly
+              />
+            </View>
+          )}
+        </Animated.View>
+
+        {/* Floating Liquid Glass Action Menu dynamically placed above or below */}
+        <Animated.View
+          onLayout={handleMenuLayout}
+          style={[
+            styles.menuAnchorLayer,
+            {
+              top: menuTop,
+              alignItems: isSender ? 'flex-end' : 'flex-start',
+              opacity: backdropOpacity,
+              transform: [{ translateY: menuTranslateY }, { scale: menuScale }],
+            },
+          ]}
+        >
+          <View
             style={[
-              styles.bubbleWrapper,
+              styles.menuCard,
               {
-                opacity: backdropOpacity,
-                transform: [{ scale: bubbleScale }],
+                backgroundColor: menuCardBg,
+                borderColor: menuBorderColor,
               },
             ]}
           >
-            {message.isSticker ? (
-              resolvedStickerUri ? (
-                <View style={styles.stickerPreviewWrap}>
-                  <Image
-                    source={{ uri: resolvedStickerUri }}
-                    style={styles.stickerPreviewImg}
-                    contentFit="contain"
-                    cachePolicy="memory-disk"
-                  />
-                </View>
-              ) : (
-                <View
-                  style={[
-                    styles.bubble,
-                    isSender ? styles.senderBubble : styles.receiverBubble,
-                    { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
-                    isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
+            {actions.map((item, idx) => {
+              const IconComp = item.Icon;
+              const color = item.destructive ? theme.error : theme.baseContent;
+              return (
+                <Pressable
+                  key={item.key}
+                  onPress={() => {
+                    triggerHaptic('selection');
+                    item.onPress();
+                  }}
+                  style={({ pressed }) => [
+                    styles.menuRow,
+                    idx > 0 && {
+                      borderTopWidth: StyleSheet.hairlineWidth,
+                      borderTopColor: menuDivider,
+                    },
+                    pressed && { backgroundColor: pressedRowBg },
                   ]}
                 >
-                  <View style={styles.mediaTagRow}>
-                    <Sticker size={16} color={bubbleFg} />
-                    <Text style={[styles.bubbleText, { color: bubbleFg }]}>
-                      {message.isAnimated ? 'Animated sticker' : 'Sticker'}
-                    </Text>
-                  </View>
-                </View>
-              )
-            ) : message.isVoice ? (
-              <View
-                style={[
-                  styles.bubble,
-                  isSender ? styles.senderBubble : styles.receiverBubble,
-                  { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
-                  isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
-                ]}
-              >
-                <View style={styles.mediaTagRow}>
-                  <Mic size={16} color={bubbleFg} />
-                  <Text style={[styles.bubbleText, { color: bubbleFg }]}>
-                    Voice message
-                    {message.voiceDurationMs
-                      ? ` • ${formatVoiceDuration(message.voiceDurationMs)}`
-                      : ''}
-                  </Text>
-                </View>
-              </View>
-            ) : (
-              <View
-                style={[
-                  styles.bubble,
-                  isSender ? styles.senderBubble : styles.receiverBubble,
-                  { backgroundColor: bubbleBg, boxShadow: theme.shadowLevel1 },
-                  isSender ? theme.bubbleOutgoingGlass : theme.bubbleIncomingGlass,
-                ]}
-              >
-                {Boolean(message.image) && (
-                  <Image
-                    source={{ uri: message.image }}
-                    style={styles.previewImage}
-                    contentFit="cover"
-                    cachePolicy="memory-disk"
-                  />
-                )}
-                {hasText && (
-                  <Text
-                    style={[styles.bubbleText, { color: bubbleFg }]}
-                    numberOfLines={5}
-                  >
-                    {message.text}
-                  </Text>
-                )}
-                <View style={styles.bubbleFooter}>
-                  {message.isEdited && (
-                    <Text style={[styles.bubbleMeta, styles.editedItalic, { color: bubbleMuted }]}>
-                      edited
-                    </Text>
-                  )}
-                  <Text style={[styles.bubbleMeta, { color: bubbleMuted }]}>
-                    {formatTime(message.createdAt)}
-                  </Text>
-                </View>
-              </View>
-            )}
-          </Animated.View>
-
-          {/* Frosted Apple Liquid Glass Context Menu */}
-          <Animated.View
-            style={{
-              opacity: backdropOpacity,
-              transform: [{ translateY: menuTranslateY }, { scale: menuScale }],
-            }}
-          >
-            <LiquidGlassView
-              blurTarget={blurTarget}
-              strong
-              borderRadius={22}
-              style={styles.menuCard}
-              tintOverlayColor={menuBg}
-            >
-              {actions.map((item, idx) => {
-                const IconComp = item.Icon;
-                const color = item.destructive ? theme.error : theme.baseContent;
-                return (
-                  <Pressable
-                    key={item.key}
-                    onPress={() => {
-                      triggerHaptic('selection');
-                      item.onPress();
-                    }}
-                    style={({ pressed }) => [
-                      styles.menuRow,
-                      idx > 0 && {
-                        borderTopWidth: StyleSheet.hairlineWidth,
-                        borderTopColor: menuDivider,
-                      },
-                      pressed && { backgroundColor: pressedRowBg },
-                    ]}
-                  >
-                    <Text style={[styles.menuLabel, { color }]}>{item.label}</Text>
-                    <IconComp size={18} color={color} strokeWidth={2.1} />
-                  </Pressable>
-                );
-              })}
-            </LiquidGlassView>
-          </Animated.View>
-        </View>
+                  <Text style={[styles.menuLabel, { color }]}>{item.label}</Text>
+                  <IconComp size={18} color={color} strokeWidth={2.05} />
+                </Pressable>
+              );
+            })}
+          </View>
+        </Animated.View>
       </View>
-    </Modal>
-  );
-});
+    );
+  }
+);
 
 const styles = StyleSheet.create({
   root: {
-    flex: 1,
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 999,
+    elevation: 30,
   },
   backdrop: {
     position: 'absolute',
@@ -427,77 +459,40 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
   },
-  anchorContainer: {
+  liftedBubbleLayer: {
     position: 'absolute',
-    left: 16,
-    right: 16,
-    gap: 10,
+    left: 14,
+    right: 14,
   },
-  bubbleWrapper: {
-    maxWidth: '82%',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.24,
-    shadowRadius: 18,
-    elevation: 14,
+  clampedScrollContent: {
+    paddingVertical: 2,
   },
-  bubble: {
-    borderRadius: 21,
-    paddingHorizontal: 15,
-    paddingVertical: 10,
-  },
-  senderBubble: {
-    borderBottomRightRadius: 5,
-  },
-  receiverBubble: {
-    borderBottomLeftRadius: 5,
-  },
-  bubbleText: {
-    fontSize: 16,
-    lineHeight: 22.5,
-  },
-  previewImage: {
-    width: 196,
-    height: 120,
-    borderRadius: 12,
-    marginBottom: 6,
-  },
-  mediaTagRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  stickerPreviewWrap: {
-    padding: 4,
-  },
-  stickerPreviewImg: {
-    width: 112,
-    height: 112,
-  },
-  bubbleFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: 5,
-    marginTop: 4,
-  },
-  bubbleMeta: {
-    fontSize: 10,
-    fontWeight: '500',
-  },
-  editedItalic: {
-    fontStyle: 'italic',
-  },
-  menuCard: {
-    width: 224,
+  bubbleShadowWrap: {
+    width: '100%',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.24,
-    shadowRadius: 22,
+    shadowOpacity: 0.28,
+    shadowRadius: 20,
     elevation: 16,
   },
+  menuAnchorLayer: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+  },
+  menuCard: {
+    width: MENU_WIDTH,
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 14 },
+    shadowOpacity: 0.28,
+    shadowRadius: 24,
+    elevation: 18,
+  },
   menuRow: {
-    height: 50,
+    height: MENU_ROW_HEIGHT,
     paddingHorizontal: 18,
     flexDirection: 'row',
     alignItems: 'center',
@@ -505,7 +500,7 @@ const styles = StyleSheet.create({
   },
   menuLabel: {
     fontSize: 15.5,
-    fontWeight: '600',
-    letterSpacing: -0.15,
+    fontWeight: '500',
+    letterSpacing: -0.2,
   },
 });

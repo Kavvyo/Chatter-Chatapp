@@ -21,6 +21,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import {
   AlertCircle,
   ArrowUp,
+  Ban,
   Check,
   CheckCheck,
   Clock,
@@ -39,6 +40,7 @@ import {
 import { formatVoiceDuration } from '../../lib/voiceMessages';
 import { setScreenshotProtection, triggerHaptic } from '../../lib/callAudio';
 import { useChatStore, ChatUser, Message } from '../../store/useChatStore';
+import { useCallStore } from '../../store/useCallStore';
 import { useFriendsStore } from '../../store/useFriendsStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { usePrivacyStore } from '../../store/usePrivacyStore';
@@ -101,7 +103,13 @@ function formatConversationTime(iso?: string | null): string {
 function getPreviewSummary(
   msg: Message,
   myId?: string | null
-): { kind: 'sticker' | 'photo' | 'voice' | 'call_voice' | 'call_video' | 'call_missed' | 'text'; label: string } {
+): {
+  kind: 'deleted' | 'sticker' | 'photo' | 'voice' | 'call_voice' | 'call_video' | 'call_missed' | 'text';
+  label: string;
+} {
+  if (msg.isDeleted) {
+    return { kind: 'deleted', label: 'This message was deleted' };
+  }
   if (msg.callLog?.callType && msg.callLog?.status) {
     const isVideo = msg.callLog.callType === 'video';
     const isMine = Boolean(myId && msg.senderId === myId);
@@ -166,10 +174,13 @@ interface ConversationRowProps {
   peerTyping: boolean;
   peerActivity?: 'typing' | 'recording' | false;
   isHidden: boolean;
+  isActiveCallPeer: boolean;
+  activeCallType: 'voice' | 'video';
   myId?: string;
   theme: ThemeColors;
   onSelect: (user: ChatUser) => void;
   onLongPress: (user: ChatUser) => void;
+  onReturnToCall: () => void;
 }
 
 const ConversationRow = React.memo(function ConversationRow({
@@ -180,10 +191,13 @@ const ConversationRow = React.memo(function ConversationRow({
   peerTyping,
   peerActivity,
   isHidden,
+  isActiveCallPeer,
+  activeCallType,
   myId,
   theme,
   onSelect,
   onLongPress,
+  onReturnToCall,
 }: ConversationRowProps) {
   const isMine = Boolean(lastMessage && lastMessage.senderId === myId);
   const hasUnreadHighlight = unreadCount > 0 && !isMine;
@@ -224,7 +238,7 @@ const ConversationRow = React.memo(function ConversationRow({
               </Text>
               {isHidden && <Lock size={13} color={theme.primary} />}
             </View>
-            {Boolean(timeLabel) && (
+            {!isActiveCallPeer && Boolean(timeLabel) ? (
               <Text
                 style={[
                   styles.timeText,
@@ -236,7 +250,7 @@ const ConversationRow = React.memo(function ConversationRow({
               >
                 {timeLabel}
               </Text>
-            )}
+            ) : null}
           </View>
 
           <View style={styles.bottomRow}>
@@ -250,7 +264,14 @@ const ConversationRow = React.memo(function ConversationRow({
                 </Text>
               ) : preview ? (
                 <>
-                  {isMine && lastMessage && !(lastMessage.callLog?.callType && lastMessage.callLog?.status) && renderOutgoingTick(lastMessage, theme)}
+                  {isMine &&
+                    lastMessage &&
+                    !lastMessage.isDeleted &&
+                    !(lastMessage.callLog?.callType && lastMessage.callLog?.status) &&
+                    renderOutgoingTick(lastMessage, theme)}
+                  {preview.kind === 'deleted' && (
+                    <Ban size={13} color={theme.baseContentMuted} style={styles.inlineIcon} />
+                  )}
                   {preview.kind === 'photo' && (
                     <ImageIcon size={14} color={previewColor} style={styles.inlineIcon} />
                   )}
@@ -273,8 +294,9 @@ const ConversationRow = React.memo(function ConversationRow({
                     style={[
                       styles.previewText,
                       {
-                        color: previewColor,
-                        fontWeight: hasUnreadHighlight ? '600' : '400',
+                        color: preview.kind === 'deleted' ? theme.baseContentMuted : previewColor,
+                        fontWeight: hasUnreadHighlight && preview.kind !== 'deleted' ? '600' : '400',
+                        fontStyle: preview.kind === 'deleted' ? 'italic' : 'normal',
                       },
                     ]}
                     numberOfLines={1}
@@ -300,7 +322,7 @@ const ConversationRow = React.memo(function ConversationRow({
               )}
             </View>
 
-            {unreadCount > 0 && (
+            {!isActiveCallPeer && unreadCount > 0 && (
               <View style={[styles.unreadBadge, { backgroundColor: theme.primary }]}>
                 <Text style={[styles.unreadBadgeText, { color: theme.primaryContent }]}>
                   {unreadCount > 99 ? '99+' : unreadCount}
@@ -309,6 +331,28 @@ const ConversationRow = React.memo(function ConversationRow({
             )}
           </View>
         </View>
+
+        {isActiveCallPeer && (
+          <SpringPressable
+            onPress={(e: any) => {
+              e?.stopPropagation?.();
+              onReturnToCall();
+            }}
+            style={styles.returnToCallListBtn}
+            scaleTo={0.94}
+            haptic="light"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Return to call"
+          >
+            {activeCallType === 'video' ? (
+              <Video size={16} color="#FFFFFF" strokeWidth={2.3} />
+            ) : (
+              <Phone size={15} color="#FFFFFF" strokeWidth={2.3} />
+            )}
+            <Text style={styles.returnToCallListText}>Return</Text>
+          </SpringPressable>
+        )}
       </View>
       <View style={[styles.rowHairline, { backgroundColor: theme.hairline }]} />
     </Pressable>
@@ -382,6 +426,12 @@ export default function ChatsTab() {
   const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
   const blockedSet = useMemo(() => new Set(blockedPeerIds), [blockedPeerIds]);
   const hiddenChats = usePrivacyStore((s) => s.hiddenChats);
+  const isInCall = useCallStore((s) => s.callActive || s.nativeCallActive);
+  const activeCallPeerId = useCallStore((s) =>
+    s.callActive || s.nativeCallActive ? s.caller || s.targetUser?._id || null : null
+  );
+  const activeCallType = useCallStore((s) => s.callType);
+  const returnToActiveCall = useCallStore((s) => s.returnToActiveCall);
   const showAlert = useToastStore((s) => s.showAlert);
   const showToast = useToastStore((s) => s.showToast);
 
@@ -559,11 +609,11 @@ export default function ChatsTab() {
     [conversations]
   );
 
-  // Silently hydrate top 5 recent chats from local AsyncStorage into RAM in the background
+  // Silently hydrate top 12 recent chats from local AsyncStorage into RAM in the background
   // so tapping any recent chat opens at t=0ms with ZERO disk wait and ZERO skeleton flash!
   useEffect(() => {
     if (!authUser?._id || conversations.length === 0) return undefined;
-    const topIds = conversations.slice(0, 5).map((c) => c.user._id);
+    const topIds = conversations.slice(0, 12).map((c) => c.user._id);
     const timer = setTimeout(() => {
       useChatStore.getState().prewarmRecentChatsFromCache(topIds).catch(() => {});
     }, 450);
@@ -648,10 +698,15 @@ export default function ChatsTab() {
         peerTyping={Boolean(typingUsers[item.user._id])}
         peerActivity={typingActivityByUser[item.user._id]}
         isHidden={Boolean(hiddenChats[item.user._id])}
+        isActiveCallPeer={Boolean(
+          isInCall && activeCallPeerId && String(activeCallPeerId) === String(item.user._id)
+        )}
+        activeCallType={activeCallType}
         myId={authUser?._id}
         theme={theme}
         onSelect={handleSelectChat}
         onLongPress={handleLongPressChat}
+        onReturnToCall={returnToActiveCall}
       />
     ),
     [
@@ -660,10 +715,14 @@ export default function ChatsTab() {
       typingUsers,
       typingActivityByUser,
       hiddenChats,
+      isInCall,
+      activeCallPeerId,
+      activeCallType,
       authUser?._id,
       theme,
       handleSelectChat,
       handleLongPressChat,
+      returnToActiveCall,
     ]
   );
 
@@ -1035,6 +1094,23 @@ const styles = StyleSheet.create({
   },
   timeText: {
     fontSize: 12,
+  },
+  returnToCallListBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 34,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    backgroundColor: '#22C55E',
+    marginLeft: 10,
+  },
+  returnToCallListText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.1,
   },
   bottomRow: {
     flexDirection: 'row',

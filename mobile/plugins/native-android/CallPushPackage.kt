@@ -3,11 +3,13 @@ package com.kavindu.chatter
 import android.util.Log
 import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.ReactPackage
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.NativeModule
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.uimanager.ViewManager
 
@@ -69,12 +71,28 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
       val authCookie = if (data.hasKey("authCookie") && !data.isNull("authCookie")) data.getString("authCookie") else null
       val autoClearOnClose = if (data.hasKey("autoClearOnClose") && !data.isNull("autoClearOnClose")) data.getBoolean("autoClearOnClose") else null
       val muteAllNotifications = if (data.hasKey("muteAllNotifications") && !data.isNull("muteAllNotifications")) data.getBoolean("muteAllNotifications") else null
+      val appPreset = if (data.hasKey("appPreset") && !data.isNull("appPreset")) data.getString("appPreset") else null
+      val disguiseNotificationsAsNotes =
+        if (data.hasKey("disguiseNotificationsAsNotes") && !data.isNull("disguiseNotificationsAsNotes")) {
+          data.getBoolean("disguiseNotificationsAsNotes")
+        } else {
+          null
+        }
+      val disguiseCallsAsNotes =
+        if (data.hasKey("disguiseCallsAsNotes") && !data.isNull("disguiseCallsAsNotes")) {
+          data.getBoolean("disguiseCallsAsNotes")
+        } else {
+          null
+        }
       CallPushBridge.syncSessionConfig(
         context = reactContext,
         apiUrl = apiUrl,
         authCookie = authCookie,
         autoClearOnClose = autoClearOnClose,
         muteAllNotifications = muteAllNotifications,
+        appPreset = appPreset,
+        disguiseNotificationsAsNotes = disguiseNotificationsAsNotes,
+        disguiseCallsAsNotes = disguiseCallsAsNotes,
       )
     } catch (_: Throwable) {
     }
@@ -406,6 +424,46 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun handleNativeRemoteEnded(roomName: String?) {
+    try {
+      NativeLiveKitEngine.handleRemoteEnded(reactContext, roomName)
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "handleNativeRemoteEnded error", t)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun setNativeRemoteCallHold(roomName: String?, onHold: Boolean) {
+    try {
+      NativeLiveKitEngine.setRemoteCallHold(roomName, onHold)
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "setNativeRemoteCallHold error", t)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun toggleNativeCallMic() {
+    try {
+      NativeLiveKitEngine.toggleMic()
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "toggleNativeCallMic error", t)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun reopenNativeCallUi() {
+    try {
+      NativeLiveKitEngine.reopenActiveCallUi(reactContext)
+    } catch (t: Throwable) {
+      Log.e("ChatterCall", "reopenNativeCallUi error", t)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun handleNativeCallHandledElsewhere(roomName: String?) {
     try {
       NativeLiveKitEngine.handleCallHandledElsewhere(reactContext, roomName)
@@ -427,8 +485,62 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
+  fun prewarmCallPalettes(entries: ReadableArray?) {
+    if (entries == null || entries.size() == 0) return
+    try {
+      val list = ArrayList<Pair<String, String>>(entries.size())
+      for (i in 0 until entries.size()) {
+        val item = entries.getMap(i) ?: continue
+        val peerId = item.getString("peerId")?.trim().orEmpty()
+        val avatarUrl = item.getString("avatarUrl")?.trim().orEmpty()
+        if (peerId.isNotEmpty() && avatarUrl.isNotEmpty()) {
+          list.add(peerId to avatarUrl)
+        }
+      }
+      if (list.isNotEmpty()) {
+        CallPaletteCache.prewarmPalettes(reactContext, list)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun getCachedCallPalette(peerId: String?, peerName: String?, avatarUrl: String?, promise: Promise) {
+    try {
+      val pId = peerId?.trim().orEmpty()
+      val pName = peerName?.trim().orEmpty()
+      val url = avatarUrl?.trim().orEmpty()
+      val lookup = CallPaletteCache.getCachedPalette(reactContext, pId, pName, url)
+      if (lookup.exactMatch) {
+        val arr = Arguments.createArray()
+        for (hex in CallPaletteCache.colorsToHexList(lookup.colors)) {
+          arr.pushString(hex)
+        }
+        promise.resolve(arr)
+        return
+      }
+      // First-time or changed profile image: wait for Palette extraction to finish and return real colors
+      CallPaletteCache.resolvePaletteAsync(reactContext, pId, pName, url) { resolvedColors ->
+        try {
+          val arr = Arguments.createArray()
+          for (hex in CallPaletteCache.colorsToHexList(resolvedColors)) {
+            arr.pushString(hex)
+          }
+          promise.resolve(arr)
+        } catch (t: Throwable) {
+          promise.reject("PALETTE_ERR", t.message, t)
+        }
+      }
+    } catch (t: Throwable) {
+      promise.reject("PALETTE_ERR", t.message, t)
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
   fun addListener(eventName: String) {
-    if (eventName == "onNativeCallAction" || eventName == "onNativeIncomingCall") {
+    if (eventName == "onNativeCallAction") {
       CallPushBridge.onJsListenerAdded()
     }
   }

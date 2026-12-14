@@ -2,6 +2,8 @@ import mongoose from "mongoose";
 import Message from "../models/message.model.js";
 import Conversation from "../models/conversation.model.js";
 import ConversationSetting from "../models/conversationSetting.model.js";
+import PendingSticker from "../models/pendingSticker.model.js";
+import PendingVoice from "../models/pendingVoice.model.js";
 import { getConversationPairKey } from "../models/conversationClear.model.js";
 
 // Legacy write-behind map kept empty for durable writes (retained for API compatibility)
@@ -39,6 +41,24 @@ export function serializeMessageDoc(doc) {
   if (!doc) return null;
   const createdAt = doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString();
   const updatedAt = doc.updatedAt ? new Date(doc.updatedAt).toISOString() : createdAt;
+  if (doc.isDeleted) {
+    return {
+      _id: doc._id.toString(),
+      senderId: doc.senderId.toString(),
+      receiverId: doc.receiverId.toString(),
+      ...(doc.participantsKey ? { participantsKey: doc.participantsKey } : {}),
+      ...(typeof doc.seq === "number" && doc.seq > 0 ? { seq: doc.seq } : {}),
+      ...(doc.localId ? { localId: doc.localId } : {}),
+      isDeleted: true,
+      deletedAt: doc.deletedAt ? new Date(doc.deletedAt).toISOString() : updatedAt,
+      delivered: Boolean(doc.delivered),
+      ...(doc.deliveredAt ? { deliveredAt: new Date(doc.deliveredAt).toISOString() } : {}),
+      read: Boolean(doc.read),
+      ...(doc.expiresAt ? { expiresAt: new Date(doc.expiresAt).toISOString() } : {}),
+      createdAt,
+      updatedAt,
+    };
+  }
   return {
     _id: doc._id.toString(),
     senderId: doc.senderId.toString(),
@@ -546,22 +566,139 @@ export function cancelPendingForUser(userId) {
 }
 
 /**
- * Authorization-checked cancel helper (requires requesterId to match senderId or receiverId).
+ * Authorization-checked cancel helper. When `senderOnly` is true, only the sender may cancel.
  */
-export function cancelPendingMessageById(messageId, requesterId = null) {
+export function cancelPendingMessageById(messageId, requesterId = null, { senderOnly = false } = {}) {
   if (!messageId) return null;
   const key = messageId.toString();
   const doc = pendingDocs.get(key);
   if (!doc) return null;
   if (requesterId) {
     const reqStr = requesterId.toString();
-    if (doc.senderId?.toString() !== reqStr && doc.receiverId?.toString() !== reqStr) {
+    const isSender = doc.senderId?.toString() === reqStr;
+    const isReceiver = doc.receiverId?.toString() === reqStr;
+    if (senderOnly ? !isSender : !isSender && !isReceiver) {
       return null;
     }
   }
   doc._cancelled = true;
   pendingDocs.delete(key);
   return doc;
+}
+
+/**
+ * Sender-only single-message soft-delete shared by HTTP and Socket handlers.
+ * Converts persisted messages to an `isDeleted: true` tombstone ("This message was deleted")
+ * and records tombstones for local-relayed sticker/voice messages.
+ */
+export async function deleteSingleMessageBySender({ messageId, actorId, peerId = null, io = null }) {
+  if (!messageId || !actorId) {
+    return { ok: false, status: 400, message: "Missing messageId" };
+  }
+
+  const cleanId = messageId.toString();
+  const actorStr = actorId.toString();
+  const now = new Date();
+  const deletedAtIso = now.toISOString();
+
+  const cancelledDoc = cancelPendingMessageById(cleanId, actorStr, { senderOnly: true });
+  let resolvedPeerId = peerId ? peerId.toString() : null;
+  if (cancelledDoc) {
+    resolvedPeerId = cancelledDoc.receiverId?.toString() || resolvedPeerId;
+  }
+
+  if (mongoose.Types.ObjectId.isValid(cleanId)) {
+    const existing = await Message.findById(cleanId)
+      .select("senderId receiverId isDeleted")
+      .lean();
+
+    if (existing) {
+      if (existing.senderId?.toString() !== actorStr) {
+        return {
+          ok: false,
+          status: 403,
+          forbidden: true,
+          message: "You can only delete your own messages",
+        };
+      }
+      resolvedPeerId = existing.receiverId?.toString() || resolvedPeerId;
+
+      if (!existing.isDeleted) {
+        await Message.updateOne(
+          { _id: cleanId, senderId: actorId },
+          {
+            $set: {
+              isDeleted: true,
+              deletedAt: now,
+              text: null,
+              image: null,
+              isEdited: false,
+              editedAt: null,
+              replyTo: null,
+            },
+            $unset: { callLog: 1 },
+          }
+        );
+      }
+    }
+  } else {
+    const [pendingSticker, pendingVoice] = await Promise.all([
+      PendingSticker.findOne({ messageId: cleanId }).select("from to").lean().catch(() => null),
+      PendingVoice.findOne({ messageId: cleanId }).select("from to").lean().catch(() => null),
+    ]);
+
+    const pendingDoc = pendingSticker || pendingVoice;
+    if (pendingDoc && pendingDoc.from?.toString() !== actorStr) {
+      return {
+        ok: false,
+        status: 403,
+        forbidden: true,
+        message: "You can only delete your own messages",
+      };
+    }
+
+    await Promise.all([
+      pendingSticker
+        ? PendingSticker.deleteOne({ messageId: cleanId, from: actorId }).catch(() => null)
+        : Promise.resolve(),
+      pendingVoice
+        ? PendingVoice.deleteOne({ messageId: cleanId, from: actorId }).catch(() => null)
+        : Promise.resolve(),
+    ]);
+
+    if (!resolvedPeerId && pendingDoc?.to) {
+      resolvedPeerId = pendingDoc.to.toString();
+    }
+
+    if (resolvedPeerId) {
+      await recordDeletedTombstone(actorStr, resolvedPeerId, cleanId, now);
+    }
+  }
+
+  if (io && resolvedPeerId) {
+    io.to(resolvedPeerId).emit("messageDeleted", {
+      messageId: cleanId,
+      peerId: actorStr,
+      deletedBy: actorStr,
+      isDeleted: true,
+      deletedAt: deletedAtIso,
+    });
+    io.to(actorStr).emit("messageDeleted", {
+      messageId: cleanId,
+      peerId: resolvedPeerId,
+      deletedBy: actorStr,
+      isDeleted: true,
+      deletedAt: deletedAtIso,
+    });
+  }
+
+  return {
+    ok: true,
+    messageId: cleanId,
+    peerId: resolvedPeerId,
+    isDeleted: true,
+    deletedAt: deletedAtIso,
+  };
 }
 
 export function updatePendingMessageText(messageId, senderId, newText, editedAt = new Date()) {

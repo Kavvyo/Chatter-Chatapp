@@ -39,6 +39,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.telecom.DisconnectCause
 import android.util.Rational
 import android.view.WindowManager
 import androidx.annotation.RequiresApi
@@ -109,6 +110,12 @@ object CallPushBridge {
   const val KEY_FULL_SCREEN_CALLS = "full_screen_calls_enabled"
   const val KEY_MUTE_ALL_NOTIFICATIONS = "mute_all_notifications"
   const val KEY_AUTO_CLEAR_ON_CLOSE = "auto_clear_on_close"
+  const val KEY_APP_PRESET = "app_preset"
+  const val KEY_DISGUISE_NOTIF_AS_NOTES = "disguise_notifications_as_notes"
+  const val KEY_DISGUISE_CALLS_AS_NOTES = "disguise_calls_as_notes"
+  const val KEY_NOTES_MSG_INDEX = "notes_msg_copy_index"
+  const val KEY_NOTES_CALL_INDEX = "notes_call_copy_index"
+  const val KEY_NOTES_MISSED_INDEX = "notes_missed_copy_index"
   const val KEY_SERVER_API_URL = "server_api_url"
   const val KEY_AUTH_COOKIE = "auth_cookie"
   const val KEY_PENDING_CLEAR_BEFORE_ISO = "pending_clear_before_iso"
@@ -124,6 +131,9 @@ object CallPushBridge {
   const val KEY_REGIONAL_LK_TRANSPORT = "regional_lk_transport"
   const val VOICE_CHANNEL_ID = "chat_messages"
   const val CHAT_MESSAGES_CHANNEL_ID = "chat_messages"
+  const val NOTES_UPDATES_CHANNEL_ID = "notes_updates"
+  const val MISSED_CALLS_CHANNEL_ID = "missed_calls"
+  const val NOTES_CALL_NOTIFICATION_ID = 9904
   const val EXTRA_OPEN_CHAT_PEER_ID = "chatter_open_chat_peer_id"
 
   const val EXTRA_CALL_ACTION = "chatter_call_action"
@@ -159,13 +169,55 @@ object CallPushBridge {
   private var reactHostWarmupRequestedAtMs: Long = 0L
 
   @Volatile
+  private var cachedNotesIconBitmap: Bitmap? = null
+
+  private val NOTES_MESSAGE_BODIES = arrayOf(
+    "Shared note updated",
+    "Checklist synced across devices",
+    "2 items checked off in Daily Tasks",
+    "Quick note saved cleanly",
+    "New edit in Workspace Ideas",
+    "Pinned note has a new update",
+    "Folder sync completed",
+    "1 item updated in Grocery List",
+    "Draft synced to Personal Notes",
+    "Cloud backup finished just now",
+    "Pinned checklist updated",
+    "Reminder note saved",
+    "Formatting updated in Reading List",
+    "3 notes synced in background",
+  )
+
+  private val NOTES_CALL_BODIES = arrayOf(
+    "Priority note reminder",
+    "Pinned checklist requires attention",
+    "Scheduled note alert: Review today",
+    "Reminder due in Daily Notes",
+    "Urgent note flagged for review",
+    "Shared checklist reminder triggered",
+    "Time-sensitive note update",
+    "Pinned task reminder active",
+  )
+
+  private val NOTES_MISSED_CALL_BODIES = arrayOf(
+    "Missed reminder in Daily Notes",
+    "1 overdue note reminder waiting",
+    "Pinned checklist alert still pending",
+    "Scheduled note reminder missed",
+    "Unchecked note alert needs review",
+    "Priority note alert timed out",
+    "1 reminder snoozed in Notes",
+  )
+
+  @Volatile
   private var reactContextRef: ReactApplicationContext? = null
 
   @Volatile
   private var mainActivityRef: WeakReference<MainActivity>? = null
 
   @Volatile
-  private var isCallActiveForPip: Boolean = false
+  var isCallActiveForPip: Boolean = false
+    private set
 
   @Volatile
   private var activeCallType: String = "video"
@@ -184,6 +236,27 @@ object CallPushBridge {
 
   @Volatile
   private var isLocalExternalHoldActive: Boolean = false
+
+  @Volatile
+  private var telecomHoldActive: Boolean = false
+
+  @Volatile
+  private var audioFocusLostHold: Boolean = false
+
+  @Volatile
+  private var audioModeCallHold: Boolean = false
+
+  @Volatile
+  private var silencedExternalHold: Boolean = false
+
+  @Volatile
+  private var isDeviceScreenOff: Boolean = false
+
+  @Volatile
+  private var lastSelfTelecomActivationAtMs: Long = 0L
+
+  @Volatile
+  private var activeIncomingCallPayload: NativeCallActionPayload? = null
 
   @Volatile
   private var callActiveStartedAtMs: Long = 0L
@@ -344,6 +417,9 @@ object CallPushBridge {
     authCookie: String?,
     autoClearOnClose: Boolean?,
     muteAllNotifications: Boolean?,
+    appPreset: String? = null,
+    disguiseNotificationsAsNotes: Boolean? = null,
+    disguiseCallsAsNotes: Boolean? = null,
   ) {
     val p = prefs(context)
     val edit = p.edit()
@@ -362,6 +438,15 @@ object CallPushBridge {
     }
     if (muteAllNotifications != null) {
       edit.putBoolean(KEY_MUTE_ALL_NOTIFICATIONS, muteAllNotifications)
+    }
+    if (!appPreset.isNullOrBlank()) {
+      edit.putString(KEY_APP_PRESET, appPreset.trim())
+    }
+    if (disguiseNotificationsAsNotes != null) {
+      edit.putBoolean(KEY_DISGUISE_NOTIF_AS_NOTES, disguiseNotificationsAsNotes)
+    }
+    if (disguiseCallsAsNotes != null) {
+      edit.putBoolean(KEY_DISGUISE_CALLS_AS_NOTES, disguiseCallsAsNotes)
     }
     edit.apply()
 
@@ -506,6 +591,178 @@ object CallPushBridge {
 
   fun isNotificationsMuted(context: Context): Boolean =
     prefs(context).getBoolean(KEY_MUTE_ALL_NOTIFICATIONS, false)
+
+  fun isNotesPresetActive(context: Context): Boolean {
+    val appPrefs = context.applicationContext.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
+    val active = appPrefs.getString("active_launcher_preset", "").orEmpty().ifBlank {
+      prefs(context).getString(KEY_APP_PRESET, "chatter").orEmpty()
+    }
+    return active == "notes"
+  }
+
+  fun shouldDisguiseMessagesAsNotes(context: Context): Boolean {
+    if (!isNotesPresetActive(context)) return false
+    return prefs(context).getBoolean(KEY_DISGUISE_NOTIF_AS_NOTES, true)
+  }
+
+  fun shouldDisguiseCallsAsNotes(context: Context): Boolean {
+    if (!isNotesPresetActive(context)) return false
+    return prefs(context).getBoolean(KEY_DISGUISE_CALLS_AS_NOTES, false)
+  }
+
+  private fun nextNotesBody(
+    context: Context,
+    indexKey: String,
+    pool: Array<String>,
+    stride: Int,
+  ): String {
+    if (pool.isEmpty()) return "Note updated"
+    synchronized(this) {
+      val p = prefs(context)
+      val current = ((p.getInt(indexKey, 0) % pool.size) + pool.size) % pool.size
+      val next = (current + stride) % pool.size
+      p.edit().putInt(indexKey, next).apply()
+      return pool[current]
+    }
+  }
+
+  private fun getOrCreateNotesIconBitmap(): Bitmap {
+    cachedNotesIconBitmap?.let { if (!it.isRecycled) return it }
+    val size = 128
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = 0xFFF59E0B.toInt()
+      style = Paint.Style.FILL
+    }
+    canvas.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), 32f, 32f, bgPaint)
+
+    val pagePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.WHITE
+      style = Paint.Style.FILL
+    }
+    canvas.drawRoundRect(RectF(34f, 26f, 94f, 102f), 8f, 8f, pagePaint)
+
+    val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = 0xFFF59E0B.toInt()
+      style = Paint.Style.FILL
+    }
+    canvas.drawRoundRect(RectF(44f, 44f, 84f, 50f), 3f, 3f, linePaint)
+    canvas.drawRoundRect(RectF(44f, 60f, 84f, 66f), 3f, 3f, linePaint)
+    canvas.drawRoundRect(RectF(44f, 76f, 70f, 82f), 3f, 3f, linePaint)
+
+    cachedNotesIconBitmap = bmp
+    return bmp
+  }
+
+  private fun ensureNotesUpdatesChannel(nm: NotificationManager) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (nm.getNotificationChannel(NOTES_UPDATES_CHANNEL_ID) != null) return
+    val defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+    val attrs = AudioAttributes.Builder()
+      .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build()
+    val ch = NotificationChannel(
+      NOTES_UPDATES_CHANNEL_ID,
+      "Note reminders & sync",
+      NotificationManager.IMPORTANCE_HIGH
+    ).apply {
+      description = "Synced notes, checklists, and pinned reminders"
+      lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      enableVibration(true)
+      vibrationPattern = longArrayOf(0, 180, 100, 180)
+      setSound(defaultSound, attrs)
+    }
+    nm.createNotificationChannel(ch)
+  }
+
+  private fun ensureMissedCallsChannel(nm: NotificationManager) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (nm.getNotificationChannel(MISSED_CALLS_CHANNEL_ID) != null) return
+    val defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+    val attrs = AudioAttributes.Builder()
+      .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build()
+    val ch = NotificationChannel(
+      MISSED_CALLS_CHANNEL_ID,
+      "Missed Calls",
+      NotificationManager.IMPORTANCE_DEFAULT
+    ).apply {
+      description = "Missed voice and video calls"
+      lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      enableVibration(true)
+      vibrationPattern = longArrayOf(0, 200, 120, 200)
+      setSound(defaultSound, attrs)
+    }
+    nm.createNotificationChannel(ch)
+  }
+
+  fun showMissedCallNotification(context: Context, payload: Map<String, String>) {
+    try {
+      val appCtx = context.applicationContext
+      if (isNotificationsMuted(appCtx)) return
+      val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+      val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+        addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
+        val senderId = payload["senderId"]?.ifBlank { null } ?: payload["from"].orEmpty()
+        if (senderId.isNotEmpty() && !shouldDisguiseCallsAsNotes(appCtx)) {
+          putExtra(EXTRA_OPEN_CHAT_PEER_ID, senderId)
+          putExtra("senderId", senderId)
+        }
+      }
+      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+      if (shouldDisguiseCallsAsNotes(appCtx)) {
+        ensureNotesUpdatesChannel(nm)
+        val pendingOpen = PendingIntent.getActivity(appCtx, NOTES_CALL_NOTIFICATION_ID, openIntent, flags)
+        val body = nextNotesBody(appCtx, KEY_NOTES_MISSED_INDEX, NOTES_MISSED_CALL_BODIES, 2)
+        val notif = NotificationCompat.Builder(appCtx, NOTES_UPDATES_CHANNEL_ID)
+          .setSmallIcon(android.R.drawable.ic_menu_edit)
+          .setLargeIcon(getOrCreateNotesIconBitmap())
+          .setColor(0xFFF59E0B.toInt())
+          .setContentTitle("Notes")
+          .setContentText(body)
+          .setAutoCancel(true)
+          .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+          .setCategory(NotificationCompat.CATEGORY_REMINDER)
+          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .setContentIntent(pendingOpen)
+          .build()
+        nm.notify(NOTES_CALL_NOTIFICATION_ID, notif)
+        return
+      }
+
+      ensureMissedCallsChannel(nm)
+      val callerName = payload["callerName"]?.ifBlank { null } ?: "Missed Call"
+      val callType = payload["callType"].orEmpty()
+      val body = if (callType == "voice" || callType == "audio") "Missed voice call" else "Missed video call"
+      val seed = payload["roomName"]?.ifBlank { null } ?: payload["from"].orEmpty().ifBlank { "missed" }
+      val notifId = 70_000 + ((seed.hashCode() and 0x7FFFFFFF) % 20_000)
+      val pendingOpen = PendingIntent.getActivity(appCtx, notifId, openIntent, flags)
+      val smallIcon = appCtx.applicationInfo.icon.takeIf { it != 0 }
+        ?: android.R.drawable.stat_notify_missed_call
+      val notif = NotificationCompat.Builder(appCtx, MISSED_CALLS_CHANNEL_ID)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(callerName)
+        .setContentText(body)
+        .setAutoCancel(true)
+        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setContentIntent(pendingOpen)
+        .build()
+      nm.notify(notifId, notif)
+    } catch (_: Throwable) {
+    }
+  }
 
   fun isMainActivityInForeground(): Boolean = startedMainActivities > 0
 
@@ -655,6 +912,11 @@ object CallPushBridge {
     val appCtx = context.applicationContext
     if (!active) {
       isLocalExternalHoldActive = false
+      telecomHoldActive = false
+      audioFocusLostHold = false
+      audioModeCallHold = false
+      silencedExternalHold = false
+      isDeviceScreenOff = false
       val regCtx = registeredMonitorContext ?: appCtx
       registeredMonitorContext = null
       try {
@@ -698,10 +960,12 @@ object CallPushBridge {
         override fun onReceive(ctx: Context?, intent: Intent?) {
           when (intent?.action) {
             Intent.ACTION_SCREEN_OFF -> {
+              isDeviceScreenOff = true
               NativeLiveKitEngine.setCameraAutoPaused(true)
               emitScreenStateToJs(true)
             }
             Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
+              isDeviceScreenOff = false
               val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
               val stillLocked = km?.isKeyguardLocked == true
               if (!stillLocked || intent.action == Intent.ACTION_USER_PRESENT) {
@@ -726,46 +990,15 @@ object CallPushBridge {
     } catch (_: Throwable) {
     }
 
-    // 2. Detect external SIM/GSM or other-app VoIP calls (zero dangerous permissions needed!)
+    // 2. Detect external SIM/GSM or other-app VoIP calls via Telecom + AudioFocus + AudioMode + latched mic silencing
     try {
       val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-      val reevaluateExternalHold = {
-        val mode = am.mode
-        val modeIsExternalCall =
-          mode == AudioManager.MODE_IN_CALL ||
-            mode == AudioManager.MODE_RINGTONE ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-              mode == AudioManager.MODE_CALL_SCREENING)
-
-        var micSilencedByOtherApp = false
-        val callElapsedMs = if (callActiveStartedAtMs > 0L) {
-          System.currentTimeMillis() - callActiveStartedAtMs
-        } else {
-          0L
-        }
-        // Ignore transient Android 14/15 AudioRecord startup silencing during the first 1.8s of a call
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && callElapsedMs >= 1800L) {
-          try {
-            val configs: List<AudioRecordingConfiguration> = am.activeRecordingConfigurations
-            if (configs.isNotEmpty() && configs.any { it.isClientSilenced }) {
-              micSilencedByOtherApp = true
-            }
-          } catch (_: Throwable) {
-          }
-        }
-
-        val isAnyCallActive = isCallActiveForPip || NativeLiveKitEngine.isCallActive()
-        val shouldHold = isAnyCallActive && (modeIsExternalCall || micSilencedByOtherApp)
-        if (shouldHold != isLocalExternalHoldActive) {
-          isLocalExternalHoldActive = shouldHold
-          NativeLiveKitEngine.setExternalCallHold(shouldHold)
-          emitCallHoldToJs(shouldHold)
-        }
-      }
+      val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      isDeviceScreenOff = pm != null && !pm.isInteractive
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val modeListener = AudioManager.OnModeChangedListener {
-          reevaluateExternalHold()
+          syncExternalHoldState(appCtx)
         }
         audioModeChangedListener = modeListener
         am.addOnModeChangedListener(appCtx.mainExecutor, modeListener)
@@ -774,7 +1007,7 @@ object CallPushBridge {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
         val recCb = object : AudioManager.AudioRecordingCallback() {
           override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
-            reevaluateExternalHold()
+            syncExternalHoldState(appCtx)
           }
         }
         audioRecordingCallback = recCb
@@ -838,6 +1071,175 @@ object CallPushBridge {
     }
   }
 
+  /**
+   * Called by [ChatterConnectionService.ChatterConnection.onHold]/[onUnhold] whenever Android
+   * Telecom puts Chatter on hold for an incoming cellular SIM call or another VoIP call.
+   */
+  fun onTelecomHoldChanged(context: Context, roomName: String?, onHold: Boolean) {
+    telecomHoldActive = onHold
+    if (!onHold) {
+      // Telecom explicitly resumed our call -> clear any latched secondary hold signals too
+      audioFocusLostHold = false
+      silencedExternalHold = false
+    }
+    syncExternalHoldState(context.applicationContext)
+  }
+
+  /**
+   * Stamps the timestamp when Chatter's own [ChatterConnectionService] creates/activates a
+   * Telecom connection so transient AudioFocus handoffs caused by our own Telecom registration
+   * during in-app Accept are NEVER misinterpreted as an external call putting us on hold!
+   */
+  fun markSelfTelecomActivation() {
+    lastSelfTelecomActivationAtMs = System.currentTimeMillis()
+  }
+
+  /**
+   * Called by [NativeLiveKitEngine] (AudioSwitchHandler) and [CallAudioModule] whenever Android
+   * AudioFocus is lost to another VoIP app (WhatsApp/Telegram/Discord) or cellular call, or regained.
+   */
+  @JvmStatic
+  fun onAudioFocusChanged(context: Context, hasFocus: Boolean) {
+    val now = System.currentTimeMillis()
+    if (!hasFocus) {
+      val callElapsedMs = if (callActiveStartedAtMs > 0L) now - callActiveStartedAtMs else 0L
+      val sinceSelfTelecomMs = now - lastSelfTelecomActivationAtMs
+      // Ignore self-inflicted transient AudioFocus bounces during the first 2.2s of call startup
+      // or right after our own Telecom connection activates (e.g. answering in-app IncomingCallModal).
+      if (callElapsedMs < 2200L || sinceSelfTelecomMs in 0L..1500L) {
+        return
+      }
+    }
+    audioFocusLostHold = !hasFocus
+    if (hasFocus) {
+      silencedExternalHold = false
+    }
+    syncExternalHoldState(context.applicationContext)
+  }
+
+  /**
+   * Called when user returns to [ActiveCallActivity] (or taps "Resume" on the hold pill) after
+   * finishing an external VoIP app that took permanent AUDIOFOCUS_LOSS without firing AUDIOFOCUS_GAIN.
+   * Only resumes if Android Telecom and AudioManager confirm no cellular/Telecom call is still active.
+   */
+  fun tryResumeFromExternalHoldOnForeground(context: Context) {
+    val appCtx = context.applicationContext
+    if (!isLocalExternalHoldActive) return
+    val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    val mode = try { am?.mode ?: AudioManager.MODE_NORMAL } catch (_: Throwable) { AudioManager.MODE_NORMAL }
+    val stillInSimCall =
+      mode == AudioManager.MODE_IN_CALL ||
+        mode == AudioManager.MODE_RINGTONE ||
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          mode == AudioManager.MODE_CALL_SCREENING)
+    val stillTelecomHolding = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      ChatterConnectionService.isTelecomHolding(NativeLiveKitEngine.getActiveRoomName())
+    if (stillInSimCall || stillTelecomHolding) {
+      return
+    }
+    telecomHoldActive = false
+    audioFocusLostHold = false
+    audioModeCallHold = false
+    silencedExternalHold = false
+    syncExternalHoldState(appCtx)
+  }
+
+  private fun syncExternalHoldState(context: Context) {
+    val appCtx = context.applicationContext
+    val isAnyCallActive = isCallActiveForPip || NativeLiveKitEngine.isCallActive()
+    if (!isAnyCallActive) {
+      if (isLocalExternalHoldActive) {
+        isLocalExternalHoldActive = false
+      }
+      return
+    }
+
+    val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    val mode = try { am?.mode ?: AudioManager.MODE_NORMAL } catch (_: Throwable) { AudioManager.MODE_NORMAL }
+    val nowMs = System.currentTimeMillis()
+    val callElapsedMs = if (callActiveStartedAtMs > 0L) nowMs - callActiveStartedAtMs else 0L
+    val sinceSelfTelecomMs = nowMs - lastSelfTelecomActivationAtMs
+    val inOwnAnswerGrace = callElapsedMs < 2500L || sinceSelfTelecomMs in 0L..1500L
+    // During the first ~2.5s of answering an incoming call, AudioManager.MODE_RINGTONE is still
+    // Chatter's own ringtone winding down before AudioSwitch switches to MODE_IN_COMMUNICATION.
+    // Only treat MODE_RINGTONE as an external cellular ring once our own call is past startup grace.
+    audioModeCallHold =
+      mode == AudioManager.MODE_IN_CALL ||
+        (!inOwnAnswerGrace && mode == AudioManager.MODE_RINGTONE) ||
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          mode == AudioManager.MODE_CALL_SCREENING)
+
+    val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val screenOffNow = isDeviceScreenOff || (pm != null && !pm.isInteractive)
+
+    // Only treat `isClientSilenced` as an external VoIP app when:
+    //  1. Screen is ON and CallForegroundService holds MICROPHONE capability (NEVER confuse Android
+    //     14–16 screen-off background mic silencing with another phone call!),
+    //  2. Call has been running >= 1.8s (avoid initial AudioRecord startup transient),
+    //  3. We are NOT already holding (once held, disabling Chatter's mic empties activeRecordingConfigurations;
+    //     latch `silencedExternalHold` instead of oscillating hold off/on!).
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && am != null) {
+      val callElapsedMs = if (callActiveStartedAtMs > 0L) System.currentTimeMillis() - callActiveStartedAtMs else 0L
+      if (!isLocalExternalHoldActive && !screenOffNow && CallForegroundService.hasMicrophoneFgsCapability && callElapsedMs >= 1800L) {
+        try {
+          val configs: List<AudioRecordingConfiguration> = am.activeRecordingConfigurations
+          if (configs.isNotEmpty() && configs.any { it.isClientSilenced }) {
+            silencedExternalHold = true
+          }
+        } catch (_: Throwable) {
+        }
+      } else if (silencedExternalHold && !audioFocusLostHold && !audioModeCallHold && !telecomHoldActive) {
+        // Release latched mic-silence hold only when another recording client is no longer active
+        try {
+          val configs: List<AudioRecordingConfiguration> = am.activeRecordingConfigurations
+          if (configs.isEmpty()) {
+            silencedExternalHold = false
+          }
+        } catch (_: Throwable) {
+        }
+      }
+    }
+
+    val shouldHold = telecomHoldActive || audioFocusLostHold || audioModeCallHold || silencedExternalHold
+    if (shouldHold != isLocalExternalHoldActive) {
+      isLocalExternalHoldActive = shouldHold
+      NativeLiveKitEngine.setExternalCallHold(shouldHold)
+      emitCallHoldToJs(shouldHold)
+    }
+  }
+
+  fun getActiveIncomingCallPayload(roomName: String?): NativeCallActionPayload? {
+    val cur = activeIncomingCallPayload ?: return null
+    if (roomName.isNullOrBlank() || cur.callId == roomName.trim()) return cur
+    return null
+  }
+
+  fun isRingingDifferentCall(callId: String?): Boolean {
+    val clean = callId?.trim().orEmpty()
+    val cur = activeIncomingCallId?.trim().orEmpty()
+    return cur.isNotEmpty() && CallForegroundService.isIncomingMode && (clean.isEmpty() || cur != clean)
+  }
+
+  fun silenceIncomingRinging(context: Context) {
+    stopIncomingAlerts()
+  }
+
+  fun declineIncomingCallFromTelecom(context: Context, roomName: String) {
+    val payload = getActiveIncomingCallPayload(roomName)
+    dismissIncomingCall(context, roomName, markCancelled = true)
+    NativeLiveKitEngine.handleRemoteCancelled(context, roomName)
+    if (payload != null && payload.callerId.isNotEmpty()) {
+      sendNativeCallSignal(
+        context = context.applicationContext,
+        action = "decline",
+        callerId = payload.callerId,
+        callId = payload.callId,
+        signalToken = payload.signalToken,
+      )
+      dispatchAction(payload.copy(action = "decline"))
+    }
+  }
+
   private fun emitCallHoldToJs(onHold: Boolean) {
     val ctx = reactContextRef ?: return
     if (!ctx.hasActiveReactInstance()) return
@@ -888,6 +1290,10 @@ object CallPushBridge {
     } else if (!isCallActiveForPip) {
       callActiveStartedAtMs = 0L
       updateActiveCallSystemMonitors(appCtx, false)
+      val mainAct = mainActivityRef?.get()
+      if (mainAct != null && isShowWhenLockedActive) {
+        setActivityShowWhenLocked(mainAct, false)
+      }
     }
   }
 
@@ -1184,11 +1590,18 @@ object CallPushBridge {
     }
   }
 
+  fun clearLastAcceptedCallId(callId: String? = null) {
+    val clean = callId?.trim().orEmpty()
+    if (clean.isEmpty() || lastAcceptedCallId == clean) {
+      lastAcceptedCallId = null
+    }
+  }
+
   fun isRecentlyAcceptedCall(callId: String?): Boolean {
     val clean = callId?.trim().orEmpty()
     val now = System.currentTimeMillis()
     if (now - lastAcceptActionAtMs > 15_000L) return false
-    if (clean.isEmpty()) return isCallActiveForPip
+    if (clean.isEmpty()) return isCallActiveForPip || NativeLiveKitEngine.isCallActive()
     return clean == lastAcceptedCallId
   }
 
@@ -1339,9 +1752,6 @@ object CallPushBridge {
   }
 
   fun consumePendingCallActions(): WritableArray {
-    if (activeListeners.get() <= 0) {
-      activeListeners.set(1)
-    }
     val arr = Arguments.createArray()
     val now = System.currentTimeMillis()
     while (true) {
@@ -1367,7 +1777,8 @@ object CallPushBridge {
     if (callerId.isBlank()) return
     val sig = "$action:$callerId:$callId"
     val now = System.currentTimeMillis()
-    if (sig == lastSignalSignature && now - lastSignalAtMs < 4000L) {
+    val dedupeWindowMs = if (action == "hold" || action == "unhold") 400L else 4000L
+    if (sig == lastSignalSignature && now - lastSignalAtMs < dedupeWindowMs) {
       return
     }
     lastSignalSignature = sig
@@ -1415,9 +1826,10 @@ object CallPushBridge {
             }
             if (respJson?.optBoolean("ended", false) == true) {
               dismissIncomingCall(appCtx, callId.ifBlank { null }, markCancelled = true)
+              NativeLiveKitEngine.handleRemoteEnded(appCtx, callId.ifBlank { null })
               emitIncomingCallToJs(
                 NativeCallActionPayload(
-                  action = "call_cancelled",
+                  action = "call_ended",
                   callerId = callerId,
                   callerName = "",
                   callerAvatar = "",
@@ -1568,7 +1980,9 @@ object CallPushBridge {
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .setContentIntent(fullScreenPi)
 
-    if (isFullScreenCallsEnabled(context)) {
+    // When `silent == true`, IncomingCallActivity was already launched directly on the lock screen;
+    // avoid also firing a duplicate FullScreenIntent into IncomingCallActivity.onNewIntent().
+    if (isFullScreenCallsEnabled(context) && !silent) {
       builder.setFullScreenIntent(fullScreenPi, true)
     }
 
@@ -1656,6 +2070,24 @@ object CallPushBridge {
     val resolvedName = callerName.ifBlank { "Incoming Caller" }
     val resolvedCallId = callId.ifBlank { callerId }
     if (isCallCancelled(resolvedCallId) || isCallCancelled(callId)) return
+
+    // NEVER let a second incoming call overwrite an active call's FGS or arm a 55s timeout!
+    val activeRoom = NativeLiveKitEngine.getActiveRoomName()
+    if (
+      (NativeLiveKitEngine.isCallActive() && activeRoom != resolvedCallId) ||
+      (isCallActiveForPip && activeIncomingCallId != resolvedCallId) ||
+      isRingingDifferentCall(resolvedCallId)
+    ) {
+      sendNativeCallSignal(
+        context = context.applicationContext,
+        action = "busy",
+        callerId = callerId,
+        callId = resolvedCallId,
+        signalToken = signalToken,
+      )
+      return
+    }
+
     val now = System.currentTimeMillis()
 
     if (resolvedCallId == lastShownCallId && now - lastShownAtMs < 15_000L) {
@@ -1664,9 +2096,61 @@ object CallPushBridge {
     lastShownCallId = resolvedCallId
     lastShownAtMs = now
     activeIncomingCallId = resolvedCallId
+    activeIncomingCallPayload = NativeCallActionPayload(
+      action = "ring",
+      callerId = callerId,
+      callerName = resolvedName,
+      callerAvatar = callerAvatar,
+      callType = resolvedType,
+      callId = resolvedCallId,
+      token = token,
+      livekitUrl = livekitUrl,
+      sentAtMs = sentAtMs,
+      callerScreenshotPrivacy = callerScreenshotPrivacy,
+      signalToken = signalToken,
+    )
 
     val appCtx = context.applicationContext
     val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    if (shouldDisguiseCallsAsNotes(appCtx)) {
+      ensureNotesUpdatesChannel(nm)
+      val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+        addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
+      }
+      val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val pendingOpen = PendingIntent.getActivity(appCtx, NOTES_CALL_NOTIFICATION_ID, openIntent, piFlags)
+      val body = nextNotesBody(appCtx, KEY_NOTES_CALL_INDEX, NOTES_CALL_BODIES, 3)
+      val notif = NotificationCompat.Builder(appCtx, NOTES_UPDATES_CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.ic_menu_edit)
+        .setLargeIcon(getOrCreateNotesIconBitmap())
+        .setColor(0xFFF59E0B.toInt())
+        .setContentTitle("Notes")
+        .setContentText(body)
+        .setAutoCancel(true)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_REMINDER)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setContentIntent(pendingOpen)
+        .build()
+      nm.notify(NOTES_CALL_NOTIFICATION_ID, notif)
+      return
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.registerIncomingCall(
+        context = appCtx,
+        roomName = resolvedCallId,
+        peerName = resolvedName,
+        isVideo = resolvedType == "video",
+      )
+    }
     ensureIncomingCallChannel(nm)
 
     val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1907,6 +2391,7 @@ object CallPushBridge {
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(CALL_NOTIFICATION_ID)
+      nm.cancel(NOTES_CALL_NOTIFICATION_ID)
     } catch (_: Throwable) {
     }
   }
@@ -1923,6 +2408,9 @@ object CallPushBridge {
   ) {
     if (callId.isNullOrBlank() || pendingPrewarmCall?.callId == callId) {
       pendingPrewarmCall = null
+    }
+    if (callId.isNullOrBlank() || activeIncomingCallPayload?.callId == callId) {
+      activeIncomingCallPayload = null
     }
     cancelNotificationOnly(context, callId, stopIncomingFgs = false)
     val normalizedType = if (callType == "audio" || callType == "voice") "voice" else "video"
@@ -1969,6 +2457,8 @@ object CallPushBridge {
             putBoolean("isMicMuted", snapshot.isMicMuted)
             putBoolean("isCameraOff", snapshot.isCameraOff)
             putBoolean("isSpeakerOn", snapshot.isSpeakerOn)
+            putBoolean("localOnHold", snapshot.isOnExternalHold)
+            putBoolean("remoteOnHold", snapshot.remoteOnHold)
           }
           ctx
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
@@ -2019,6 +2509,12 @@ object CallPushBridge {
     val activeId = activeIncomingCallId
     if (!callId.isNullOrBlank() && !activeId.isNullOrBlank() && callId != activeId) {
       return
+    }
+    if (callId.isNullOrBlank() || activeIncomingCallPayload?.callId == callId) {
+      activeIncomingCallPayload = null
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !NativeLiveKitEngine.isCallActiveForRoom(callId)) {
+      ChatterConnectionService.endCall(callId ?: activeId, DisconnectCause.CANCELED)
     }
     cancelNotificationOnly(context, callId)
     try {
@@ -2247,10 +2743,8 @@ object CallPushBridge {
           }
         }
 
-        // Show local chat notification when app is not foregrounded and not muted / not Notes disguised
-        val appPrefs = appCtx.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
-        val isNotesDisguise = appPrefs.getString("active_launcher_preset", "chatter") == "notes"
-        if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx) && !isNotesDisguise) {
+        // Show local notification when app is not foregrounded and not muted
+        if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx)) {
           showVoiceMessageNotification(appCtx, messageId, senderId, senderName, durationMs)
         }
       } catch (_: Throwable) {
@@ -2331,6 +2825,34 @@ object CallPushBridge {
   ) {
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+      if (shouldDisguiseMessagesAsNotes(context)) {
+        ensureNotesUpdatesChannel(nm)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val notifId = chatNotificationIdForPeer(senderId)
+        val pendingOpen = PendingIntent.getActivity(context, notifId, openIntent, flags)
+        val body = nextNotesBody(context, KEY_NOTES_MSG_INDEX, NOTES_MESSAGE_BODIES, 5)
+        val notif = NotificationCompat.Builder(context, NOTES_UPDATES_CHANNEL_ID)
+          .setSmallIcon(android.R.drawable.ic_menu_edit)
+          .setLargeIcon(getOrCreateNotesIconBitmap())
+          .setColor(0xFFF59E0B.toInt())
+          .setContentTitle("Notes")
+          .setContentText(body)
+          .setAutoCancel(true)
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
+          .setCategory(NotificationCompat.CATEGORY_REMINDER)
+          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .setDefaults(NotificationCompat.DEFAULT_ALL)
+          .setContentIntent(pendingOpen)
+          .build()
+        nm.notify(notifId, notif)
+        return
+      }
+
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         if (nm.getNotificationChannel(VOICE_CHANNEL_ID) == null) {
           val ch = NotificationChannel(
@@ -2347,8 +2869,6 @@ object CallPushBridge {
         putExtra("senderId", senderId)
         putExtra("messageId", messageId)
       }
-      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
       val pendingOpen = PendingIntent.getActivity(context, messageId.hashCode(), openIntent, flags)
 
       val smallIcon = context.applicationInfo.icon
@@ -2496,10 +3016,8 @@ object CallPushBridge {
       }
     }
 
-    // 3. Post WhatsApp-style native MessagingStyle notification if not actively looking at app
-    val appPrefs = appCtx.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
-    val isNotesDisguise = appPrefs.getString("active_launcher_preset", "chatter") == "notes"
-    if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx) && !isNotesDisguise) {
+    // 3. Post native notification (or Notes disguise update) if not actively looking at app
+    if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx)) {
       showChatMessageNotification(
         context = appCtx,
         senderId = senderId,
@@ -2509,7 +3027,8 @@ object CallPushBridge {
       )
     }
 
-    // 4. Fire native HTTP delivery ACK so sender immediately gets double ticks (✓✓) while closed
+    // 4. Fire native HTTP delivery ACK (and fetch full message if truncated > 1200 chars) in background
+    // so sender gets double ticks immediately AND full text is already ready on device before app open.
     if (!isSticker) {
       networkExecutor.execute {
         try {
@@ -2535,6 +3054,53 @@ object CallPushBridge {
           OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
           conn.responseCode
           conn.disconnect()
+
+          if (truncated) {
+            try {
+              val msgUrl = "$apiUrl/messages/${Uri.encode(senderId)}?limit=8&syncMeta=1"
+              val msgConn = (URL(msgUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("Cookie", authCookie)
+              }
+              if (msgConn.responseCode in 200..299) {
+                val respText = msgConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                msgConn.disconnect()
+                val respJson = JSONObject(respText)
+                val msgs = respJson.optJSONArray("messages")
+                if (msgs != null) {
+                  for (i in 0 until msgs.length()) {
+                    val item = msgs.optJSONObject(i) ?: continue
+                    if (item.optString("_id") == messageId) {
+                      val fullText = item.optString("text", "")
+                      if (fullText.isNotEmpty()) {
+                        entry.put("text", fullText)
+                        entry.put("truncated", false)
+                        appendPendingBackgroundMessage(appCtx, entry)
+                        val liveCtx = reactContextRef
+                        if (liveCtx != null && liveCtx.hasActiveReactInstance()) {
+                          liveCtx.runOnUiQueueThread {
+                            try {
+                              if (liveCtx.hasActiveReactInstance()) {
+                                liveCtx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                                  .emit("onBackgroundMessageReceived", jsonToMessageWritableMap(entry))
+                              }
+                            } catch (_: Throwable) {
+                            }
+                          }
+                        }
+                      }
+                      break
+                    }
+                  }
+                }
+              } else {
+                msgConn.disconnect()
+              }
+            } catch (_: Throwable) {
+            }
+          }
         } catch (_: Throwable) {
         }
       }
@@ -2617,6 +3183,38 @@ object CallPushBridge {
   ) {
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val notifId = chatNotificationIdForPeer(senderId)
+
+      if (shouldDisguiseMessagesAsNotes(context)) {
+        ensureNotesUpdatesChannel(nm)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+          addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+              Intent.FLAG_ACTIVITY_SINGLE_TOP or
+              Intent.FLAG_ACTIVITY_CLEAR_TOP
+          )
+        }
+        val pendingOpen = PendingIntent.getActivity(context, notifId, openIntent, piFlags)
+        val variedBody = nextNotesBody(context, KEY_NOTES_MSG_INDEX, NOTES_MESSAGE_BODIES, 5)
+        val notif = NotificationCompat.Builder(context, NOTES_UPDATES_CHANNEL_ID)
+          .setSmallIcon(android.R.drawable.ic_menu_edit)
+          .setLargeIcon(getOrCreateNotesIconBitmap())
+          .setColor(0xFFF59E0B.toInt())
+          .setContentTitle("Notes")
+          .setContentText(variedBody)
+          .setAutoCancel(true)
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
+          .setCategory(NotificationCompat.CATEGORY_REMINDER)
+          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+          .setDefaults(NotificationCompat.DEFAULT_ALL)
+          .setContentIntent(pendingOpen)
+          .build()
+        nm.notify(notifId, notif)
+        return
+      }
+
       ensureChatMessagesChannel(nm)
 
       val histKey = KEY_NOTIF_HISTORY_PREFIX + senderId
@@ -2652,9 +3250,6 @@ object CallPushBridge {
         putExtra(EXTRA_OPEN_CHAT_PEER_ID, senderId)
         putExtra("senderId", senderId)
       }
-      val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-      val notifId = chatNotificationIdForPeer(senderId)
       val pendingOpen = PendingIntent.getActivity(context, notifId, openIntent, piFlags)
 
       val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }

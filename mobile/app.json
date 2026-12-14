@@ -2,7 +2,7 @@
   "expo": {
     "name": "Chatter",
     "slug": "chatter",
-    "version": "2.5.0",
+    "version": "2.6.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "chatter",
@@ -19,7 +19,7 @@
     },
     "android": {
       "package": "com.kavindu.chatter",
-      "versionCode": 21,
+      "versionCode": 22,
       "googleServicesFile": "./google-services.json",
       "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "resize",
@@ -81,7 +81,7 @@
             "gifEnabled": false,
             "webpEnabled": false,
             "networkInspector": false,
-            "extraProguardRules": "-dontwarn **\n-keepattributes *Annotation*, InnerClasses\n-keep class expo.modules.callaudio.** { *; }\n-keep class expo.modules.notifications.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.CallForegroundService { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.ActiveCallActivity { *; }\n-keep class com.kavindu.chatter.NativeLiveKitEngine { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }\n-keep class com.kavindu.chatter.LowLatencyWebRtcConfig { *; }\n-keep class com.kavindu.chatter.ChatterTextureVideoView* { *; }\n-keep class com.livekit.** { *; }\n-keep class io.livekit.** { *; }\n-keep class uniffi.** { *; }\n-keep class livekit.** { *; }\n-keep class com.twilio.audioswitch.** { *; }\n-keep class com.sun.jna.** { *; }\n-keep class * extends com.sun.jna.* { *; }\n-keepclassmembers class * extends com.sun.jna.* { public *; }\n-keep class android.gov.nist.javax.sdp.** { *; }\n-keep class android.javax.sdp.** { *; }\n-keep class kotlinx.serialization.json.** { *; }\n-keep,includedescriptorclasses class io.livekit.android.**$$serializer { *; }\n-keepclasseswithmembernames,includedescriptorclasses class livekit.org.webrtc.** { native <methods>; }\n-keepclasseswithmembers,includedescriptorclasses class * { @livekit.**.CalledByNative <methods>; }\n-keepclasseswithmembers,includedescriptorclasses class * { @livekit.**.CalledByNativeUnchecked <methods>; }"
+            "extraProguardRules": "-dontwarn **\n-keepattributes *Annotation*, InnerClasses\n-keep class expo.modules.callaudio.** { *; }\n-keep class expo.modules.notifications.** { *; }\n-keep class com.kavindu.chatter.StickerIntentModule { *; }\n-keep class com.kavindu.chatter.StickerIntentPackage { *; }\n-keep class com.kavindu.chatter.StickerIntentHandler { *; }\n-keep class com.kavindu.chatter.CallPushModule { *; }\n-keep class com.kavindu.chatter.CallPushPackage { *; }\n-keep class com.kavindu.chatter.CallPushBridge { *; }\n-keep class com.kavindu.chatter.CallForegroundService { *; }\n-keep class com.kavindu.chatter.ChatterConnectionService* { *; }\n-keep class com.kavindu.chatter.ChatterFirebaseMessagingService { *; }\n-keep class com.kavindu.chatter.IncomingCallActivity { *; }\n-keep class com.kavindu.chatter.ActiveCallActivity { *; }\n-keep class com.kavindu.chatter.CallPaletteCache* { *; }\n-keep class com.kavindu.chatter.AmbientCallBackdropView* { *; }\n-keep class androidx.palette.** { *; }\n-keep class com.kavindu.chatter.NativeLiveKitEngine { *; }\n-keep class com.kavindu.chatter.CallActionReceiver { *; }\n-keep class com.kavindu.chatter.AppUpdaterModule { *; }\n-keep class com.kavindu.chatter.ChatterApkFileProvider { *; }\n-keep class com.kavindu.chatter.LowLatencyWebRtcConfig { *; }\n-keep class com.kavindu.chatter.ChatterTextureVideoView* { *; }\n-keep class com.livekit.** { *; }\n-keep class io.livekit.** { *; }\n-keep class uniffi.** { *; }\n-keep class livekit.** { *; }\n-keep class com.twilio.audioswitch.** { *; }\n-keep class com.sun.jna.** { *; }\n-keep class * extends com.sun.jna.* { *; }\n-keepclassmembers class * extends com.sun.jna.* { public *; }\n-keep class android.gov.nist.javax.sdp.** { *; }\n-keep class android.javax.sdp.** { *; }\n-keep class kotlinx.serialization.json.** { *; }\n-keep,includedescriptorclasses class io.livekit.android.**$$serializer { *; }\n-keepclasseswithmembernames,includedescriptorclasses class livekit.org.webrtc.** { native <methods>; }\n-keepclasseswithmembers,includedescriptorclasses class * { @livekit.**.CalledByNative <methods>; }\n-keepclasseswithmembers,includedescriptorclasses class * { @livekit.**.CalledByNativeUnchecked <methods>; }"
           }
         }
       ],

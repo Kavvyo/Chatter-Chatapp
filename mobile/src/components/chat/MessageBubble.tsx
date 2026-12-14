@@ -17,6 +17,7 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Ban,
   BookmarkCheck,
   BookmarkPlus,
   Check,
@@ -39,6 +40,7 @@ import { useStickerStore } from '../../store/useStickerStore';
 import { useToastStore } from '../../store/useToastStore';
 import { resolveLocalStickerUri } from '../../lib/stickers';
 import { VoiceMessageBubble } from './VoiceMessageBubble';
+import { ChatImageViewerModal } from './ChatImageViewerModal';
 import type { MessageAnchorRect } from './MessageActionModal';
 
 const EMOJI_CLUSTER_RE =
@@ -253,6 +255,7 @@ interface MessageBubbleProps {
   isHighlighted?: boolean;
   isFirstInGroup?: boolean;
   isLastInGroup?: boolean;
+  previewOnly?: boolean;
   onLongPress?: (message: Message, isSender: boolean, anchor?: MessageAnchorRect) => void;
   onReply?: (message: Message) => void;
   onPressReplyQuote?: (messageId: string) => void;
@@ -316,6 +319,37 @@ export function getReplyPreviewMeta(replyTo: ReplyToSnapshot): {
 
 const SWIPE_TRIGGER_PX = 42;
 const ANIMATED_MSG_KEYS = new Set<string>();
+const IMAGE_DIM_CACHE = new Map<string, { width: number; height: number }>();
+const DEFAULT_IMAGE_CARD_SIZE = { width: 244, height: 196 };
+
+function computeFittedImageSize(naturalW: number, naturalH: number): {
+  width: number;
+  height: number;
+} {
+  if (!naturalW || !naturalH || naturalW <= 0 || naturalH <= 0) {
+    return DEFAULT_IMAGE_CARD_SIZE;
+  }
+  const MAX_W = 258;
+  const MIN_W = 172;
+  const MAX_H = 336;
+  const MIN_H = 136;
+  const ratio = naturalW / naturalH;
+
+  let width = MAX_W;
+  let height = Math.round(width / ratio);
+
+  if (height > MAX_H) {
+    height = MAX_H;
+    width = Math.max(MIN_W, Math.round(height * ratio));
+  } else if (height < MIN_H) {
+    height = MIN_H;
+  }
+
+  return {
+    width: Math.min(MAX_W, Math.max(MIN_W, width)),
+    height: Math.min(MAX_H, Math.max(MIN_H, height)),
+  };
+}
 
 function claimMessageEntryAnimation(key: string, clientCreatedAt?: number): boolean {
   if (!clientCreatedAt || Date.now() - clientCreatedAt >= 6_000) return false;
@@ -339,6 +373,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     isHighlighted,
     isFirstInGroup = true,
     isLastInGroup = true,
+    previewOnly = false,
     onLongPress,
     onReply,
     onPressReplyQuote,
@@ -348,7 +383,27 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     const [imageModalVisible, setImageModalVisible] = useState(false);
     const [stickerModalVisible, setStickerModalVisible] = useState(false);
     const [isSwiping, setIsSwiping] = useState(false);
+    const [imgSize, setImgSize] = useState<{ width: number; height: number }>(() =>
+      message.image
+        ? IMAGE_DIM_CACHE.get(message.image) ?? DEFAULT_IMAGE_CARD_SIZE
+        : DEFAULT_IMAGE_CARD_SIZE
+    );
     const bubbleAnchorRef = useRef<React.ComponentRef<typeof View>>(null);
+
+    const handleImageLoad = (e: { source?: { width?: number; height?: number } }) => {
+      const nw = e?.source?.width ?? 0;
+      const nh = e?.source?.height ?? 0;
+      if (!nw || !nh || !message.image) return;
+      const fitted = computeFittedImageSize(nw, nh);
+      IMAGE_DIM_CACHE.set(message.image, fitted);
+      if (IMAGE_DIM_CACHE.size > 200) {
+        const oldest = IMAGE_DIM_CACHE.keys().next().value;
+        if (oldest) IMAGE_DIM_CACHE.delete(oldest);
+      }
+      setImgSize((prev) =>
+        prev.width === fitted.width && prev.height === fitted.height ? prev : fitted
+      );
+    };
 
     const isPending =
       message._id.startsWith('temp_') ||
@@ -366,7 +421,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     isPendingRef.current = isPending;
 
     const triggerLongPress = () => {
-      if (!onLongPress) return;
+      if (!onLongPress || message.isDeleted) return;
       const node = bubbleAnchorRef.current as
         | { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void }
         | null;
@@ -383,21 +438,20 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     // native UI-thread progress driver so opacity, glide, and bloom move as one liquid curve.
     const stableMsgKey = message.localId || message._id;
     const shouldAnimateOnMount = useRef(
-      claimMessageEntryAnimation(stableMsgKey, message.clientCreatedAt)
+      !previewOnly && claimMessageEntryAnimation(stableMsgKey, message.clientCreatedAt)
     ).current;
-    const [enterFinished, setEnterFinished] = useState(!shouldAnimateOnMount);
     const enterProgress = useRef(
       shouldAnimateOnMount ? new Animated.Value(0) : null
     ).current;
 
     const enterStyle = useMemo(() => {
-      if (!shouldAnimateOnMount || enterFinished || !enterProgress) return null;
-      const startY = message.isSticker ? 12 : isSender ? 16 : 8;
-      const startX = message.isSticker ? 0 : isSender ? 6 : -6;
-      const startScale = message.isSticker ? 0.84 : 0.92;
+      if (!shouldAnimateOnMount || !enterProgress) return null;
+      const startY = message.isSticker ? 14 : isSender ? 20 : 12;
+      const startX = message.isSticker ? 0 : isSender ? 4 : -6;
+      const startScale = message.isSticker ? 0.82 : isSender ? 0.94 : 0.95;
       return {
         opacity: enterProgress.interpolate({
-          inputRange: [0, 0.3, 1],
+          inputRange: [0, 0.24, 1],
           outputRange: [0, 1, 1],
           extrapolate: 'clamp',
         }),
@@ -422,7 +476,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           },
         ],
       };
-    }, [shouldAnimateOnMount, enterFinished, enterProgress, isSender, message.isSticker]);
+    }, [shouldAnimateOnMount, enterProgress, isSender, message.isSticker]);
 
     // Bidirectional swipe-to-reply animation + lazy highlight flash
     const swipeX = useRef(new Animated.Value(0)).current;
@@ -460,12 +514,14 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         onMoveShouldSetPanResponder: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
+          !messageRef.current.isDeleted &&
           !(messageRef.current.callLog?.callType && messageRef.current.callLog?.status) &&
           Math.abs(g.dx) > 12 &&
           Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
         onMoveShouldSetPanResponderCapture: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
+          !messageRef.current.isDeleted &&
           !(messageRef.current.callLog?.callType && messageRef.current.callLog?.status) &&
           Math.abs(g.dx) > 16 &&
           Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
@@ -560,18 +616,33 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
 
     useEffect(() => {
       if (!shouldAnimateOnMount || !enterProgress) return;
-      const anim = Animated.spring(enterProgress, {
-        toValue: 1,
-        stiffness: 320,
-        damping: 28,
-        mass: 0.65,
-        useNativeDriver: true,
-      });
-      anim.start(({ finished }) => {
-        if (finished) setEnterFinished(true);
-      });
+      const anim = message.isSticker
+        ? Animated.spring(enterProgress, {
+            toValue: 1,
+            stiffness: 420,
+            damping: 24,
+            mass: 0.68,
+            velocity: 1.5,
+            useNativeDriver: true,
+          })
+        : isSender
+          ? Animated.spring(enterProgress, {
+              toValue: 1,
+              stiffness: 460,
+              damping: 32,
+              mass: 0.65,
+              velocity: 2.2,
+              useNativeDriver: true,
+            })
+          : Animated.timing(enterProgress, {
+              toValue: 1,
+              duration: 240,
+              easing: Easing.bezier(0.22, 1, 0.36, 1),
+              useNativeDriver: true,
+            });
+      anim.start();
       return () => anim.stop();
-    }, [shouldAnimateOnMount, enterProgress]);
+    }, [shouldAnimateOnMount, enterProgress, isSender, message.isSticker]);
 
     const resolvedStickerUri = useMemo(
       () =>
@@ -633,10 +704,12 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         borderBottomLeftRadius: isLastInGroup ? 5 : 6,
       };
 
-    const rowSpacingStyle = {
-      marginTop: isFirstInGroup ? 8 : 1.5,
-      marginBottom: isLastInGroup ? 2 : 1.5,
-    };
+    const rowSpacingStyle = previewOnly
+      ? { marginTop: 0, marginBottom: 0, paddingHorizontal: 0 }
+      : {
+          marginTop: isFirstInGroup ? 8 : 1.5,
+          marginBottom: isLastInGroup ? 2 : 1.5,
+        };
 
     const renderReceiptIcon = () => (
       <View style={styles.receipt}>
@@ -655,7 +728,10 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     );
 
     return (
-      <View style={styles.swipeOuter} {...panResponder.panHandlers}>
+      <View
+        style={styles.swipeOuter}
+        {...(previewOnly ? {} : panResponder.panHandlers)}
+      >
         {/* Jump-to-message brief highlight tint (mounted only while highlighted) */}
         {highlightOpacity && (
           <Animated.View
@@ -719,7 +795,55 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                 : undefined,
           ]}
         >
-          {message.isSticker ? (
+          {message.isDeleted ? (
+            <View
+              style={[
+                styles.bubble,
+                styles.deletedBubble,
+                {
+                  backgroundColor: isSender
+                    ? theme.bubbleOutgoing
+                    : theme.bubbleIncoming,
+                  borderColor: theme.isDark
+                    ? 'rgba(255,255,255,0.12)'
+                    : 'rgba(15,23,42,0.08)',
+                },
+                groupedCornerStyle,
+              ]}
+            >
+              <View style={styles.deletedRow}>
+                <Ban
+                  size={14}
+                  color={isSender ? theme.bubbleOutgoingText + 'a8' : theme.baseContentMuted}
+                  strokeWidth={2}
+                />
+                <Text
+                  style={[
+                    styles.deletedText,
+                    {
+                      color: isSender
+                        ? theme.bubbleOutgoingText + 'b8'
+                        : theme.baseContentMuted,
+                    },
+                  ]}
+                >
+                  This message was deleted
+                </Text>
+                <Text
+                  style={[
+                    styles.deletedTime,
+                    {
+                      color: isSender
+                        ? theme.bubbleOutgoingText + '88'
+                        : theme.baseContentMuted,
+                    },
+                  ]}
+                >
+                  {formattedTime}
+                </Text>
+              </View>
+            </View>
+          ) : message.isSticker ? (
             <View
               style={[
                 styles.stickerContainer,
@@ -837,17 +961,10 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                 <TouchableOpacity
                   onPress={() => onRetry?.(message)}
                   activeOpacity={0.78}
-                  style={[
-                    styles.stickerRetryPill,
-                    {
-                      backgroundColor: theme.isDark
-                        ? 'rgba(239,68,68,0.2)'
-                        : 'rgba(239,68,68,0.12)',
-                    },
-                  ]}
+                  style={styles.stickerRetryPill}
                 >
-                  <RotateCcw size={11} color={theme.error} />
-                  <Text style={[styles.stickerRetryText, { color: theme.error }]}>
+                  <RotateCcw size={11.5} color="#ffffff" />
+                  <Text style={styles.stickerRetryText}>
                     Not sent · Tap to retry
                   </Text>
                 </TouchableOpacity>
@@ -968,6 +1085,193 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                 </TouchableOpacity>
               );
             })()
+          ) : message.image ? (
+            <View
+              style={[
+                styles.imageMessageContainer,
+                !isSender && styles.imageMessageReceiverContainer,
+              ]}
+            >
+              {replyTo && replyMeta && (
+                <TouchableOpacity
+                  activeOpacity={0.76}
+                  onPress={() => onPressReplyQuote?.(replyTo.messageId)}
+                  onLongPress={triggerLongPress}
+                  delayLongPress={320}
+                  style={[
+                    styles.imageReplyBox,
+                    {
+                      maxWidth: imgSize.width,
+                      backgroundColor: theme.isDark
+                        ? 'rgba(26, 30, 40, 0.88)'
+                        : 'rgba(255, 255, 255, 0.92)',
+                      borderColor: theme.isDark
+                        ? 'rgba(255,255,255,0.1)'
+                        : 'rgba(15,23,42,0.08)',
+                    },
+                  ]}
+                >
+                  <View style={[styles.replyQuoteBar, { backgroundColor: theme.primary }]} />
+                  <View style={styles.replyQuoteBody}>
+                    <Text numberOfLines={1} style={[styles.replyQuoteSender, { color: theme.primary }]}>
+                      {replySenderLabel}
+                    </Text>
+                    <Text numberOfLines={1} style={[styles.replyQuoteText, { color: theme.baseContentMuted }]}>
+                      {replyMeta.label}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              )}
+
+              <View
+                style={[
+                  styles.imageCard,
+                  {
+                    width: imgSize.width,
+                    boxShadow: theme.shadowLevel1,
+                    borderColor: theme.isDark
+                      ? 'rgba(255,255,255,0.13)'
+                      : 'rgba(15,23,42,0.1)',
+                  },
+                ]}
+              >
+                <TouchableOpacity
+                  onPress={() => setImageModalVisible(true)}
+                  onLongPress={triggerLongPress}
+                  delayLongPress={320}
+                  activeOpacity={0.92}
+                  style={styles.imageContainer}
+                >
+                  <Image
+                    source={{ uri: message.image }}
+                    onLoad={handleImageLoad}
+                    style={[
+                      {
+                        width: imgSize.width,
+                        height: imgSize.height,
+                      },
+                      isSender && (isPending || isFailed) && styles.messageImageUploading,
+                    ]}
+                    contentFit="cover"
+                    cachePolicy="memory-disk"
+                    transition={140}
+                  />
+
+                  {isSender && isPending && !isFailed && (
+                    <View style={styles.imageStatusBadge} pointerEvents="none">
+                      {message.status === 'sending' ? (
+                        <ActivityIndicator size="small" color="#ffffff" />
+                      ) : (
+                        <Clock size={15} color="#ffffff" />
+                      )}
+                    </View>
+                  )}
+
+                  {!message.text?.trim() && (
+                    <View style={styles.imageOverlayMetaPill} pointerEvents="none">
+                      {message.isEdited && (
+                        <Text style={styles.imageOverlayEditedText}>edited</Text>
+                      )}
+                      <Text style={styles.imageOverlayTimeText}>{formattedTime}</Text>
+                      {isSender && (
+                        <View style={styles.receipt}>
+                          {isFailed ? (
+                            <AlertCircle size={12.5} color="#fde047" />
+                          ) : isPending ? (
+                            <Clock size={11} color="rgba(255,255,255,0.8)" />
+                          ) : message.read ? (
+                            <CheckCheck size={13.5} strokeWidth={2.5} color="#38bdf8" />
+                          ) : message.delivered ? (
+                            <CheckCheck size={13.5} color="rgba(255,255,255,0.88)" />
+                          ) : (
+                            <Check size={13.5} color="rgba(255,255,255,0.78)" />
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  )}
+                </TouchableOpacity>
+
+                {Boolean(message.text?.trim()) && (
+                  <Pressable
+                    onLongPress={triggerLongPress}
+                    delayLongPress={320}
+                    style={[
+                      styles.imageCaptionFooter,
+                      {
+                        backgroundColor: theme.isDark
+                          ? 'rgba(18, 22, 32, 0.90)'
+                          : 'rgba(255, 255, 255, 0.94)',
+                        borderTopColor: theme.isDark
+                          ? 'rgba(255,255,255,0.08)'
+                          : 'rgba(15,23,42,0.07)',
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.imageCaptionText, { color: theme.baseContent }]}>
+                      {message.text}
+                    </Text>
+                    <View style={styles.imageCaptionMetaRow}>
+                      {message.isEdited && (
+                        <Text style={[styles.editedLabel, { color: theme.baseContentMuted }]}>
+                          edited
+                        </Text>
+                      )}
+                      <Text style={[styles.time, { color: theme.baseContentMuted }]}>
+                        {formattedTime}
+                      </Text>
+                      {isSender && (
+                        <View style={styles.receipt}>
+                          {isFailed ? (
+                            <AlertCircle size={12.5} color={theme.error} />
+                          ) : isPending ? (
+                            <Clock size={11} color={theme.baseContentMuted} />
+                          ) : message.read ? (
+                            <CheckCheck size={13.5} strokeWidth={2.5} color={theme.readReceipt} />
+                          ) : message.delivered ? (
+                            <CheckCheck size={13.5} color={theme.baseContentMuted} />
+                          ) : (
+                            <Check size={13.5} color={theme.baseContentMuted} />
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  </Pressable>
+                )}
+              </View>
+
+              {isSender && isFailed && (
+                <TouchableOpacity
+                  onPress={() => onRetry?.(message)}
+                  activeOpacity={0.78}
+                  style={styles.stickerRetryPill}
+                >
+                  <RotateCcw size={11.5} color="#ffffff" />
+                  <Text style={styles.stickerRetryText}>
+                    Not sent · Tap to retry
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+              {imageModalVisible && (
+                <ChatImageViewerModal
+                  visible={imageModalVisible}
+                  imageUri={message.image}
+                  senderLabel={isSender ? 'You' : peerName || 'Photo'}
+                  formattedTime={formattedTime}
+                  caption={message.text}
+                  isEdited={message.isEdited}
+                  isSender={isSender}
+                  isPending={isPending}
+                  isFailed={isFailed}
+                  isDelivered={message.delivered}
+                  isRead={message.read}
+                  readReceiptColor={theme.readReceipt}
+                  onClose={() => setImageModalVisible(false)}
+                  onReply={onReply ? () => onReply(message) : undefined}
+                />
+              )}
+            </View>
           ) : (
             <Pressable
               onLongPress={triggerLongPress}
@@ -1064,55 +1368,6 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                 </TouchableOpacity>
               )}
 
-              {/* Attached Image (cached permanently to memory & disk) */}
-              {message.image && (
-                <>
-                  <TouchableOpacity
-                    onPress={() => setImageModalVisible(true)}
-                    onLongPress={triggerLongPress}
-                    delayLongPress={320}
-                    activeOpacity={0.9}
-                    style={styles.imageContainer}
-                  >
-                    <Image
-                      source={{ uri: message.image }}
-                      style={[
-                        styles.messageImage,
-                        isSender && (isPending || isFailed) && styles.messageImageUploading,
-                      ]}
-                      contentFit="cover"
-                      cachePolicy="memory-disk"
-                      transition={120}
-                    />
-                    {isSender && isPending && !isFailed && (
-                      <View style={styles.imageStatusBadge} pointerEvents="none">
-                        {message.status === 'sending' ? (
-                          <ActivityIndicator size="small" color="#ffffff" />
-                        ) : (
-                          <Clock size={15} color="#ffffff" />
-                        )}
-                      </View>
-                    )}
-                  </TouchableOpacity>
-
-                  {imageModalVisible && (
-                    <Modal visible={imageModalVisible} transparent statusBarTranslucent={true} animationType="fade">
-                      <View style={styles.fullImageModal}>
-                        <TouchableOpacity onPress={() => setImageModalVisible(false)} style={styles.closeBtn}>
-                          <X size={24} color="#ffffff" />
-                        </TouchableOpacity>
-                        <Image
-                          source={{ uri: message.image }}
-                          style={styles.fullImage}
-                          contentFit="contain"
-                          cachePolicy="memory-disk"
-                        />
-                      </View>
-                    </Modal>
-                  )}
-                </>
-              )}
-
               {/* Message Text + Timestamp & Read Receipt */}
               {isInlineMeta ? (
                 <View style={styles.inlineTextRow}>
@@ -1182,7 +1437,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
                   activeOpacity={0.78}
                   style={styles.failedRetryBar}
                 >
-                  <RotateCcw size={12} color="#fde047" />
+                  <RotateCcw size={11.5} color="#ffffff" />
                   <Text style={styles.failedRetryText} numberOfLines={1}>
                     Not sent · Tap to retry
                   </Text>
@@ -1201,6 +1456,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.message.status === next.message.status &&
     prev.message.errorMessage === next.message.errorMessage &&
     prev.message.isEdited === next.message.isEdited &&
+    prev.message.isDeleted === next.message.isDeleted &&
+    prev.message.deletedAt === next.message.deletedAt &&
     prev.message.expiresAt === next.message.expiresAt &&
     prev.message.text === next.message.text &&
     prev.message.image === next.message.image &&
@@ -1220,6 +1477,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.isHighlighted === next.isHighlighted &&
     prev.isFirstInGroup === next.isFirstInGroup &&
     prev.isLastInGroup === next.isLastInGroup &&
+    prev.previewOnly === next.previewOnly &&
     prev.onLongPress === next.onLongPress &&
     prev.onReply === next.onReply &&
     prev.onPressReplyQuote === next.onPressReplyQuote &&
@@ -1353,11 +1611,46 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontStyle: 'italic',
   },
-  messageImage: {
-    width: 220,
-    height: 160,
-    borderRadius: 14,
-    marginBottom: 6,
+  deletedBubble: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    opacity: 0.86,
+  },
+  deletedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  deletedText: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontStyle: 'italic',
+  },
+  deletedTime: {
+    fontSize: 10,
+    fontWeight: '500',
+    marginLeft: 4,
+  },
+  imageMessageContainer: {
+    alignItems: 'flex-end',
+    gap: 5,
+    maxWidth: '82%',
+  },
+  imageMessageReceiverContainer: {
+    alignItems: 'flex-start',
+  },
+  imageReplyBox: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  imageCard: {
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
   },
   imageContainer: {
     position: 'relative',
@@ -1367,28 +1660,76 @@ const styles = StyleSheet.create({
   },
   imageStatusBadge: {
     position: 'absolute',
-    top: 8,
-    right: 8,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    top: 10,
+    right: 10,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     backgroundColor: 'rgba(10,14,22,0.68)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.18)',
     justifyContent: 'center',
     alignItems: 'center',
   },
-  failedRetryBar: {
-    marginTop: 6,
-    paddingTop: 6,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255,255,255,0.22)',
+  imageOverlayMetaPill: {
+    position: 'absolute',
+    right: 8,
+    bottom: 8,
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(8, 11, 18, 0.58)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
+  },
+  imageOverlayTimeText: {
+    color: '#ffffff',
+    fontSize: 10.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  imageOverlayEditedText: {
+    color: 'rgba(255,255,255,0.78)',
+    fontSize: 10,
+    fontStyle: 'italic',
+  },
+  imageCaptionFooter: {
+    paddingHorizontal: 12,
+    paddingTop: 8,
+    paddingBottom: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  imageCaptionText: {
+    fontSize: 14.5,
+    lineHeight: 20,
+  },
+  imageCaptionMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 3.5,
+    marginTop: 4,
+  },
+  failedRetryBar: {
+    marginTop: 7,
+    paddingVertical: 5,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    backgroundColor: '#0A0C10',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-end',
     gap: 5,
   },
   failedRetryText: {
     fontSize: 11.5,
     fontWeight: '600',
-    color: '#fde047',
+    color: '#ffffff',
   },
   footer: {
     flexDirection: 'row',
@@ -1404,12 +1745,6 @@ const styles = StyleSheet.create({
   receipt: {
     marginLeft: 2,
   },
-  fullImageModal: {
-    flex: 1,
-    backgroundColor: '#000000',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
   closeBtn: {
     position: 'absolute',
     top: 48,
@@ -1418,10 +1753,6 @@ const styles = StyleSheet.create({
     padding: 8,
     backgroundColor: 'rgba(255,255,255,0.2)',
     borderRadius: 20,
-  },
-  fullImage: {
-    width: '100%',
-    height: '85%',
   },
   stickerContainer: {
     alignItems: 'flex-end',
@@ -1521,14 +1852,18 @@ const styles = StyleSheet.create({
   stickerRetryPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 10,
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: '#0A0C10',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
   },
   stickerRetryText: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '600',
+    color: '#ffffff',
   },
   callLogBubble: {
     minWidth: 232,

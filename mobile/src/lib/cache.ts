@@ -149,26 +149,43 @@ export async function getCachedUnreadCounts(userId: string): Promise<Record<stri
 
 export async function setCachedUnreadCounts(
   userId: string,
-  counts: Record<string, number>
+  counts: Record<string, number>,
+  immediate = false
 ): Promise<void> {
-  await writeJsonCoalesced(`${userPrefix(userId)}unread`, counts);
+  const key = `${userPrefix(userId)}unread`;
+  if (immediate) {
+    await writeJsonImmediate(key, counts);
+  } else {
+    await writeJsonCoalesced(key, counts);
+  }
 }
 
 export async function getCachedLastMessages<T>(userId: string): Promise<Record<string, T> | null> {
   return readJson<Record<string, T>>(`${userPrefix(userId)}last_messages`);
 }
 
-export async function setCachedLastMessages<T extends { _id?: string; localId?: string }>(
+export async function setCachedLastMessages<
+  T extends { _id?: string; localId?: string; stickerUri?: string }
+>(
   userId: string,
-  lastMessages: Record<string, T>
+  lastMessages: Record<string, T>,
+  immediate = false
 ): Promise<void> {
   const cleanMap: Record<string, Omit<T, 'localId'>> = {};
   for (const [peerId, msg] of Object.entries(lastMessages || {})) {
     if (!msg || (msg._id && msg._id.startsWith('temp_'))) continue;
     const { localId: _l, ...rest } = msg;
+    if (typeof rest.stickerUri === 'string' && rest.stickerUri.startsWith('data:')) {
+      delete (rest as { stickerUri?: string }).stickerUri;
+    }
     cleanMap[peerId] = rest;
   }
-  await writeJsonCoalesced(`${userPrefix(userId)}last_messages`, cleanMap);
+  const key = `${userPrefix(userId)}last_messages`;
+  if (immediate) {
+    await writeJsonImmediate(key, cleanMap);
+  } else {
+    await writeJsonCoalesced(key, cleanMap);
+  }
 }
 
 export async function getCachedConversationPeers<T>(userId: string): Promise<Record<string, T> | null> {
@@ -177,9 +194,15 @@ export async function getCachedConversationPeers<T>(userId: string): Promise<Rec
 
 export async function setCachedConversationPeers<T>(
   userId: string,
-  peers: Record<string, T>
+  peers: Record<string, T>,
+  immediate = false
 ): Promise<void> {
-  await writeJsonCoalesced(`${userPrefix(userId)}conversation_peers`, peers);
+  const key = `${userPrefix(userId)}conversation_peers`;
+  if (immediate) {
+    await writeJsonImmediate(key, peers);
+  } else {
+    await writeJsonCoalesced(key, peers);
+  }
 }
 
 export async function getAllCachedMessagesByPeer<T>(userId: string): Promise<Record<string, T[]>> {
@@ -422,18 +445,32 @@ export async function getCachedMessages<T>(userId: string, peerId: string): Prom
   return readJson<T[]>(`${userPrefix(userId)}chat_${peerId}`);
 }
 
-export async function setCachedMessages<T extends { _id?: string; localId?: string; clientCreatedAt?: number }>(
+export async function setCachedMessages<
+  T extends { _id?: string; localId?: string; clientCreatedAt?: number; stickerUri?: string }
+>(
   userId: string,
   peerId: string,
-  messages: T[]
+  messages: T[],
+  immediate = false
 ): Promise<void> {
   // Persist confirmed (non-optimistic) recent slice capped to keep disk reads fast;
   // optimistic/queued/failed messages live in the durable message_outbox.
   const clean = messages
     .filter((m) => !m._id || !m._id.startsWith('temp_'))
     .slice(-MAX_CACHED_MESSAGES_PER_CHAT)
-    .map(({ localId: _l, clientCreatedAt: _c, ...rest }) => rest);
-  await writeJsonCoalesced(`${userPrefix(userId)}chat_${peerId}`, clean);
+    .map(({ localId: _l, clientCreatedAt: _c, ...rest }) => {
+      if (typeof rest.stickerUri === 'string' && rest.stickerUri.startsWith('data:')) {
+        const { stickerUri: _dropDataUri, ...withoutDataUri } = rest;
+        return withoutDataUri;
+      }
+      return rest;
+    });
+  const key = `${userPrefix(userId)}chat_${peerId}`;
+  if (immediate) {
+    await writeJsonImmediate(key, clean);
+  } else {
+    await writeJsonCoalesced(key, clean);
+  }
 }
 
 export async function clearUserDataCaches(userId: string): Promise<void> {

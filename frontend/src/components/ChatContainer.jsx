@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Ban,
   BookmarkCheck,
   BookmarkPlus,
   Check,
@@ -19,6 +20,8 @@ import {
   Video,
   WifiOff,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { useChatStore } from "../store/useChatStore";
@@ -115,6 +118,7 @@ const WebVoiceBubble = React.memo(function WebVoiceBubble({
   replySenderLabel,
   replyPreviewText,
   onReply,
+  onDelete,
 }) {
   const audioRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -336,15 +340,28 @@ const WebVoiceBubble = React.memo(function WebVoiceBubble({
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={() => onReply(message)}
-        className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
-        title="Reply"
-        aria-label="Reply to voice message"
-      >
-        <CornerUpLeft className="size-3.5" />
-      </button>
+      <div className="flex items-center gap-0.5 shrink-0">
+        {isSender && (
+          <button
+            type="button"
+            onClick={() => onDelete?.(message)}
+            className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-error/15 text-base-content/55 hover:text-error flex items-center justify-center transition-opacity shrink-0"
+            title="Delete voice message"
+            aria-label="Delete voice message"
+          >
+            <Trash2 className="size-3.5" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => onReply(message)}
+          className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
+          title="Reply"
+          aria-label="Reply to voice message"
+        >
+          <CornerUpLeft className="size-3.5" />
+        </button>
+      </div>
     </div>
   );
 });
@@ -377,6 +394,7 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
   isSaved,
   protectScreenshots,
   onPreviewSticker,
+  onPreviewImage,
   onSaveSticker,
   onReply,
   onRetry,
@@ -427,8 +445,25 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
         </div>
       </div>
 
-      {message.isSticker ? (
-        <div className={`flex flex-col ${isSender ? "items-end" : "items-start"}`}>
+      {message.isDeleted ? (
+        <div
+          className={`chat-bubble flex items-center gap-2 py-2 px-3.5 shadow-sm border ${
+            isSender
+              ? "bg-primary/70 text-primary-content/85 border-primary-content/15 rounded-[20px] rounded-br-md"
+              : "bg-base-200/80 text-base-content/60 border-base-content/10 rounded-[20px] rounded-bl-md"
+          }`}
+        >
+          <Ban className="size-3.5 shrink-0 opacity-75" />
+          <span className="text-sm italic">This message was deleted</span>
+          <span className="text-[10px] opacity-65 ml-1 shrink-0">{formattedTime}</span>
+        </div>
+      ) : message.isSticker ? (
+        <div
+          className={`flex items-center gap-1.5 max-w-[80%] ${
+            isSender ? "flex-row-reverse" : "flex-row"
+          }`}
+        >
+          <div className={`flex flex-col ${isSender ? "items-end" : "items-start"}`}>
           {replyTo && (
             <div className="flex items-stretch rounded-lg overflow-hidden mb-1 text-xs bg-base-200/90 border border-base-300/70 max-w-[190px]">
               <div className="w-0.5 shrink-0 bg-primary" />
@@ -535,6 +570,32 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
               </button>
             </div>
           )}
+          </div>
+
+          {!isTemp && (
+            <div className="flex items-center gap-0.5 shrink-0">
+              {isSender && (
+                <button
+                  type="button"
+                  onClick={() => onDelete(message)}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-error/15 text-base-content/55 hover:text-error flex items-center justify-center transition-opacity shrink-0"
+                  title="Delete sticker"
+                  aria-label="Delete sticker"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onReply(message)}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
+                title="Reply"
+                aria-label="Reply to sticker"
+              >
+                <CornerUpLeft className="size-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       ) : message.isVoice ? (
         <WebVoiceBubble
@@ -545,6 +606,7 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
           replySenderLabel={replySenderLabel}
           replyPreviewText={replyPreviewText}
           onReply={onReply}
+          onDelete={onDelete}
         />
       ) : message.callLog?.callType && message.callLog?.status ? (
         (() => {
@@ -627,6 +689,142 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
             </button>
           );
         })()
+      ) : message.image ? (
+        <div
+          className={`flex items-center gap-1.5 max-w-[82%] ${
+            isSender ? "flex-row-reverse" : "flex-row"
+          }`}
+        >
+          <div className={`flex flex-col ${isSender ? "items-end" : "items-start"} gap-1`}>
+            {replyTo && (
+              <div className="flex items-stretch rounded-xl overflow-hidden text-xs bg-base-200/90 border border-base-300/70 max-w-[270px] sm:max-w-[300px]">
+                <div className="w-0.5 shrink-0 bg-primary" />
+                <div className="px-2.5 py-1 min-w-0">
+                  <div className="font-semibold text-[11px] text-primary truncate">
+                    {replySenderLabel}
+                  </div>
+                  <div className="truncate text-base-content/70">{replyPreviewText}</div>
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-[18px] overflow-hidden border border-base-content/10 shadow-sm max-w-[270px] sm:max-w-[300px] bg-base-200/40">
+              <div
+                className="relative group/img cursor-zoom-in"
+                onClick={() => onPreviewImage?.(message)}
+              >
+                <img
+                  src={message.image}
+                  alt="Attachment"
+                  draggable={!protectScreenshots}
+                  onLoad={onImageLoad}
+                  className={`block w-full max-h-[340px] object-cover transition-all duration-200 group-hover/img:brightness-95 ${
+                    isSender && (isPending || isFailed) ? "opacity-75" : ""
+                  }`}
+                />
+
+                {isSender && isPending && !isFailed && (
+                  <div className="absolute top-2.5 right-2.5 size-8 rounded-full bg-black/65 backdrop-blur-sm text-white flex items-center justify-center border border-white/15">
+                    {message.status === "sending" ? (
+                      <span className="loading loading-spinner loading-xs" />
+                    ) : (
+                      <Clock className="size-3.5" />
+                    )}
+                  </div>
+                )}
+
+                {!message.text?.trim() && (
+                  <div className="absolute right-2 bottom-2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-[10.5px] font-medium text-white shadow-sm">
+                    {message.isEdited && <span className="italic opacity-80">edited</span>}
+                    <span>{formattedTime}</span>
+                    {isSender &&
+                      (isFailed ? (
+                        <AlertCircle className="size-3 text-warning" />
+                      ) : isPending ? (
+                        <Clock className="size-2.5 opacity-85" />
+                      ) : message.read ? (
+                        <CheckCheck className="size-3.5 text-sky-400" />
+                      ) : message.delivered ? (
+                        <CheckCheck className="size-3.5 opacity-85" />
+                      ) : (
+                        <Check className="size-3.5 opacity-75" />
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {message.text?.trim() && (
+                <div className="bg-base-200/95 backdrop-blur-sm border-t border-base-content/10 px-3 py-2 text-base-content">
+                  <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                    {message.text}
+                  </p>
+                  <div className="flex items-center justify-end gap-1 mt-1 text-[10px] text-base-content/60">
+                    {message.isEdited && <span className="italic opacity-80">edited</span>}
+                    <span>{formattedTime}</span>
+                    {isSender &&
+                      (isFailed ? (
+                        <AlertCircle className="size-3.5 text-warning" />
+                      ) : isPending ? (
+                        <Clock className="size-3" />
+                      ) : message.read ? (
+                        <CheckCheck className="size-3.5 text-info" />
+                      ) : message.delivered ? (
+                        <CheckCheck className="size-3.5 opacity-80" />
+                      ) : (
+                        <Check className="size-3.5 opacity-60" />
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {isSender && isFailed && (
+              <div className="mt-0.5 px-2.5 py-1 rounded-full bg-error/15 text-error flex items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => onRetry(message)}
+                  className="inline-flex items-center gap-1 font-semibold hover:underline"
+                >
+                  <RotateCcw className="size-3" />
+                  <span>Not sent · Retry</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(message)}
+                  className="opacity-75 hover:opacity-100"
+                  title="Discard message"
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {!isTemp && (
+            <div className="flex items-center gap-0.5 shrink-0">
+              {isSender && (
+                <button
+                  type="button"
+                  onClick={() => onDelete(message)}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-error/15 text-base-content/55 hover:text-error flex items-center justify-center transition-opacity shrink-0"
+                  title="Delete message"
+                  aria-label="Delete image"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onReply(message)}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
+                title="Reply"
+                aria-label="Reply to image"
+              >
+                <CornerUpLeft className="size-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
       ) : (
         <div className={`flex items-center gap-1.5 max-w-[80%] ${isSender ? "flex-row-reverse" : "flex-row"}`}>
           <div
@@ -752,15 +950,28 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
           </div>
 
           {!isTemp && (
-            <button
-              type="button"
-              onClick={() => onReply(message)}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
-              title="Reply"
-              aria-label="Reply to message"
-            >
-              <CornerUpLeft className="size-3.5" />
-            </button>
+            <div className="flex items-center gap-0.5 shrink-0">
+              {isSender && (
+                <button
+                  type="button"
+                  onClick={() => onDelete(message)}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-error/15 text-base-content/55 hover:text-error flex items-center justify-center transition-opacity shrink-0"
+                  title="Delete message"
+                  aria-label="Delete message"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onReply(message)}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 size-7 rounded-full hover:bg-base-200 text-base-content/55 hover:text-base-content flex items-center justify-center transition-opacity shrink-0"
+                title="Reply"
+                aria-label="Reply to message"
+              >
+                <CornerUpLeft className="size-3.5" />
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -795,7 +1006,22 @@ function ChatContainer() {
   );
 
   const [previewSticker, setPreviewSticker] = useState(null);
+  const [previewImage, setPreviewImage] = useState(null);
+  const [imageZoomed, setImageZoomed] = useState(false);
   const [savingSticker, setSavingSticker] = useState(false);
+
+  useEffect(() => {
+    if (!previewImage && !previewSticker) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setPreviewImage(null);
+        setImageZoomed(false);
+        setPreviewSticker(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewImage, previewSticker]);
 
   const savedHashes = useMemo(() => {
     const hashes = new Set();
@@ -949,9 +1175,20 @@ function ChatContainer() {
 
   const handleDelete = useCallback(
     (msg) => {
-      if (!selectedUser?._id) return;
-      deleteLocalOrServerMessage(msg.localId || msg._id, selectedUser._id);
+      if (!selectedUser?._id || !msg) return;
+      if (authUser?._id && msg.senderId?.toString() !== authUser._id.toString()) {
+        toast.error("You can only delete your own messages");
+        return;
+      }
+      const isLocalDraft = msg._id?.toString().startsWith("temp_");
+      if (!isLocalDraft && !window.confirm("Delete this message for everyone?")) {
+        return;
+      }
+      const targetId = !isLocalDraft && msg._id ? msg._id : msg.localId || msg._id;
+      deleteLocalOrServerMessage(targetId, selectedUser._id);
     },
+    [authUser?._id, deleteLocalOrServerMessage, selectedUser?._id]
+  );
     [deleteLocalOrServerMessage, selectedUser?._id]
   );
 
@@ -1029,6 +1266,10 @@ function ChatContainer() {
                   isSaved={isSaved}
                   protectScreenshots={protectScreenshots}
                   onPreviewSticker={setPreviewSticker}
+                  onPreviewImage={(msg) => {
+                    setImageZoomed(false);
+                    setPreviewImage(msg);
+                  }}
                   onSaveSticker={handleSaveSticker}
                   onReply={handleReply}
                   onRetry={handleRetry}
@@ -1127,6 +1368,112 @@ function ChatContainer() {
               </>
             )}
           </button>
+        </div>
+      )}
+
+      {/* Full-Screen Photo Lightbox Modal */}
+      {previewImage && (
+        <div
+          onContextMenu={(e) => {
+            if (protectScreenshots) e.preventDefault();
+          }}
+          className={`fixed inset-0 z-50 bg-black flex flex-col animate-in fade-in duration-150 ${
+            protectScreenshots ? "privacy-protected-media" : ""
+          }`}
+          onClick={() => {
+            setPreviewImage(null);
+            setImageZoomed(false);
+          }}
+        >
+          <div
+            className="flex items-center justify-between gap-4 px-5 py-3.5 bg-black/45 border-b border-white/10 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-white truncate">
+                {previewImage.senderId === authUser?._id
+                  ? "You"
+                  : selectedUser?.fullName || "Photo"}
+              </div>
+              <div className="text-xs text-white/65">
+                {formatMessageTime(previewImage.createdAt)}
+                {previewImage.isEdited ? " · edited" : ""}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setImageZoomed((z) => !z)}
+                className="size-9 rounded-full bg-white/12 hover:bg-white/22 text-white flex items-center justify-center transition-colors border border-white/15"
+                aria-label={imageZoomed ? "Zoom out" : "Zoom in"}
+                title={imageZoomed ? "Zoom out" : "Zoom in"}
+              >
+                {imageZoomed ? (
+                  <ZoomOut className="size-4" />
+                ) : (
+                  <ZoomIn className="size-4" />
+                )}
+              </button>
+
+              {!previewImage._id?.toString().startsWith("temp_") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleReply(previewImage);
+                    setPreviewImage(null);
+                    setImageZoomed(false);
+                  }}
+                  className="size-9 rounded-full bg-white/12 hover:bg-white/22 text-white flex items-center justify-center transition-colors border border-white/15"
+                  aria-label="Reply to photo"
+                  title="Reply"
+                >
+                  <CornerUpLeft className="size-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewImage(null);
+                  setImageZoomed(false);
+                }}
+                className="size-9 rounded-full bg-white/12 hover:bg-white/22 text-white flex items-center justify-center transition-colors border border-white/15"
+                aria-label="Close photo viewer"
+                title="Close (Esc)"
+              >
+                <X className="size-4.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 flex items-center justify-center p-4 sm:p-8 overflow-auto">
+            <img
+              src={previewImage.image}
+              alt="Full size attachment"
+              draggable={!protectScreenshots}
+              onClick={(e) => {
+                e.stopPropagation();
+                setImageZoomed((z) => !z);
+              }}
+              className={`max-w-full rounded-lg shadow-2xl select-none transition-transform duration-200 ${
+                imageZoomed
+                  ? "max-h-none scale-150 cursor-zoom-out"
+                  : "max-h-[78vh] object-contain cursor-zoom-in"
+              }`}
+            />
+          </div>
+
+          {previewImage.text?.trim() && (
+            <div
+              className="px-5 py-3.5 bg-black/50 border-t border-white/10 shrink-0"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <p className="max-w-2xl mx-auto text-center text-sm text-white/95 whitespace-pre-wrap break-words leading-relaxed">
+                {previewImage.text}
+              </p>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -10,43 +10,53 @@ interface TypingIndicatorProps {
   avatarUri?: string | null;
 }
 
-const DOT_DELAYS = [0, 150, 300];
+const DOT_DELAYS = [0, 140, 280];
+const INDICATOR_SLOT_HEIGHT = 44;
+const SILK_EASE = Easing.bezier(0.22, 1, 0.36, 1);
 
 export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
-  ({ visible, instantHide = false, activity = 'typing', avatarUri }) => {
+  ({ visible, instantHide = false, activity = 'typing' }) => {
     const theme = useThemeStore((s) => s.theme);
     const [shouldRender, setShouldRender] = useState(visible);
 
+    const slotHeight = useRef(new Animated.Value(visible ? INDICATOR_SLOT_HEIGHT : 0)).current;
     const containerOpacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
-    const containerScale = useRef(new Animated.Value(visible ? 1 : 0.9)).current;
-    const containerTranslateY = useRef(new Animated.Value(visible ? 0 : 8)).current;
+    const containerScale = useRef(new Animated.Value(visible ? 1 : 0.92)).current;
+    const containerTranslateY = useRef(new Animated.Value(visible ? 0 : 10)).current;
     const dotAnims = useRef(DOT_DELAYS.map(() => new Animated.Value(0))).current;
 
     useEffect(() => {
       if (visible) {
         setShouldRender(true);
-        Animated.parallel([
+        const enterAnim = Animated.parallel([
+          Animated.timing(slotHeight, {
+            toValue: INDICATOR_SLOT_HEIGHT,
+            duration: 190,
+            easing: SILK_EASE,
+            useNativeDriver: false,
+          }),
           Animated.timing(containerOpacity, {
             toValue: 1,
-            duration: 160,
-            easing: Easing.out(Easing.cubic),
+            duration: 180,
+            easing: SILK_EASE,
             useNativeDriver: true,
           }),
           Animated.spring(containerScale, {
             toValue: 1,
-            damping: 18,
-            stiffness: 240,
-            mass: 0.7,
+            stiffness: 380,
+            damping: 26,
+            mass: 0.65,
             useNativeDriver: true,
           }),
           Animated.spring(containerTranslateY, {
             toValue: 0,
-            damping: 18,
-            stiffness: 240,
-            mass: 0.72,
+            stiffness: 380,
+            damping: 26,
+            mass: 0.65,
             useNativeDriver: true,
           }),
-        ]).start();
+        ]);
+        enterAnim.start();
 
         const loops = dotAnims.map((anim, idx) => {
           anim.setValue(0);
@@ -55,14 +65,14 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
               Animated.delay(DOT_DELAYS[idx]),
               Animated.timing(anim, {
                 toValue: 1,
-                duration: 280,
-                easing: Easing.inOut(Easing.ease),
+                duration: 240,
+                easing: Easing.out(Easing.cubic),
                 useNativeDriver: true,
               }),
               Animated.timing(anim, {
                 toValue: 0,
-                duration: 280,
-                easing: Easing.inOut(Easing.ease),
+                duration: 260,
+                easing: Easing.in(Easing.cubic),
                 useNativeDriver: true,
               }),
               Animated.delay(420 - DOT_DELAYS[idx]),
@@ -72,6 +82,7 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
 
         loops.forEach((l) => l.start());
         return () => {
+          enterAnim.stop();
           loops.forEach((l) => l.stop());
         };
       }
@@ -79,37 +90,46 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
       // When hidden because the peer's incoming message just arrived, unmount immediately at 0ms
       // so the incoming bubble blooms seamlessly into the exact same slot with ZERO vertical jump!
       if (instantHide) {
+        slotHeight.setValue(0);
         containerOpacity.setValue(0);
         containerScale.setValue(0.92);
-        containerTranslateY.setValue(6);
+        containerTranslateY.setValue(10);
         setShouldRender(false);
-        return;
+        return undefined;
       }
 
-      // Smooth fade & scale out when peer simply stopped typing without sending
-      Animated.parallel([
+      // Smooth fade, scale, and height collapse when peer stops typing without sending
+      const exitAnim = Animated.parallel([
+        Animated.timing(slotHeight, {
+          toValue: 0,
+          duration: 165,
+          easing: SILK_EASE,
+          useNativeDriver: false,
+        }),
         Animated.timing(containerOpacity, {
           toValue: 0,
-          duration: 120,
+          duration: 130,
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.timing(containerScale, {
           toValue: 0.92,
-          duration: 120,
+          duration: 145,
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.timing(containerTranslateY, {
-          toValue: 6,
-          duration: 120,
+          toValue: 8,
+          duration: 145,
           easing: Easing.in(Easing.cubic),
           useNativeDriver: true,
         }),
-      ]).start(({ finished }) => {
+      ]);
+      exitAnim.start(({ finished }) => {
         if (finished) setShouldRender(false);
       });
-    }, [visible, instantHide, containerOpacity, containerScale, containerTranslateY, dotAnims]);
+      return () => exitAnim.stop();
+    }, [visible, instantHide, slotHeight, containerOpacity, containerScale, containerTranslateY, dotAnims]);
 
     // Synchronous instant hide on the exact render frame an incoming message replaces typing!
     if (!visible && instantHide) return null;
@@ -118,63 +138,65 @@ export const TypingIndicator: React.FC<TypingIndicatorProps> = React.memo(
     const isRecording = activity === 'recording';
 
     return (
-      <Animated.View
-        style={[
-          styles.row,
-          {
-            opacity: containerOpacity,
-            transform: [{ translateY: containerTranslateY }, { scale: containerScale }],
-          },
-        ]}
-      >
-        <View
+      <Animated.View style={{ height: slotHeight, overflow: 'hidden', justifyContent: 'flex-end' }}>
+        <Animated.View
           style={[
-            styles.bubble,
-            isRecording && styles.recordingBubble,
-            { backgroundColor: theme.bubbleIncoming, boxShadow: theme.shadowLevel1 },
-            theme.bubbleIncomingGlass,
+            styles.row,
+            {
+              opacity: containerOpacity,
+              transform: [{ translateY: containerTranslateY }, { scale: containerScale }],
+            },
           ]}
         >
-          {isRecording ? (
-            <View style={styles.recordingRow}>
-              <Mic size={14} color={theme.primary} strokeWidth={2.2} />
-              <Text style={[styles.recordingText, { color: theme.baseContentMuted }]}>
-                recording audio...
-              </Text>
-            </View>
-          ) : (
-            <View style={styles.dotsRow}>
-              {dotAnims.map((anim, index) => {
-                const translateY = anim.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [0, -3.5],
-                });
-                const opacity = anim.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [0.42, 1],
-                });
-                const scale = anim.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [0.88, 1.1],
-                });
+          <View
+            style={[
+              styles.bubble,
+              isRecording && styles.recordingBubble,
+              { backgroundColor: theme.bubbleIncoming, boxShadow: theme.shadowLevel1 },
+              theme.bubbleIncomingGlass,
+            ]}
+          >
+            {isRecording ? (
+              <View style={styles.recordingRow}>
+                <Mic size={14} color={theme.primary} strokeWidth={2.2} />
+                <Text style={[styles.recordingText, { color: theme.baseContentMuted }]}>
+                  recording audio...
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.dotsRow}>
+                {dotAnims.map((anim, index) => {
+                  const translateY = anim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0, -4],
+                  });
+                  const opacity = anim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.38, 1],
+                  });
+                  const scale = anim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.85, 1.12],
+                  });
 
-                return (
-                  <Animated.View
-                    key={index}
-                    style={[
-                      styles.dot,
-                      {
-                        backgroundColor: theme.baseContentMuted,
-                        opacity,
-                        transform: [{ translateY }, { scale }],
-                      },
-                    ]}
-                  />
-                );
-              })}
-            </View>
-          )}
-        </View>
+                  return (
+                    <Animated.View
+                      key={index}
+                      style={[
+                        styles.dot,
+                        {
+                          backgroundColor: theme.baseContentMuted,
+                          opacity,
+                          transform: [{ translateY }, { scale }],
+                        },
+                      ]}
+                    />
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        </Animated.View>
       </Animated.View>
     );
   }

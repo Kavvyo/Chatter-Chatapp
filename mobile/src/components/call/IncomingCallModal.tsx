@@ -10,6 +10,7 @@ import { CallFullScreenBackdrop } from './CallFullScreenBackdrop';
 export const IncomingCallModal = React.memo(function IncomingCallModal() {
   const insets = useSafeAreaInsets();
   const receivingCall = useCallStore((s) => s.receivingCall);
+  const caller = useCallStore((s) => s.caller);
   const callerName = useCallStore((s) => s.callerName);
   const callerAvatar = useCallStore((s) => s.callerAvatar);
   const callType = useCallStore((s) => s.callType);
@@ -56,6 +57,7 @@ export const IncomingCallModal = React.memo(function IncomingCallModal() {
 
       {/* Full-screen obsidian portrait backdrop + Liquid Glass caller header */}
       <CallFullScreenBackdrop
+        peerId={caller}
         avatarUri={callerAvatar}
         name={callerName || 'Incoming Caller'}
         subtitle={isVoice ? 'Incoming Audio Call' : 'Incoming Video Call'}

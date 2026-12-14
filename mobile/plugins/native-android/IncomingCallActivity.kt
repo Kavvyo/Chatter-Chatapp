@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -26,6 +27,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
@@ -63,6 +65,7 @@ class IncomingCallActivity : Activity() {
   private var actionHandled: Boolean = false
 
   private var acceptPulseAnimator: AnimatorSet? = null
+  private var ambientBackdrop: AmbientCallBackdropView? = null
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val autoDismissRunnable = Runnable {
@@ -94,8 +97,19 @@ class IncomingCallActivity : Activity() {
     }
   }
 
+  override fun onResume() {
+    super.onResume()
+    ambientBackdrop?.setAnimationPaused(false)
+  }
+
+  override fun onPause() {
+    ambientBackdrop?.setAnimationPaused(true)
+    super.onPause()
+  }
+
   override fun onDestroy() {
     stopAcceptPulse()
+    ambientBackdrop?.setAnimationPaused(true)
     mainHandler.removeCallbacks(autoDismissRunnable)
     CallPushBridge.clearActiveIncomingActivity(this)
     super.onDestroy()
@@ -229,66 +243,20 @@ class IncomingCallActivity : Activity() {
       setBackgroundColor(Color.parseColor("#0B0D12"))
     }
 
-    // 1. Obsidian portrait backdrop fallback
-    val fallbackContainer = FrameLayout(this).apply {
-      background = GradientDrawable(
-        GradientDrawable.Orientation.TOP_BOTTOM,
-        intArrayOf(
-          Color.parseColor("#181B22"),
-          Color.parseColor("#0F1117"),
-          Color.parseColor("#090A0D"),
-        )
-      )
-    }
-    val fallbackAvatarCircle = TextView(this).apply {
-      text = callerName.trim().take(1).uppercase().ifEmpty { "?" }
-      setTextColor(Color.argb(215, 241, 242, 244))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 58f)
-      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-      gravity = Gravity.CENTER
-      background = makeGlassDrawable(
-        fillColor = Color.parseColor("#1F232D"),
-        strokeColor = Color.argb(38, 255, 255, 255),
-        oval = true,
-      )
-    }
-    fallbackContainer.addView(
-      fallbackAvatarCircle,
-      FrameLayout.LayoutParams(dp(144), dp(144), Gravity.CENTER).apply {
-        bottomMargin = dp(48)
+    // 1. Living profile-derived ambient mesh gradient backdrop (Style A — pure typographic luxury)
+    val backdrop = AmbientCallBackdropView(this)
+    ambientBackdrop = backdrop
+    val initialLookup = CallPaletteCache.getCachedPalette(this, callerId, callerName, callerAvatar)
+    backdrop.setPalette(initialLookup.colors, animate = false)
+    if (!initialLookup.exactMatch) {
+      CallPaletteCache.resolvePaletteAsync(this, callerId, callerName, callerAvatar) { colors ->
+        if (!isFinishing && !isDestroyed && ambientBackdrop === backdrop) {
+          backdrop.setPalette(colors, animate = true)
+        }
       }
-    )
-    root.addView(
-      fallbackContainer,
-      FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.MATCH_PARENT,
-        FrameLayout.LayoutParams.MATCH_PARENT
-      )
-    )
-
-    // 2. Full-screen cover portrait matching CallFullScreenBackdrop
-    val backdropImage = ImageView(this).apply {
-      scaleType = ImageView.ScaleType.CENTER_CROP
-      alpha = 0f
     }
     root.addView(
-      backdropImage,
-      FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.MATCH_PARENT,
-        FrameLayout.LayoutParams.MATCH_PARENT
-      )
-    )
-
-    if (callerAvatar.startsWith("http://") || callerAvatar.startsWith("https://")) {
-      loadFullScreenAvatar(callerAvatar, backdropImage)
-    }
-
-    // Deep obsidian veil matching CallFullScreenBackdrop.overallDim: rgba(10, 12, 16, 0.56)
-    val overallDim = View(this).apply {
-      setBackgroundColor(Color.argb(143, 10, 12, 16))
-    }
-    root.addView(
-      overallDim,
+      backdrop,
       FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT,
         FrameLayout.LayoutParams.MATCH_PARENT
@@ -352,6 +320,55 @@ class IncomingCallActivity : Activity() {
     ).apply {
       topMargin = dp(12)
     })
+
+    // Small circular caller avatar — clean borderless circle
+    val avatarSizePx = dp(84)
+    val avatarRing = FrameLayout(this).apply {
+      setBackgroundColor(Color.argb(140, 24, 28, 38))
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        outlineProvider = object : ViewOutlineProvider() {
+          override fun getOutline(view: View, outline: Outline) {
+            outline.setOval(0, 0, view.width, view.height)
+          }
+        }
+        clipToOutline = true
+        elevation = dpF(6f)
+      }
+    }
+    val avatarInitial = TextView(this).apply {
+      text = callerName.trim().take(1).uppercase().ifEmpty { "?" }
+      setTextColor(Color.argb(230, 255, 255, 255))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+      gravity = Gravity.CENTER
+    }
+    val avatarPhoto = ImageView(this).apply {
+      scaleType = ImageView.ScaleType.CENTER_CROP
+      alpha = 0f
+    }
+    avatarRing.addView(
+      avatarInitial,
+      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+    )
+    avatarRing.addView(
+      avatarPhoto,
+      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+    )
+    topHeader.addView(
+      avatarRing,
+      LinearLayout.LayoutParams(avatarSizePx, avatarSizePx).apply {
+        topMargin = dp(22)
+      }
+    )
+    if (callerAvatar.startsWith("http://") || callerAvatar.startsWith("https://")) {
+      val expectedUrl = callerAvatar
+      CallPaletteCache.loadSmallAvatarBitmapAsync(this, expectedUrl, avatarSizePx) { bmp ->
+        if (!isFinishing && !isDestroyed && callerAvatar == expectedUrl) {
+          avatarPhoto.setImageBitmap(bmp)
+          avatarPhoto.animate().alpha(1f).setDuration(180L).start()
+        }
+      }
+    }
 
     val topHeaderLp = FrameLayout.LayoutParams(
       FrameLayout.LayoutParams.MATCH_PARENT,
@@ -594,70 +611,13 @@ class IncomingCallActivity : Activity() {
     )
     if (callerId.isNotEmpty() && callId.isNotEmpty()) {
       NativeLiveKitEngine.acceptIncomingCall(applicationContext, acceptPayload)
-    }
-    finishAndRemoveTaskSafely()
-  }
-
-  private fun avatarCacheFile(urlStr: String): File {
-    val dir = File(cacheDir, "call_avatars")
-    if (!dir.exists()) dir.mkdirs()
-    val digest = try {
-      MessageDigest.getInstance("SHA-256")
-        .digest(urlStr.toByteArray(Charsets.UTF_8))
-        .take(12)
-        .joinToString("") { "%02x".format(it) }
-    } catch (_: Throwable) {
-      urlStr.hashCode().toString()
-    }
-    return File(dir, "$digest.jpg")
-  }
-
-  private fun loadFullScreenAvatar(urlStr: String, target: ImageView) {
-    val cacheFile = avatarCacheFile(urlStr)
-    var renderedCached = false
-    if (cacheFile.exists() && cacheFile.length() > 0L) {
-      try {
-        val cachedBmp = BitmapFactory.decodeFile(cacheFile.absolutePath)
-        if (cachedBmp != null) {
-          target.setImageBitmap(cachedBmp)
-          target.alpha = 1f
-          renderedCached = true
-          if (System.currentTimeMillis() - cacheFile.lastModified() < 24L * 60L * 60L * 1000L) {
-            return
-          }
-        }
-      } catch (_: Throwable) {
-      }
-    }
-
-    val executor = Executors.newSingleThreadExecutor()
-    executor.execute {
-      try {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-          connectTimeout = 4500
-          readTimeout = 4500
-          doInput = true
-        }
-        conn.connect()
-        val bytes = conn.inputStream.use { it.readBytes() }
-        if (bytes.isEmpty()) return@execute
-        try {
-          FileOutputStream(cacheFile).use { it.write(bytes) }
-        } catch (_: Throwable) {
-        }
-        val raw: Bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@execute
-        runOnUiThread {
-          if (!isFinishing && !isDestroyed) {
-            target.setImageBitmap(raw)
-            if (!renderedCached) {
-              target.animate().alpha(1f).setDuration(180L).start()
-            }
-          }
-        }
-      } catch (_: Throwable) {
-      } finally {
-        executor.shutdown()
-      }
+      // Keep IncomingCallActivity alive briefly (180ms) while ActiveCallActivity enters TOP state
+      // so Android 14–16 NEVER rejects FOREGROUND_SERVICE_TYPE_MICROPHONE during the handoff gap!
+      window?.decorView?.postDelayed({
+        finishAndRemoveTaskSafely()
+      }, 180L)
+    } else {
+      finishAndRemoveTaskSafely()
     }
   }
 

@@ -3,6 +3,8 @@ package com.kavindu.chatter
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.telecom.DisconnectCause
 
 class CallActionReceiver : BroadcastReceiver() {
   companion object {
@@ -27,7 +29,7 @@ class CallActionReceiver : BroadcastReceiver() {
           NativeLiveKitEngine.endCall(context, notifyRemote = true, reason = "ended")
         } else {
           CallPushBridge.emitCallControlEvent("end_call")
-          if (!CallPushBridge.isReactContextActive()) {
+          if (!CallPushBridge.isReactContextActive() || !CallPushBridge.isCallActiveForPip) {
             CallPushBridge.stopCallForegroundService(context)
           }
         }
@@ -44,7 +46,10 @@ class CallActionReceiver : BroadcastReceiver() {
     val callId = intent.getStringExtra(CallPushBridge.EXTRA_CALL_ID)?.trim().orEmpty()
     val signalToken = intent.getStringExtra(CallPushBridge.EXTRA_CALL_SIGNAL_TOKEN)?.trim().orEmpty()
 
-    CallPushBridge.dismissIncomingCall(context, callId.ifEmpty { null })
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.endCall(callId.ifEmpty { null }, DisconnectCause.REJECTED)
+    }
+    CallPushBridge.dismissIncomingCall(context, callId.ifEmpty { null }, markCancelled = true)
     NativeLiveKitEngine.handleRemoteCancelled(context, callId.ifEmpty { null })
 
     if (callerId.isNotEmpty()) {

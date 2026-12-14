@@ -336,6 +336,26 @@ export async function readStickerBase64(
   }
 }
 
+export function prewarmStickersBase64(items: Array<{ stickerHash: string; uri?: string }>): void {
+  if (Platform.OS === 'web' || !Array.isArray(items) || items.length === 0) return;
+  const targets = items.slice(0, 12);
+  let idx = 0;
+  const pump = () => {
+    if (idx >= targets.length) return;
+    const item = targets[idx++];
+    if (!item?.stickerHash || stickerBase64Cache.has(item.stickerHash)) {
+      pump();
+      return;
+    }
+    readStickerBase64(item.stickerHash, item.uri)
+      .catch(() => {})
+      .finally(() => {
+        setTimeout(pump, 16);
+      });
+  };
+  setTimeout(pump, 60);
+}
+
 export async function loadStickerPacks(): Promise<StickerPack[]> {
   try {
     const raw = await AsyncStorage.getItem(STICKER_PACKS_KEY);

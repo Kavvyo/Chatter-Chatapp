@@ -30,7 +30,7 @@ import {
   type NativeNetworkChangeEvent,
   type NativeNetworkTransport,
 } from './callPush';
-import { playReconnectTone, stopReconnectTone } from './sound';
+import { playReconnectTone, stopCallSounds, stopReconnectTone } from './sound';
 import { useCallStore } from '../store/useCallStore';
 import { useToastStore } from '../store/useToastStore';
 
@@ -93,17 +93,17 @@ function readTrackStreamUrl(track: Track | null | undefined): string {
 }
 
 function getVideoProfile(transport: NativeNetworkTransport) {
-  // Match old low-latency WebView build: 360p max + 180p simulcast fallback to avoid uplink bufferbloat
+  // Single adaptive 360p H.264 stream (no dual-encode simulcast in 1-to-1 calls)
   if (transport === 'wifi') {
     return {
       resolution: VideoPresets.h360.resolution,
-      maxBitrate: 450_000,
+      maxBitrate: 550_000,
       maxFramerate: 24,
     };
   }
   return {
     resolution: VideoPresets.h360.resolution,
-    maxBitrate: 300_000,
+    maxBitrate: 350_000,
     maxFramerate: 20,
   };
 }
@@ -111,7 +111,7 @@ function getVideoProfile(transport: NativeNetworkTransport) {
 function createCallRoom(transport: NativeNetworkTransport): Room {
   const videoProfile = getVideoProfile(transport);
   return new Room({
-    // Match old WebView build: scale down to PiP/viewport & pause unused simulcast layers on congestion
+    // Match receiver viewport & smoothly adapt bitrate on congestion
     adaptiveStream: true,
     dynacast: true,
     stopLocalTrackOnUnpublish: true,
@@ -127,18 +127,18 @@ function createCallRoom(transport: NativeNetworkTransport): Room {
       frameRate: videoProfile.maxFramerate,
     },
     publishDefaults: {
-      // Lean 24kbps speech + DTX silence suppression (exact old WebView speech budget, zero RED delay)
-      dtx: true,
-      red: false,
+      // Industry 32kbps mono Opus + RFC 2198 RED redundancy (crisp speech without 48k+RED jitter bloat)
+      dtx: false,
+      red: true,
       audioPreset: {
-        maxBitrate: 24_000,
+        maxBitrate: 32_000,
         priority: 'high',
       },
-      simulcast: true,
-      videoSimulcastLayers: [VideoPresets.h180],
+      simulcast: false,
+      videoSimulcastLayers: [],
       videoCodec: 'h264',
       backupCodec: true,
-      degradationPreference: 'maintain-framerate',
+      degradationPreference: 'balanced',
       videoEncoding: {
         maxBitrate: videoProfile.maxBitrate,
         maxFramerate: videoProfile.maxFramerate,
@@ -735,9 +735,38 @@ class CallEngine {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
+        channelCount: 1,
       })
       .then(() => this.syncRoomMedia(room))
       .catch((err) => console.warn('[CallEngine] Failed to toggle mic:', err));
+  }
+
+  /**
+   * Mutes/unmutes all remote audio playout during an external cellular/VoIP hold so
+   * Chatter audio never streams simultaneously with another call.
+   */
+  setRemoteAudioPausedForHold(paused: boolean): void {
+    const room = this.room;
+    if (!room) return;
+    try {
+      room.remoteParticipants.forEach((participant) => {
+        participant.audioTrackPublications.forEach((pub) => {
+          try {
+            if (typeof (pub as any).setSubscribed === 'function') {
+              (pub as any).setSubscribed(!paused);
+            }
+            const track: any = pub.track;
+            if (track && typeof track.setVolume === 'function') {
+              track.setVolume(paused ? 0 : 1);
+            }
+          } catch {
+            // ignore
+          }
+        });
+      });
+    } catch {
+      // ignore
+    }
   }
 
   setCamera(enabled: boolean): void {
@@ -1037,10 +1066,49 @@ class CallEngine {
       this.syncRoomMedia(room);
     };
 
-    const onTrackSubscribed = () => {
+    const onTrackSubscribed = (_track: any, publication: RemoteTrackPublication) => {
       if (gen !== this.sessionGen || this.room !== room) return;
+      const live = useCallStore.getState();
+      if (live.localOnHold && publication?.source === Track.Source.Microphone) {
+        this.setRemoteAudioPausedForHold(true);
+      }
+      // If caller missed Socket.IO `callAccepted`, an unmuted remote audio track proves callee
+      // answered (prewarm never publishes audio!) -> stop ringback & mark accepted immediately!
+      if (
+        live.isCaller &&
+        !live.callAccepted &&
+        publication?.source === Track.Source.Microphone &&
+        !publication.isMuted
+      ) {
+        stopCallSounds();
+        if (live.callTimeoutId) clearTimeout(live.callTimeoutId);
+        useCallStore.setState({
+          callAccepted: true,
+          callTimeoutId: null,
+        });
+      }
       this.syncRoomMedia(room);
       this.checkMediaReady(room, gen);
+    };
+
+    const onDataReceived = (payload: Uint8Array, _participant?: RemoteParticipant, _kind?: any, topic?: string) => {
+      if (gen !== this.sessionGen || this.room !== room) return;
+      if (topic === 'chatter.call.end') {
+        useCallStore.getState().leaveCall(false);
+        return;
+      }
+      if (topic !== 'chatter.call.hold') return;
+      try {
+        const text = typeof TextDecoder !== 'undefined'
+          ? new TextDecoder().decode(payload)
+          : String.fromCharCode(...Array.from(payload));
+        const parsed = JSON.parse(text);
+        if (typeof parsed?.onHold === 'boolean') {
+          useCallStore.setState({ remoteOnHold: parsed.onHold });
+        }
+      } catch {
+        // ignore malformed hold payload
+      }
     };
 
     const onMediaChanged = () => {
@@ -1103,6 +1171,7 @@ class CallEngine {
       .on(RoomEvent.TrackUnmuted, onMediaChanged)
       .on(RoomEvent.TrackStreamStateChanged, onMediaChanged)
       .on(RoomEvent.ConnectionQualityChanged, onConnectionQualityChanged)
+      .on(RoomEvent.DataReceived, onDataReceived)
       .on(RoomEvent.Reconnecting, onReconnecting)
       .on(RoomEvent.Reconnected, onReconnected);
   }
@@ -1340,10 +1409,10 @@ class CallEngine {
           if (micTrack) {
             await room.localParticipant.publishTrack(micTrack, {
               source: Track.Source.Microphone,
-              dtx: true,
-              red: false,
+              dtx: false,
+              red: true,
               audioPreset: {
-                maxBitrate: 24_000,
+                maxBitrate: 48_000,
                 priority: 'high',
               },
             });
@@ -1353,6 +1422,7 @@ class CallEngine {
               echoCancellation: true,
               noiseSuppression: true,
               autoGainControl: true,
+              channelCount: 1,
             });
           }
         } else if (micTrack) {
@@ -1595,8 +1665,8 @@ class CallEngine {
                 this.lastOutboundAudioBytes = bytesSent;
 
                 if (
-                  (bytesSent === 0 && this.frozenOutboundTicks >= 1) ||
-                  this.frozenOutboundTicks >= 2
+                  (bytesSent === 0 && this.frozenOutboundTicks >= 2) ||
+                  this.frozenOutboundTicks >= 3
                 ) {
                   this.frozenOutboundTicks = 0;
                   this.outboundAudioHealCount += 1;
@@ -1662,7 +1732,7 @@ class CallEngine {
                 prevInboundRecv = packetsRecv;
                 prevInboundLost = packetsLost;
 
-                if (!live.remoteAudioMuted && !live.remoteOnHold) {
+                if (!live.remoteAudioMuted && !live.remoteOnHold && !live.localOnHold) {
                   if (packetsRecv === this.lastInboundAudioPackets) {
                     this.frozenInboundTicks += 1;
                   } else {
@@ -1670,7 +1740,13 @@ class CallEngine {
                   }
                   this.lastInboundAudioPackets = packetsRecv;
 
-                  if (this.frozenInboundTicks >= 2 && this.inboundAudioHealCount < 2) {
+                  // Require 4 consecutive stalled ticks (10s) before kicking ICE so remote silence/DTX
+                  // on older clients never triggers false ICE restarts mid-conversation.
+                  if (
+                    this.frozenInboundTicks >= 4 &&
+                    (packetsRecv === 0 || this.lastQuality === ConnectionQuality.Lost || this.lastQuality === ConnectionQuality.Poor) &&
+                    this.inboundAudioHealCount < 2
+                  ) {
                     this.frozenInboundTicks = 0;
                     this.inboundAudioHealCount += 1;
                     console.warn('[CallEngine] Inbound audio RTP frozen — resubscribing & kicking ICE');

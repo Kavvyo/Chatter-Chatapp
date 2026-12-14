@@ -88,6 +88,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = React.memo(({ onMenuPress, 
       : null
   );
   const callUser = useCallStore((s) => s.callUser);
+  const returnToActiveCall = useCallStore((s) => s.returnToActiveCall);
+  const isInCall = useCallStore((s) => s.callActive || s.nativeCallActive);
+  const activeCallPeerId = useCallStore((s) =>
+    s.callActive || s.nativeCallActive ? s.caller || s.targetUser?._id || null : null
+  );
+  const activeCallType = useCallStore((s) => s.callType);
   const isChatHidden = usePrivacyStore((s) =>
     Boolean(selectedUser && s.hiddenChats[selectedUser._id])
   );
@@ -106,6 +112,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = React.memo(({ onMenuPress, 
   }, [isSocketConnected]);
 
   const isOnline = isPeerOnline;
+  const isActiveCallWithSelectedUser = Boolean(
+    isInCall && selectedUser && activeCallPeerId && String(activeCallPeerId) === String(selectedUser._id)
+  );
   const offlineLabel = showConnectingStatus && !isSocketConnected
     ? 'Connecting...'
     : formatLastSeen(lastSeenIso);
@@ -177,32 +186,55 @@ export const ChatHeader: React.FC<ChatHeaderProps> = React.memo(({ onMenuPress, 
         </View>
       </View>
 
-      {/* Action Buttons: Video Call, Voice Call, Menu */}
+      {/* Action Buttons: Return to Call (when active with this peer) or Video/Voice Call + Menu */}
       {selectedUser && (
         <View style={styles.actions}>
-          <SpringPressable
-            onPress={() => callUser(selectedUser, 'video')}
-            style={styles.actionBtn}
-            scaleTo={0.9}
-            haptic="light"
-            hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
-            accessibilityRole="button"
-            accessibilityLabel="Video call"
-          >
-            <VideoCallIcon color={theme.baseContent} />
-          </SpringPressable>
+          {isActiveCallWithSelectedUser ? (
+            <SpringPressable
+              onPress={returnToActiveCall}
+              style={styles.returnToCallBtn}
+              scaleTo={0.94}
+              haptic="light"
+              hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+              accessibilityRole="button"
+              accessibilityLabel="Return to call"
+            >
+              {activeCallType === 'video' ? (
+                <VideoCallIcon color="#FFFFFF" />
+              ) : (
+                <VoiceCallIcon color="#FFFFFF" />
+              )}
+              <Text style={styles.returnToCallText}>Return</Text>
+            </SpringPressable>
+          ) : (
+            <>
+              <SpringPressable
+                onPress={() => callUser(selectedUser, 'video')}
+                style={[styles.actionBtn, isInCall && styles.actionBtnDisabled]}
+                scaleTo={0.9}
+                haptic="light"
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                accessibilityRole="button"
+                accessibilityLabel="Video call"
+                accessibilityState={{ disabled: isInCall }}
+              >
+                <VideoCallIcon color={theme.baseContent} />
+              </SpringPressable>
 
-          <SpringPressable
-            onPress={() => callUser(selectedUser, 'voice')}
-            style={styles.actionBtn}
-            scaleTo={0.9}
-            haptic="light"
-            hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
-            accessibilityRole="button"
-            accessibilityLabel="Voice call"
-          >
-            <VoiceCallIcon color={theme.baseContent} />
-          </SpringPressable>
+              <SpringPressable
+                onPress={() => callUser(selectedUser, 'voice')}
+                style={[styles.actionBtn, isInCall && styles.actionBtnDisabled]}
+                scaleTo={0.9}
+                haptic="light"
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                accessibilityRole="button"
+                accessibilityLabel="Voice call"
+                accessibilityState={{ disabled: isInCall }}
+              >
+                <VoiceCallIcon color={theme.baseContent} />
+              </SpringPressable>
+            </>
+          )}
 
           {onMenuPress && (
             <SpringPressable
@@ -283,6 +315,26 @@ const styles = StyleSheet.create({
     borderRadius: 19,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  actionBtnDisabled: {
+    opacity: 0.35,
+  },
+  returnToCallBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 34,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    backgroundColor: '#22C55E',
+    marginRight: 2,
+  },
+  returnToCallText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: -0.1,
   },
   moreBtn: {
     width: 32,

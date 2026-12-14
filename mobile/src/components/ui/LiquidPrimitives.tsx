@@ -184,23 +184,53 @@ export const SpringPressable = React.memo(function SpringPressable({
 }: SpringPressableProps) {
   const scale = useRef(new Animated.Value(1)).current;
   const flat = style ? (Array.isArray(style) ? StyleSheet.flatten(style) : (style as ViewStyle)) : undefined;
+  const hasPositionHoist = Boolean(
+    flat &&
+      (flat.position !== undefined ||
+        flat.top !== undefined ||
+        flat.right !== undefined ||
+        flat.bottom !== undefined ||
+        flat.left !== undefined ||
+        flat.zIndex !== undefined ||
+        flat.elevation !== undefined)
+  );
   const outerLayoutStyle: ViewStyle | undefined =
     flat &&
-    (flat.flex !== undefined ||
+    (hasPositionHoist ||
+      flat.flex !== undefined ||
       flat.flexGrow !== undefined ||
       flat.flexShrink !== undefined ||
       flat.flexBasis !== undefined ||
       flat.minWidth !== undefined ||
       flat.alignSelf !== undefined)
       ? {
-          flex: flat.flex,
-          flexGrow: flat.flexGrow,
-          flexShrink: flat.flexShrink,
-          flexBasis: flat.flexBasis,
-          minWidth: flat.minWidth,
-          alignSelf: flat.alignSelf,
+          ...(flat.position !== undefined ? { position: flat.position } : {}),
+          ...(flat.top !== undefined ? { top: flat.top } : {}),
+          ...(flat.right !== undefined ? { right: flat.right } : {}),
+          ...(flat.bottom !== undefined ? { bottom: flat.bottom } : {}),
+          ...(flat.left !== undefined ? { left: flat.left } : {}),
+          ...(flat.zIndex !== undefined ? { zIndex: flat.zIndex } : {}),
+          ...(flat.elevation !== undefined ? { elevation: flat.elevation } : {}),
+          ...(flat.flex !== undefined ? { flex: flat.flex } : {}),
+          ...(flat.flexGrow !== undefined ? { flexGrow: flat.flexGrow } : {}),
+          ...(flat.flexShrink !== undefined ? { flexShrink: flat.flexShrink } : {}),
+          ...(flat.flexBasis !== undefined ? { flexBasis: flat.flexBasis } : {}),
+          ...(flat.minWidth !== undefined ? { minWidth: flat.minWidth } : {}),
+          ...(flat.alignSelf !== undefined ? { alignSelf: flat.alignSelf } : {}),
         }
       : undefined;
+  const innerStyle = hasPositionHoist && flat
+    ? {
+        ...flat,
+        position: undefined,
+        top: undefined,
+        right: undefined,
+        bottom: undefined,
+        left: undefined,
+        zIndex: undefined,
+        elevation: undefined,
+      }
+    : style;
 
   const handlePressIn = useCallback(
     (e: any) => {
@@ -241,7 +271,7 @@ export const SpringPressable = React.memo(function SpringPressable({
       style={[outerLayoutStyle, containerStyle]}
       {...rest}
     >
-      <Animated.View style={[style, { transform: [{ scale }] }]}>
+      <Animated.View style={[innerStyle, { transform: [{ scale }] }]}>
         {children}
       </Animated.View>
     </Pressable>

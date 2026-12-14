@@ -137,6 +137,26 @@ function compareMessagesDeterministic(a, b) {
   return String(a?._id || "").localeCompare(String(b?._id || ""));
 }
 
+function markWebMessageAsDeleted(msg, deletedAtIso = null) {
+  if (!msg) return msg;
+  const deletedAt = deletedAtIso || msg.deletedAt || new Date().toISOString();
+  return {
+    _id: msg._id,
+    ...(msg.localId ? { localId: msg.localId } : {}),
+    ...(typeof msg.seq === "number" && msg.seq > 0 ? { seq: msg.seq } : {}),
+    ...(msg.clientCreatedAt ? { clientCreatedAt: msg.clientCreatedAt } : {}),
+    senderId: msg.senderId,
+    receiverId: msg.receiverId,
+    isDeleted: true,
+    deletedAt,
+    delivered: msg.delivered,
+    read: msg.read,
+    ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}),
+    createdAt: msg.createdAt,
+    updatedAt: deletedAt,
+  };
+}
+
 function mergeMessagesById(existing, incoming) {
   if (!Array.isArray(incoming) || incoming.length === 0) return existing || [];
   const byId = new Map();
@@ -184,8 +204,11 @@ function mergeMessagesById(existing, incoming) {
             ? "delivered"
             : "sent",
         };
-    byId.set(merged._id, merged);
-    if (merged.localId) localIdToId.set(merged.localId, merged._id);
+    const normalizedMerged = merged.isDeleted
+      ? markWebMessageAsDeleted(merged, msg.deletedAt || prev?.deletedAt)
+      : merged;
+    byId.set(normalizedMerged._id, normalizedMerged);
+    if (normalizedMerged.localId) localIdToId.set(normalizedMerged.localId, normalizedMerged._id);
   }
   return Array.from(byId.values()).sort(compareMessagesDeterministic);
 }
@@ -527,7 +550,11 @@ export const useChatStore = create((set, get) => ({
                 });
             }
             if (deletedSet.size > 0) {
-                baseList = baseList.filter((m) => !deletedSet.has(m._id?.toString()));
+                baseList = baseList.map((m) =>
+                    deletedSet.has(m._id?.toString()) && !m.isDeleted
+                        ? markWebMessageAsDeleted(m)
+                        : m
+                );
             }
 
             const incomingCombined = [...serverMsgs, ...updatedMessages, ...validStickers, ...validVoices];
@@ -947,16 +974,37 @@ export const useChatStore = create((set, get) => ({
         if (!messageId || !peerId) return;
 
         const idStr = messageId.toString();
-        await removeOutboxItem(idStr);
-        if (myId && idStr.startsWith("stk_")) {
-            await removeStickerOutboxItem(myId, idStr);
+        const curList =
+            get().messagesByUser[peerId] ||
+            (get().selectedUser?._id === peerId ? get().messages : []);
+        const target = curList.find(
+            (m) => m._id?.toString() === idStr || m.localId?.toString() === idStr
+        );
+        if (target && myId && target.senderId?.toString() !== myId.toString()) {
+            toast.error("You can only delete your own messages");
+            return;
         }
-        if (idStr.startsWith("voice_")) {
-            await deleteLocalVoiceMessage(idStr);
+        if (target?.isDeleted) return;
+
+        const realId = target?._id?.toString() || idStr;
+        const isLocalDraft = realId.startsWith("temp_");
+
+        await removeOutboxItem(target?.localId || idStr);
+        if (myId && realId.startsWith("stk_")) {
+            await removeStickerOutboxItem(myId, realId);
+        }
+        if (realId.startsWith("voice_")) {
+            await deleteLocalVoiceMessage(realId);
         }
         set((state) => {
             const cur = state.messagesByUser[peerId] || (state.selectedUser?._id === peerId ? state.messages : []);
-            const nextList = cur.filter((m) => m._id !== idStr && m.localId !== idStr);
+            const nextList = isLocalDraft
+                ? cur.filter((m) => m._id !== idStr && m.localId !== idStr)
+                : cur.map((m) =>
+                      m._id?.toString() === realId || m.localId?.toString() === idStr
+                          ? markWebMessageAsDeleted(m)
+                          : m
+                  );
             if (myId) saveCachedChatMessages(myId, peerId, nextList);
             return {
                 messagesByUser: { ...state.messagesByUser, [peerId]: nextList },
@@ -964,25 +1012,25 @@ export const useChatStore = create((set, get) => ({
             };
         });
 
-        if (idStr.startsWith("temp_")) return;
+        if (isLocalDraft) return;
 
         const socket = useAuthStore.getState().socket;
-        if (idStr.startsWith("voice_")) {
+        if (realId.startsWith("voice_")) {
             if (socket?.connected) {
-                socket.emit("deleteVoiceMessage", { messageId: idStr, to: peerId });
+                socket.emit("deleteVoiceMessage", { messageId: realId, to: peerId });
             } else {
                 axiosInstanace
-                    .delete(`/messages/voice/${encodeURIComponent(idStr)}`, { params: { peerId } })
+                    .delete(`/messages/voice/${encodeURIComponent(realId)}`, { params: { peerId } })
                     .catch(() => {});
             }
             return;
         }
 
         if (socket?.connected) {
-            socket.emit("deleteMessage", { messageId: idStr, to: peerId });
+            socket.emit("deleteMessage", { messageId: realId, to: peerId });
         } else {
             axiosInstanace
-                .delete(`/messages/item/${encodeURIComponent(idStr)}`, { params: { peerId } })
+                .delete(`/messages/item/${encodeURIComponent(realId)}`, { params: { peerId } })
                 .catch(() => {});
         }
     },
@@ -1739,15 +1787,19 @@ export const useChatStore = create((set, get) => ({
             });
         });
 
-        // Live single-message deletes from mobile / other tabs
-        socket.on("messageDeleted", ({ messageId, peerId }) => {
+        // Live single-message soft-deletes from mobile / other tabs
+        socket.on("messageDeleted", ({ messageId, peerId, deletedAt }) => {
             if (!messageId) return;
             const cleanId = messageId.toString();
             const myId = useAuthStore.getState().authUser?._id;
             set((state) => {
                 const pId = peerId?.toString() || state.selectedUser?._id?.toString();
                 const cur = pId ? state.messagesByUser[pId] || state.messages : state.messages;
-                const nextList = cur.filter((m) => m._id?.toString() !== cleanId);
+                const nextList = cur.map((m) =>
+                    m._id?.toString() === cleanId || m.localId?.toString() === cleanId
+                        ? markWebMessageAsDeleted(m, deletedAt)
+                        : m
+                );
                 if (myId && pId) saveCachedChatMessages(myId, pId, nextList);
                 return {
                     ...(pId ? { messagesByUser: { ...state.messagesByUser, [pId]: nextList } } : {}),
@@ -2165,19 +2217,25 @@ export const useChatStore = create((set, get) => ({
             });
         });
 
-        socket.on("voiceMessageDeleted", async ({ peerId, messageId } = {}) => {
+        socket.on("voiceMessageDeleted", async ({ peerId, messageId, deletedAt } = {}) => {
             if (!messageId) return;
             const cleanId = messageId.toString();
             const pId = peerId ? peerId.toString() : null;
+            const myId = useAuthStore.getState().authUser?._id;
             await deleteLocalVoiceMessage(cleanId);
             set((state) => {
                 const nextByUser = { ...state.messagesByUser };
                 if (pId && Array.isArray(nextByUser[pId])) {
-                    nextByUser[pId] = nextByUser[pId].filter((m) => m._id !== cleanId);
+                    nextByUser[pId] = nextByUser[pId].map((m) =>
+                        m._id?.toString() === cleanId ? markWebMessageAsDeleted(m, deletedAt) : m
+                    );
+                    if (myId) saveCachedChatMessages(myId, pId, nextByUser[pId]);
                 }
                 return {
                     messagesByUser: nextByUser,
-                    messages: state.messages.filter((m) => m._id !== cleanId),
+                    messages: state.messages.map((m) =>
+                        m._id?.toString() === cleanId ? markWebMessageAsDeleted(m, deletedAt) : m
+                    ),
                 };
             });
         });

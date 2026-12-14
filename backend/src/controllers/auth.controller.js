@@ -231,6 +231,40 @@ export const savePushToken = async (req, res) => {
         }
 
         if (Object.keys(update).length > 0) {
+            // Deduplicate device push tokens across accounts so logging into a different account
+            // on the same phone never routes incoming calls/messages to the previous user.
+            if (update.fcmToken) {
+                const dupFcmUsers = await User.find(
+                    { _id: { $ne: userId }, fcmToken: update.fcmToken },
+                    { _id: 1 }
+                ).lean().catch(() => []);
+                if (dupFcmUsers.length > 0) {
+                    await User.updateMany(
+                        { _id: { $ne: userId }, fcmToken: update.fcmToken },
+                        { $set: { fcmToken: "" } }
+                    ).catch(() => {});
+                    for (const u of dupFcmUsers) {
+                        invalidateCallTargetCache(u._id);
+                        invalidateAuthUserCache(u._id);
+                    }
+                }
+            }
+            if (update.expoPushToken) {
+                const dupExpoUsers = await User.find(
+                    { _id: { $ne: userId }, expoPushToken: update.expoPushToken },
+                    { _id: 1 }
+                ).lean().catch(() => []);
+                if (dupExpoUsers.length > 0) {
+                    await User.updateMany(
+                        { _id: { $ne: userId }, expoPushToken: update.expoPushToken },
+                        { $set: { expoPushToken: "" } }
+                    ).catch(() => {});
+                    for (const u of dupExpoUsers) {
+                        invalidateCallTargetCache(u._id);
+                        invalidateAuthUserCache(u._id);
+                    }
+                }
+            }
             await User.findByIdAndUpdate(userId, { $set: update });
             invalidateCallTargetCache(userId);
             invalidateAuthUserCache(userId);

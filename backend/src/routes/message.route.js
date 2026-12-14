@@ -26,7 +26,7 @@ const router = express.Router();
 
 const rawImageBodyParser = express.raw({
   type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'application/octet-stream'],
-  limit: '10mb',
+  limit: '15mb',
 });
 
 router.get("/users", protectRoute, getUserForSidebar);

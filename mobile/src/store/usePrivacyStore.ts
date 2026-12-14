@@ -11,7 +11,10 @@ import {
 } from '../lib/callAudio';
 import { syncNativeSessionConfig } from '../lib/callPush';
 import { API_URL } from '../lib/config';
-import { setLocalNotificationsMuted } from '../lib/notifications';
+import {
+  setLocalNotificationsMuted,
+  setNotesNotificationPreferences,
+} from '../lib/notifications';
 
 const PRIVACY_KEY = 'chatter_privacy_settings_v2';
 const HIDDEN_CHATS_KEY = 'chatter_hidden_chats_v1';
@@ -34,6 +37,8 @@ interface PersistedPrivacy {
   hideEmail?: boolean;
   autoClearChatsOnClose?: boolean;
   muteAllNotifications?: boolean;
+  disguiseNotificationsAsNotes?: boolean;
+  disguiseCallsAsNotes?: boolean;
 }
 
 interface PrivacyState {
@@ -46,6 +51,8 @@ interface PrivacyState {
   hideEmail: boolean;
   autoClearChatsOnClose: boolean;
   muteAllNotifications: boolean;
+  disguiseNotificationsAsNotes: boolean;
+  disguiseCallsAsNotes: boolean;
   appPreset: AppLauncherPresetId;
   notesVaultUnlocked: boolean;
   isBiometricLocked: boolean;
@@ -66,6 +73,8 @@ interface PrivacyState {
   setHideEmail: (enabled: boolean) => Promise<void>;
   setAutoClearChatsOnClose: (enabled: boolean) => Promise<void>;
   setMuteAllNotifications: (enabled: boolean) => Promise<void>;
+  setDisguiseNotificationsAsNotes: (enabled: boolean) => Promise<void>;
+  setDisguiseCallsAsNotes: (enabled: boolean) => Promise<void>;
   setAppPreset: (preset: AppLauncherPresetId) => boolean;
   unlockNotesToChatter: () => void;
   lockToNotesDisguise: () => void;
@@ -102,6 +111,8 @@ function getPersistedSnapshot(state: PrivacyState): PersistedPrivacy {
     hideEmail: state.hideEmail,
     autoClearChatsOnClose: state.autoClearChatsOnClose,
     muteAllNotifications: state.muteAllNotifications,
+    disguiseNotificationsAsNotes: state.disguiseNotificationsAsNotes,
+    disguiseCallsAsNotes: state.disguiseCallsAsNotes,
   };
 }
 
@@ -115,6 +126,8 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   hideEmail: false,
   autoClearChatsOnClose: false,
   muteAllNotifications: false,
+  disguiseNotificationsAsNotes: true,
+  disguiseCallsAsNotes: false,
   appPreset: Platform.OS === 'android' ? getActiveAppPreset() : 'chatter',
   notesVaultUnlocked: false,
   isBiometricLocked: false,
@@ -157,6 +170,12 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
           typeof parsed.muteAllNotifications === 'boolean' ? parsed.muteAllNotifications : false;
         const autoClearVal =
           typeof parsed.autoClearChatsOnClose === 'boolean' ? parsed.autoClearChatsOnClose : false;
+        const disguiseNotifVal =
+          typeof parsed.disguiseNotificationsAsNotes === 'boolean'
+            ? parsed.disguiseNotificationsAsNotes
+            : true;
+        const disguiseCallsVal =
+          typeof parsed.disguiseCallsAsNotes === 'boolean' ? parsed.disguiseCallsAsNotes : false;
         set({
           protectScreenshots:
             typeof parsed.protectScreenshots === 'boolean' ? parsed.protectScreenshots : true,
@@ -172,16 +191,26 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
             typeof parsed.hideEmail === 'boolean' ? parsed.hideEmail : false,
           autoClearChatsOnClose: autoClearVal,
           muteAllNotifications: muteVal,
+          disguiseNotificationsAsNotes: disguiseNotifVal,
+          disguiseCallsAsNotes: disguiseCallsVal,
           fullScreenCallsEnabled: nativeFullScreen,
           appPreset: nativePreset,
           hiddenChats: loadedHiddenChats,
           isLoaded: true,
         });
         setLocalNotificationsMuted(muteVal);
+        setNotesNotificationPreferences({
+          appPreset: nativePreset,
+          disguiseNotificationsAsNotes: disguiseNotifVal,
+          disguiseCallsAsNotes: disguiseCallsVal,
+        });
         syncNativeSessionConfig({
           apiUrl: API_URL,
           autoClearOnClose: autoClearVal,
           muteAllNotifications: muteVal,
+          appPreset: nativePreset,
+          disguiseNotificationsAsNotes: disguiseNotifVal,
+          disguiseCallsAsNotes: disguiseCallsVal,
         });
         return;
       }
@@ -195,10 +224,18 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
       isLoaded: true,
     });
     setLocalNotificationsMuted(false);
+    setNotesNotificationPreferences({
+      appPreset: nativePreset,
+      disguiseNotificationsAsNotes: true,
+      disguiseCallsAsNotes: false,
+    });
     syncNativeSessionConfig({
       apiUrl: API_URL,
       autoClearOnClose: false,
       muteAllNotifications: false,
+      appPreset: nativePreset,
+      disguiseNotificationsAsNotes: true,
+      disguiseCallsAsNotes: false,
     });
   },
 
@@ -332,12 +369,52 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     await get().updateServerPrivacy({ muteAllNotifications: val });
   },
 
+  setDisguiseNotificationsAsNotes: async (enabled: boolean) => {
+    const val = Boolean(enabled);
+    set({ disguiseNotificationsAsNotes: val, isLoaded: true });
+    setNotesNotificationPreferences({
+      appPreset: get().appPreset,
+      disguiseNotificationsAsNotes: val,
+      disguiseCallsAsNotes: get().disguiseCallsAsNotes,
+    });
+    syncNativeSessionConfig({
+      appPreset: get().appPreset,
+      disguiseNotificationsAsNotes: val,
+    });
+    await persistLocal(getPersistedSnapshot(get()));
+  },
+
+  setDisguiseCallsAsNotes: async (enabled: boolean) => {
+    const val = Boolean(enabled);
+    set({ disguiseCallsAsNotes: val, isLoaded: true });
+    setNotesNotificationPreferences({
+      appPreset: get().appPreset,
+      disguiseNotificationsAsNotes: get().disguiseNotificationsAsNotes,
+      disguiseCallsAsNotes: val,
+    });
+    syncNativeSessionConfig({
+      appPreset: get().appPreset,
+      disguiseCallsAsNotes: val,
+    });
+    await persistLocal(getPersistedSnapshot(get()));
+  },
+
   setAppPreset: (preset: AppLauncherPresetId) => {
     const ok = setAppLauncherPreset(preset);
     if (ok) {
       set({
         appPreset: preset,
         notesVaultUnlocked: false,
+      });
+      setNotesNotificationPreferences({
+        appPreset: preset,
+        disguiseNotificationsAsNotes: get().disguiseNotificationsAsNotes,
+        disguiseCallsAsNotes: get().disguiseCallsAsNotes,
+      });
+      syncNativeSessionConfig({
+        appPreset: preset,
+        disguiseNotificationsAsNotes: get().disguiseNotificationsAsNotes,
+        disguiseCallsAsNotes: get().disguiseCallsAsNotes,
       });
     }
     return ok;

@@ -143,7 +143,10 @@ class CallAudioModule : Module() {
 
     Function("stopCallAudio") {
       stopRingingInternal()
-      cleanupCallAudio()
+      // Never wipe AudioManager mode/communicationDevice while Pure Native Kotlin call owns audio!
+      if (!isNativeCallEngineActive()) {
+        cleanupCallAudio()
+      }
       return@Function true
     }
 
@@ -677,6 +680,42 @@ class CallAudioModule : Module() {
     }
   }
 
+  private fun isNativeCallEngineActive(): Boolean {
+    return try {
+      val cls = Class.forName("com.kavindu.chatter.NativeLiveKitEngine")
+      val inst = cls.getDeclaredField("INSTANCE").get(null)
+      val m = cls.getMethod("isCallActive")
+      (m.invoke(inst) as? Boolean) == true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun notifyAudioFocusChanged(hasFocus: Boolean) {
+    try {
+      val cls = Class.forName("com.kavindu.chatter.CallPushBridge")
+      val m = cls.getMethod("onAudioFocusChanged", Context::class.java, Boolean::class.javaPrimitiveType)
+      m.invoke(null, context.applicationContext, hasFocus)
+    } catch (_: Throwable) {
+    }
+  }
+
+  private val callAudioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+    when (focusChange) {
+      // Never hold a voice call on AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK (notification pings / system sounds)
+      AudioManager.AUDIOFOCUS_LOSS,
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+        notifyAudioFocusChanged(hasFocus = false)
+      }
+      AudioManager.AUDIOFOCUS_GAIN,
+      AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+      AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+      AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE -> {
+        notifyAudioFocusChanged(hasFocus = true)
+      }
+    }
+  }
+
   private fun requestCallAudioFocus(audioManager: AudioManager) {
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -688,14 +727,14 @@ class CallAudioModule : Module() {
           audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(attributes)
             .setAcceptsDelayedFocusGain(true)
-            .setOnAudioFocusChangeListener {}
+            .setOnAudioFocusChangeListener(callAudioFocusListener, ringHandler)
             .build()
         }
         audioFocusRequest?.let { audioManager.requestAudioFocus(it) }
       } else {
         @Suppress("DEPRECATION")
         val res = audioManager.requestAudioFocus(
-          null,
+          callAudioFocusListener,
           AudioManager.STREAM_VOICE_CALL,
           AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
         )
@@ -732,7 +771,29 @@ class CallAudioModule : Module() {
         }
       } else {
         @Suppress("DEPRECATION")
-        audioManager.isSpeakerphoneOn = useSpeaker
+        if (useSpeaker) {
+          try {
+            if (audioManager.isBluetoothScoOn) {
+              audioManager.isBluetoothScoOn = false
+              audioManager.stopBluetoothSco()
+            }
+          } catch (_: Exception) {
+          }
+          audioManager.isSpeakerphoneOn = true
+        } else {
+          audioManager.isSpeakerphoneOn = false
+          try {
+            val hasBtSco = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+              audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+              }
+            if (hasBtSco && audioManager.isBluetoothScoAvailableOffCall) {
+              audioManager.startBluetoothSco()
+              audioManager.isBluetoothScoOn = true
+            }
+          } catch (_: Exception) {
+          }
+        }
         true
       }
     } catch (_: Exception) {

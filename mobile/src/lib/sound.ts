@@ -10,13 +10,18 @@ import {
 import { areNotificationsMuted } from './notifications';
 
 let vibrationActive = false;
+let soundSeq = 0;
 
 /**
  * Play device ringtone audio + vibration cadence when receiving an incoming call.
+ * Runs synchronously after stopping prior sounds so rapid accept/stop calls can never
+ * be outraced by an awaited microtask starting a ringtone after stopCallSounds().
  */
-export async function playRingtone() {
-  await stopCallSounds();
+export function playRingtone() {
+  stopCallSounds();
+  const seq = soundSeq;
   if (areNotificationsMuted()) return;
+  if (seq !== soundSeq) return;
 
   playNativeIncomingRingtone();
   try {
@@ -31,8 +36,10 @@ export async function playRingtone() {
 /**
  * Play dual-tone telephone ringback while awaiting callee pickup.
  */
-export async function playOutgoingRingback() {
-  await stopCallSounds();
+export function playOutgoingRingback() {
+  stopCallSounds();
+  const seq = soundSeq;
+  if (seq !== soundSeq) return;
   playNativeOutgoingRingback();
 }
 
@@ -58,7 +65,8 @@ export function stopReconnectTone() {
 /**
  * Immediately stops all ringtone audio, outgoing ringback, reconnect tone, and vibration.
  */
-export async function stopCallSounds() {
+export function stopCallSounds() {
+  soundSeq += 1;
   stopNativeRinging();
   stopNativeReconnectTone();
   if (vibrationActive) {

@@ -9,6 +9,7 @@ import {
   setCachedFriends,
   setCachedPendingRequests,
 } from '../lib/cache';
+import { prewarmCallPalettes } from '../lib/callPush';
 
 export interface FriendRequest {
   _id: string;
@@ -59,6 +60,9 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
       const visibleFriends = cachedFriends.filter((f) => !blockedSet.has(f._id));
       updates.friends = visibleFriends;
       prefetchImageUrls(visibleFriends.map((f) => f.profilePic));
+      prewarmCallPalettes(
+        visibleFriends.map((f) => ({ peerId: f._id, avatarUrl: f.profilePic }))
+      );
       try {
         const { usePrivacyStore } = require('./usePrivacyStore');
         usePrivacyStore.getState().setPeerPrivacyBatch(visibleFriends);
@@ -107,6 +111,9 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
           setCachedFriends(userId, freshFriends);
         }
         prefetchImageUrls(freshFriends.map((f) => f.profilePic));
+        prewarmCallPalettes(
+          freshFriends.map((f) => ({ peerId: f._id, avatarUrl: f.profilePic }))
+        );
       } catch {
         // Keep cached friends visible if offline
       } finally {

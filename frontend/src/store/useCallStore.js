@@ -17,11 +17,11 @@ import {
   stopCallSounds,
 } from "../lib/callSounds";
 
-// Tuned for ultra-low-latency 1-on-1 calling (matches lean 360p/180p + 24kbps speech profile)
+// Tuned for ultra-low-latency 1-on-1 calling (single adaptive 360p stream + 32kbps Opus speech + RED)
 function createOptimizedRoom() {
   return new Room({
     adaptiveStream: true, // Dynamically match receiver viewport & bandwidth
-    dynacast: true, // Stop sending unused simulcast layers on mobile congestion
+    dynacast: true,
     audioCaptureDefaults: {
       echoCancellation: true,
       noiseSuppression: true,
@@ -35,19 +35,19 @@ function createOptimizedRoom() {
       frameRate: 24,
     },
     publishDefaults: {
-      simulcast: true, // 360p + lightweight 180p fallback prevents downlink bufferbloat on mobile peers
-      videoSimulcastLayers: [VideoPresets.h180],
-      dtx: true,
-      red: false,
+      simulcast: false, // Single adaptive stream avoids dual-encode jitter & audio starvation on mobile peers
+      videoSimulcastLayers: [],
+      dtx: false,
+      red: true,
       audioPreset: {
-        maxBitrate: 24_000,
+        maxBitrate: 32_000,
         priority: "high",
       },
       videoCodec: "h264",
       backupCodec: true,
-      degradationPreference: "maintain-framerate",
+      degradationPreference: "balanced",
       videoEncoding: {
-        maxBitrate: 450_000,
+        maxBitrate: 550_000,
         maxFramerate: 24,
         priority: "low",
       },
@@ -590,6 +590,24 @@ export const useCallStore = create((set, get) => ({
         }
       });
 
+      room.on(RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
+        if (get().room !== room || !get().callActive) return;
+        if (topic === "chatter.call.end") {
+          get().leaveCall(false);
+          return;
+        }
+        if (topic !== "chatter.call.hold") return;
+        try {
+          const text = new TextDecoder().decode(payload);
+          const parsed = JSON.parse(text);
+          if (typeof parsed?.onHold === "boolean") {
+            set({ remoteOnHold: parsed.onHold });
+          }
+        } catch {
+          // ignore malformed hold payload
+        }
+      });
+
       room.on(RoomEvent.Reconnecting, () => {
         if (get().room === room && get().callActive) {
           set({ isReconnecting: true, localConnectionQuality: "poor" });
@@ -681,10 +699,10 @@ export const useCallStore = create((set, get) => ({
         .publishTrack(micTrack, {
           source: Track.Source.Microphone,
           simulcast: false,
-          dtx: true,
-          red: false,
+          dtx: false,
+          red: true,
           audioPreset: {
-            maxBitrate: 24_000,
+            maxBitrate: 48_000,
             priority: "high",
           },
         })

@@ -268,6 +268,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         if (pendingAutoClearBefore) {
           await clearAllChatDataCaches(cachedUser._id, pendingAutoClearBefore);
         }
+        getStoredAuthCookie()
+          .then((cookie) => {
+            if (cookie) {
+              syncNativeSessionConfig({ apiUrl: API_URL, authCookie: cookie });
+            }
+          })
+          .catch(() => {});
         hydratedFromCache = true;
         set({ authUser: cachedUser, isCheckingAuth: false });
         hydrateDataStores(cachedUser._id);
@@ -308,6 +315,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           authCookie: cookie || '',
           autoClearOnClose: usePrivacyStore.getState().autoClearChatsOnClose,
           muteAllNotifications: usePrivacyStore.getState().muteAllNotifications,
+          appPreset: usePrivacyStore.getState().appPreset,
+          disguiseNotificationsAsNotes: usePrivacyStore.getState().disguiseNotificationsAsNotes,
+          disguiseCallsAsNotes: usePrivacyStore.getState().disguiseCallsAsNotes,
         });
       } catch {
         // ignore
@@ -661,11 +671,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       try {
         const { useCallStore } = require('./useCallStore');
-        const pendingDecline = useCallStore.getState().pendingDeclineCallerId;
-        if (pendingDecline) {
-          socket.emit('rejectCall', { to: pendingDecline });
-          useCallStore.setState({ pendingDeclineCallerId: null });
+        const callState = useCallStore.getState();
+        const pendingDecline = callState.pendingDecline;
+        if (pendingDecline?.callerId) {
+          socket.emit('rejectCall', {
+            to: pendingDecline.callerId,
+            ...(pendingDecline.roomName ? { roomName: pendingDecline.roomName } : {}),
+          });
+          useCallStore.setState({ pendingDecline: null });
         }
+        callState.reconcileActiveCallOnSocketReconnect?.();
       } catch {
         // ignore
       }
@@ -709,9 +724,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         return;
       }
 
-      // 2G-safe lightweight heartbeat probe (8s RTT tolerance + 2 consecutive misses required on periodic
-      // checks so slow 2G/EDGE spikes never tear down a live connection, while dead CGNAT sockets still recover).
-      activeSocket.timeout(8000).emit('heartbeat', (err: any) => {
+      // 2G-safe lightweight heartbeat probe (snappy 3.5s on foreground resume so stale background
+      // TCP sockets recover quickly; 8s on background periodic watchdogs).
+      activeSocket.timeout(fullSync ? 3500 : 8000).emit('heartbeat', (err: any) => {
         if (err) {
           consecutiveHeartbeatFailures += 1;
           if (fullSync || consecutiveHeartbeatFailures >= 2) {
@@ -730,7 +745,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             activeSocket.emit('appState', { foreground: isChatterForegroundVisible() });
             activeSocket.emit('requestOnlineUsers');
             registerAndSyncPushToken().catch(() => {});
-            syncChatStateOnActiveOrConnect();
+            try {
+              const { useCallStore } = require('./useCallStore');
+              useCallStore.getState().reconcileActiveCallOnSocketReconnect?.();
+            } catch {
+              // ignore
+            }
           }
         }
       });
@@ -753,10 +773,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
         const activeSocket = get().socket;
         if (activeSocket?.connected) {
-          activeSocket.emit('appState', { foreground: isChatterForegroundVisible(nextState) });
+          // When Android ActiveCallActivity overlays MainActivity during a pure-native call,
+          // MainActivity enters background, but the user is still actively in a Chatter call —
+          // keep server foreground presence true instead of falsely broadcasting "Last seen just now".
+          let inNativeCall = false;
+          try {
+            const { useCallStore } = require('./useCallStore');
+            inNativeCall = Boolean(useCallStore.getState().nativeCallActive);
+          } catch {
+            // ignore
+          }
+          activeSocket.emit('appState', {
+            foreground: inNativeCall || isChatterForegroundVisible(nextState),
+          });
         }
 
         if (!wasBackground || !isForeground) return;
+        // Immediately sync missed/background messages & unread counts on resume without waiting
+        // for heartbeat RTT or an 8s dead-socket timeout!
+        syncChatStateOnActiveOrConnect();
         probeOrReconnectSocket(true);
       });
     }

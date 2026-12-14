@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import { AccessToken } from "livekit-server-sdk";
 import {
+  canUserAccessCallRoom,
   generateRegionPrewarmToken,
   getCallSessionState,
   handleCallSignalAction,
@@ -48,6 +49,10 @@ export const getLiveKitToken = async (req, res) => {
     const identity = user._id.toString();
     const participantName = user.fullName || "User";
 
+    if (!canUserAccessCallRoom(roomName, identity)) {
+      return res.status(403).json({ message: "Forbidden: not a participant in this call room" });
+    }
+
     const at = new AccessToken(apiKey, apiSecret, {
       identity,
       name: participantName,
@@ -83,7 +88,9 @@ export const handleNativeCallSignal = async (req, res) => {
       action !== "decline" &&
       action !== "busy" &&
       action !== "ringing" &&
-      action !== "end"
+      action !== "end" &&
+      action !== "hold" &&
+      action !== "unhold"
     ) {
       return res.status(400).json({ ok: false, message: "Invalid call signal action" });
     }

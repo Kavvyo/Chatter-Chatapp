@@ -18,6 +18,7 @@ import { UserCheck, X, UserPlus, UserMinus, Search, Users, MessageSquare } from 
 import { useFriendsStore, type FriendRequest } from '../../store/useFriendsStore';
 import { useChatStore, ChatUser } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { usePrivacyStore } from '../../store/usePrivacyStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import type { ThemeColors } from '../../constants/themes';
 import { useToastStore } from '../../store/useToastStore';
@@ -205,6 +206,7 @@ export default function FriendsTab() {
   const authUser = useAuthStore((s) => s.authUser);
   const blockedPeerIds = useAuthStore((s) => s.blockedPeerIds);
   const blockedSet = useMemo(() => new Set(blockedPeerIds), [blockedPeerIds]);
+  const hiddenChats = usePrivacyStore((s) => s.hiddenChats);
   const friends = useFriendsStore((s) => s.friends);
   const pendingRequests = useFriendsStore((s) => s.pendingRequests);
   const getFriends = useFriendsStore((s) => s.getFriends);
@@ -308,12 +310,15 @@ export default function FriendsTab() {
   );
 
   const visibleFriends = useMemo(
-    () => friends.filter((f) => !blockedSet.has(f._id)),
-    [friends, blockedSet]
+    () => friends.filter((f) => !blockedSet.has(f._id) && !hiddenChats[f._id]),
+    [friends, blockedSet, hiddenChats]
   );
   const visiblePendingRequests = useMemo(
-    () => pendingRequests.filter((r) => !blockedSet.has(r.requester?._id)),
-    [pendingRequests, blockedSet]
+    () =>
+      pendingRequests.filter(
+        (r) => !blockedSet.has(r.requester?._id) && !hiddenChats[r.requester?._id]
+      ),
+    [pendingRequests, blockedSet, hiddenChats]
   );
   const friendIdSet = useMemo(() => new Set(friends.map((f) => f._id)), [friends]);
   const pendingRequesterSet = useMemo(
@@ -325,11 +330,11 @@ export default function FriendsTab() {
   const filteredUsers = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     return users.filter((u) => {
-      if (u._id === authUser?._id || blockedSet.has(u._id)) return false;
+      if (u._id === authUser?._id || blockedSet.has(u._id) || hiddenChats[u._id]) return false;
       if (!q) return true;
       return u.fullName.toLowerCase().includes(q);
     });
-  }, [users, authUser?._id, blockedSet, searchQuery]);
+  }, [users, authUser?._id, blockedSet, hiddenChats, searchQuery]);
 
   const idKeyExtractor = useCallback((item: { _id: string }) => item._id, []);
 

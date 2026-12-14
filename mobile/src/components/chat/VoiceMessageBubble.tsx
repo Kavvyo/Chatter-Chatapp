@@ -160,10 +160,12 @@ export const VoiceMessageBubble = React.memo<VoiceMessageBubbleProps>(({
   };
 
   const handleLongPress = () => {
+    if (message.isDeleted) return;
     if (onLongPress) {
       onLongPress();
       return;
     }
+    if (!isSender) return;
     if (Platform.OS === 'android') {
       try {
         Vibration.vibrate(16);

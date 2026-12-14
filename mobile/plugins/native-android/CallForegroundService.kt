@@ -24,6 +24,7 @@ import androidx.core.content.ContextCompat
 import com.facebook.proguard.annotations.DoNotStrip
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 @DoNotStrip
 class CallForegroundService : Service() {
@@ -43,12 +44,16 @@ class CallForegroundService : Service() {
     const val EXTRA_HAS_CAMERA = "fgs_has_camera"
     const val EXTRA_CONNECTED_AT_MS = "fgs_connected_at_ms"
     const val EXTRA_SILENT_INCOMING = "fgs_silent_incoming"
+    private const val EXTRA_START_EPOCH = "fgs_start_epoch"
 
     private const val TAG = "ChatterCall"
     private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L // 4-hour safety cap
     private const val INCOMING_RING_TIMEOUT_MS = 55_000L
 
     private val awaitingStartForeground = AtomicBoolean(false)
+    // Monotonic epoch incremented on every stop(): prevents a queued ACTION_START_OR_UPDATE
+    // from resurrecting an orphaned ongoing call notification after the call already ended.
+    private val fgsStopEpoch = AtomicLong(0L)
 
     @Volatile
     var isRunning: Boolean = false
@@ -62,13 +67,22 @@ class CallForegroundService : Service() {
     var isOngoingForegroundActive: Boolean = false
       private set
 
+    @Volatile
+    var hasMicrophoneFgsCapability: Boolean = false
+      private set
+
+    @Volatile
+    var hasCameraFgsCapability: Boolean = false
+      private set
+
     private val readyHandler = Handler(Looper.getMainLooper())
     private val ongoingReadyWaiters = CopyOnWriteArrayList<() -> Unit>()
 
-    private fun notifyOngoingForegroundReady() {
+    private fun notifyOngoingForegroundReady(hasMic: Boolean, hasCam: Boolean) {
       isOngoingForegroundActive = true
+      hasMicrophoneFgsCapability = hasMic
+      hasCameraFgsCapability = hasCam
       val snapshot = ArrayList(ongoingReadyWaiters)
-      ongoingReadyWaiters.clear()
       for (cb in snapshot) {
         try {
           cb()
@@ -79,10 +93,20 @@ class CallForegroundService : Service() {
 
     /**
      * Invokes [onReady] the instant CallForegroundService has completed startForeground()
-     * with FOREGROUND_SERVICE_TYPE_MICROPHONE (preventing Android 14/15 silent AudioRecord capture).
+     * with FOREGROUND_SERVICE_TYPE_MICROPHONE (and FOREGROUND_SERVICE_TYPE_CAMERA when
+     * [requireCamera] is true), preventing Android 14/15/16 silent mic or failed Camera2 opens.
      */
-    fun whenOngoingForegroundReady(timeoutMs: Long, onReady: (Boolean) -> Unit) {
-      if (isOngoingForegroundActive) {
+    fun whenOngoingForegroundReady(
+      timeoutMs: Long,
+      requireCamera: Boolean = false,
+      onReady: (Boolean) -> Unit,
+    ) {
+      val isReadyNow = {
+        isOngoingForegroundActive &&
+          hasMicrophoneFgsCapability &&
+          (!requireCamera || hasCameraFgsCapability)
+      }
+      if (isReadyNow()) {
         onReady(true)
         return
       }
@@ -91,19 +115,22 @@ class CallForegroundService : Service() {
       val timeoutRunnable = Runnable {
         if (settled.compareAndSet(false, true)) {
           ongoingReadyWaiters.remove(waiter)
-          onReady(isOngoingForegroundActive)
+          onReady(isReadyNow())
         }
       }
       waiter = {
-        if (settled.compareAndSet(false, true)) {
+        if (isReadyNow() && settled.compareAndSet(false, true)) {
           readyHandler.removeCallbacks(timeoutRunnable)
+          ongoingReadyWaiters.remove(waiter)
           onReady(true)
         }
       }
       ongoingReadyWaiters.add(waiter)
-      if (isOngoingForegroundActive) {
+      if (isReadyNow()) {
         ongoingReadyWaiters.remove(waiter)
-        waiter()
+        if (settled.compareAndSet(false, true)) {
+          onReady(true)
+        }
         return
       }
       readyHandler.postDelayed(timeoutRunnable, timeoutMs.coerceIn(50L, 1500L))
@@ -201,6 +228,7 @@ class CallForegroundService : Service() {
       connectedAtMs: Long,
     ) {
       val appCtx = context.applicationContext
+      val currentEpoch = fgsStopEpoch.get()
       val intent = Intent(appCtx, CallForegroundService::class.java).apply {
         action = ACTION_START_OR_UPDATE
         putExtra(EXTRA_CALLER_NAME, callerName)
@@ -209,6 +237,7 @@ class CallForegroundService : Service() {
         putExtra(EXTRA_IS_MIC_MUTED, isMicMuted)
         putExtra(EXTRA_HAS_CAMERA, hasCamera)
         putExtra(EXTRA_CONNECTED_AT_MS, connectedAtMs)
+        putExtra(EXTRA_START_EPOCH, currentEpoch)
       }
       try {
         if (isRunning) {
@@ -218,30 +247,40 @@ class CallForegroundService : Service() {
           ContextCompat.startForegroundService(appCtx, intent)
         }
       } catch (t: Throwable) {
-        awaitingStartForeground.set(false)
-        Log.w(TAG, "startOrUpdate startForegroundService failed, trying startService: ${t.message}")
+        Log.w(TAG, "startOrUpdate failed (${t.javaClass.simpleName}: ${t.message}), retrying via startForegroundService")
         try {
-          appCtx.startService(intent)
-        } catch (_: Throwable) {
+          awaitingStartForeground.set(true)
+          ContextCompat.startForegroundService(appCtx, intent)
+        } catch (t2: Throwable) {
+          awaitingStartForeground.set(false)
+          try {
+            appCtx.startService(intent)
+          } catch (_: Throwable) {
+          }
         }
       }
     }
 
     fun stop(context: Context) {
       val appCtx = context.applicationContext
+      fgsStopEpoch.incrementAndGet()
       val needsContractFulfillment = awaitingStartForeground.get() && !isRunning
       isRunning = false
       isIncomingMode = false
       isOngoingForegroundActive = false
+      hasMicrophoneFgsCapability = false
+      hasCameraFgsCapability = false
       try {
         if (needsContractFulfillment) {
-          // On Android 12–15, calling stopService() before a queued startForegroundService()
-          // executes startForeground() throws ForegroundServiceDidNotStartInTimeException.
-          // Route through ACTION_STOP so onStartCommand satisfies startForeground() first, then stops.
+          // On Android 12–16, calling stopService() before a queued startForegroundService()
+          // executes startForeground() throws ForegroundServiceDidNotStartInTimeException,
+          // and background startService() throws IllegalStateException — so always use
+          // ContextCompat.startForegroundService(ACTION_STOP) so onStartCommand satisfies
+          // startForeground() on the silent channel and immediately stops itself cleanly!
           val stopIntent = Intent(appCtx, CallForegroundService::class.java).apply {
             action = ACTION_STOP
           }
-          appCtx.startService(stopIntent)
+          ContextCompat.startForegroundService(appCtx, stopIntent)
         } else {
           appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
         }
@@ -352,11 +391,24 @@ class CallForegroundService : Service() {
         silent = silentIncoming,
       )
 
-      promoteIncomingToForeground(notification, fallbackNotification)
-      isRunning = true
-      isIncomingMode = true
+      val promoted = promoteIncomingToForeground(notification, fallbackNotification)
+      isRunning = promoted
+      isIncomingMode = promoted
       serviceHandler.removeCallbacks(incomingTimeoutRunnable)
-      serviceHandler.postDelayed(incomingTimeoutRunnable, INCOMING_RING_TIMEOUT_MS)
+      if (promoted) {
+        serviceHandler.postDelayed(incomingTimeoutRunnable, INCOMING_RING_TIMEOUT_MS)
+      }
+      return START_NOT_STICKY
+    }
+
+    // Reject stale ACTION_START_OR_UPDATE enqueued before stop() so ended calls never resurrect
+    // an orphaned ongoing-call notification.
+    val intentEpoch = intent.getLongExtra(EXTRA_START_EPOCH, -1L)
+    if (intentEpoch in 0L until fgsStopEpoch.get()) {
+      if (awaitingStartForeground.getAndSet(false)) {
+        promoteMinimalSilentForeground()
+      }
+      stopSelfSafely()
       return START_NOT_STICKY
     }
 
@@ -389,9 +441,28 @@ class CallForegroundService : Service() {
       connectedAtMs = connectedAtMs,
     )
 
-    promoteToForeground(notification, wantCamera = hasCamera || callType == "video")
-    isRunning = true
-    notifyOngoingForegroundReady()
+    val appliedMask = promoteToForeground(notification, wantCamera = hasCamera || callType == "video")
+    if (appliedMask >= 0) {
+      isRunning = true
+      val hasMic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        (appliedMask and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+      } else {
+        true
+      }
+      val hasCam = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        (appliedMask and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0
+      } else {
+        hasCamera || callType == "video"
+      }
+      Log.i(TAG, "CallForegroundService ongoing promoted mask=$appliedMask hasMic=$hasMic hasCam=$hasCam")
+      notifyOngoingForegroundReady(hasMic = hasMic, hasCam = hasCam)
+    } else {
+      isRunning = false
+      isOngoingForegroundActive = false
+      hasMicrophoneFgsCapability = false
+      hasCameraFgsCapability = false
+      Log.w(TAG, "CallForegroundService ongoing promoteToForeground FAILED completely")
+    }
 
     return START_NOT_STICKY
   }
@@ -432,14 +503,17 @@ class CallForegroundService : Service() {
     }
   }
 
-  private fun promoteIncomingToForeground(primary: Notification, fallback: Notification) {
+  private fun promoteIncomingToForeground(primary: Notification, fallback: Notification): Boolean {
     val notifCandidates = listOf(primary, fallback)
     val hasRecordAudio = ContextCompat.checkSelfPermission(
       this,
       Manifest.permission.RECORD_AUDIO,
     ) == PackageManager.PERMISSION_GRANTED
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      val masks = mutableListOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+      val masks = mutableListOf<Int>()
+      // Prefer PHONE_CALL first (valid from background FCM without whileInUse mic restriction),
+      // then fall back cleanly.
+      masks.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
       if (hasRecordAudio) {
         masks.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
       }
@@ -449,7 +523,7 @@ class CallForegroundService : Service() {
           try {
             ServiceCompat.startForeground(this, CallPushBridge.CALL_NOTIFICATION_ID, notif, mask)
             awaitingStartForeground.set(false)
-            return
+            return true
           } catch (t: Throwable) {
             Log.w(TAG, "promoteIncomingToForeground mask=$mask failed: ${t.javaClass.simpleName}: ${t.message}")
           }
@@ -460,7 +534,7 @@ class CallForegroundService : Service() {
       try {
         startForeground(CallPushBridge.CALL_NOTIFICATION_ID, notif)
         awaitingStartForeground.set(false)
-        return
+        return true
       } catch (t: Throwable) {
         Log.w(TAG, "promoteIncomingToForeground legacy startForeground failed: ${t.message}")
       }
@@ -472,9 +546,13 @@ class CallForegroundService : Service() {
       nm?.notify(CallPushBridge.CALL_NOTIFICATION_ID, fallback)
     } catch (_: Throwable) {
     }
+    return false
   }
 
-  private fun promoteToForeground(notification: Notification, wantCamera: Boolean) {
+  /**
+   * Returns the applied foreground service type mask (>= 0), or -1 if every startForeground attempt threw.
+   */
+  private fun promoteToForeground(notification: Notification, wantCamera: Boolean): Int {
     val hasRecordAudio = ContextCompat.checkSelfPermission(
       this,
       Manifest.permission.RECORD_AUDIO,
@@ -497,6 +575,14 @@ class CallForegroundService : Service() {
           fullMask = fullMask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         }
         candidates.add(fullMask)
+
+        if (hasRecordAudio) {
+          // If CAMERA failed due to background/lockscreen whileInUse, still keep PHONE_CALL|MICROPHONE!
+          candidates.add(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+          )
+        }
 
         var mediaOnlyMask = 0
         if (hasRecordAudio) {
@@ -522,6 +608,10 @@ class CallForegroundService : Service() {
         }
         candidates.add(mask)
         if (hasRecordAudio) {
+          candidates.add(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+          )
           candidates.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         }
         candidates.add(0)
@@ -534,7 +624,7 @@ class CallForegroundService : Service() {
         try {
           ServiceCompat.startForeground(this, ONGOING_CALL_NOTIFICATION_ID, notification, mask)
           awaitingStartForeground.set(false)
-          return
+          return mask
         } catch (t: Throwable) {
           Log.w(TAG, "promoteToForeground mask=$mask failed: ${t.javaClass.simpleName}: ${t.message}")
           // Try next narrower valid foreground service type mask
@@ -542,12 +632,14 @@ class CallForegroundService : Service() {
       }
     }
 
-    try {
+    return try {
       startForeground(ONGOING_CALL_NOTIFICATION_ID, notification)
       awaitingStartForeground.set(false)
+      0
     } catch (t: Throwable) {
       awaitingStartForeground.set(false)
       Log.e(TAG, "promoteToForeground legacy startForeground failed", t)
+      -1
     }
   }
 
@@ -724,6 +816,8 @@ class CallForegroundService : Service() {
     isRunning = false
     isIncomingMode = false
     isOngoingForegroundActive = false
+    hasMicrophoneFgsCapability = false
+    hasCameraFgsCapability = false
     releaseLocks()
     try {
       ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -739,9 +833,11 @@ class CallForegroundService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    // Only tear down an active WebRTC session if swiped away; keep an incoming ringing alert alive
-    if (!isIncomingMode) {
-      // Notify JS immediately so camera/LiveKit disconnects cleanly when app is closed from Recents
+    // Keep incoming ringing alerts AND active Pure Native Kotlin calls alive when the user
+    // swipes the chat list from Recents (matching WhatsApp/Signal behavior; user hangs up via
+    // ActiveCallActivity or the Ongoing Call notification). Only tear down JS-hosted WebRTC calls
+    // whose React Native context dies with the task.
+    if (!isIncomingMode && !NativeLiveKitEngine.isCallActive()) {
       CallPushBridge.emitCallControlEvent("end_call")
       stopSelfSafely()
     }
@@ -753,6 +849,8 @@ class CallForegroundService : Service() {
     isRunning = false
     isIncomingMode = false
     isOngoingForegroundActive = false
+    hasMicrophoneFgsCapability = false
+    hasCameraFgsCapability = false
     releaseLocks()
     try {
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

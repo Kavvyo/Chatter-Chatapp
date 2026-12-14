@@ -16,6 +16,8 @@ let isConfigured = false;
 let activeCallNotificationId: string | null = null;
 let localNotificationsMuted = false;
 let lastSyncedPushToken: string | null = null;
+let lastSyncedFcmToken: string | null = null;
+let lastSyncedExpoToken: string | null = null;
 let pushRegistrationInFlight: Promise<string | null> | null = null;
 
 export function areNotificationsMuted(): boolean {
@@ -41,6 +43,84 @@ function isRunningInExpoGo(): boolean {
  * Configures notification display behavior, Android high-priority call channel,
  * and Accept/Decline interactive notification buttons.
  */
+const NOTES_UPDATES_CHANNEL_ID = 'notes_updates';
+
+export interface NotesNotificationCopy {
+  title: string;
+  body: string;
+}
+
+export const NOTES_MESSAGE_NOTIFICATION_VARIANTS: NotesNotificationCopy[] = [
+  { title: 'Notes', body: 'Shared note updated' },
+  { title: 'Notes', body: 'Checklist synced across devices' },
+  { title: 'Notes', body: '2 items checked off in Daily Tasks' },
+  { title: 'Notes', body: 'Quick note saved cleanly' },
+  { title: 'Notes', body: 'New edit in Workspace Ideas' },
+  { title: 'Notes', body: 'Pinned note has a new update' },
+  { title: 'Notes', body: 'Folder sync completed' },
+  { title: 'Notes', body: '1 item updated in Grocery List' },
+  { title: 'Notes', body: 'Draft synced to Personal Notes' },
+  { title: 'Notes', body: 'Cloud backup finished just now' },
+  { title: 'Notes', body: 'Pinned checklist updated' },
+  { title: 'Notes', body: 'Reminder note saved' },
+  { title: 'Notes', body: 'Formatting updated in Reading List' },
+  { title: 'Notes', body: '3 notes synced in background' },
+];
+
+export const NOTES_CALL_NOTIFICATION_VARIANTS: NotesNotificationCopy[] = [
+  { title: 'Notes', body: 'Priority note reminder' },
+  { title: 'Notes', body: 'Pinned checklist requires attention' },
+  { title: 'Notes', body: 'Scheduled note alert: Review today' },
+  { title: 'Notes', body: 'Reminder due in Daily Notes' },
+  { title: 'Notes', body: 'Urgent note flagged for review' },
+  { title: 'Notes', body: 'Shared checklist reminder triggered' },
+  { title: 'Notes', body: 'Time-sensitive note update' },
+  { title: 'Notes', body: 'Pinned task reminder active' },
+];
+
+let cachedAppPreset = 'chatter';
+let cachedDisguiseNotificationsAsNotes = true;
+let cachedDisguiseCallsAsNotes = false;
+let notesMsgVariantCursor = 0;
+let notesCallVariantCursor = 0;
+
+export function setNotesNotificationPreferences(prefs: {
+  appPreset?: string;
+  disguiseNotificationsAsNotes?: boolean;
+  disguiseCallsAsNotes?: boolean;
+}) {
+  if (typeof prefs.appPreset === 'string') {
+    cachedAppPreset = prefs.appPreset;
+  }
+  if (typeof prefs.disguiseNotificationsAsNotes === 'boolean') {
+    cachedDisguiseNotificationsAsNotes = prefs.disguiseNotificationsAsNotes;
+  }
+  if (typeof prefs.disguiseCallsAsNotes === 'boolean') {
+    cachedDisguiseCallsAsNotes = prefs.disguiseCallsAsNotes;
+  }
+}
+
+export function shouldDisguiseMessagesAsNotes(): boolean {
+  return Platform.OS === 'android' && cachedAppPreset === 'notes' && cachedDisguiseNotificationsAsNotes;
+}
+
+export function shouldDisguiseCallsAsNotes(): boolean {
+  return Platform.OS === 'android' && cachedAppPreset === 'notes' && cachedDisguiseCallsAsNotes;
+}
+
+export function pickNextNotesNotificationCopy(kind: 'message' | 'call'): NotesNotificationCopy {
+  const pool =
+    kind === 'call' ? NOTES_CALL_NOTIFICATION_VARIANTS : NOTES_MESSAGE_NOTIFICATION_VARIANTS;
+  if (kind === 'call') {
+    const idx = notesCallVariantCursor % pool.length;
+    notesCallVariantCursor = (notesCallVariantCursor + 3) % pool.length;
+    return pool[idx];
+  }
+  const idx = notesMsgVariantCursor % pool.length;
+  notesMsgVariantCursor = (notesMsgVariantCursor + 5) % pool.length;
+  return pool[idx];
+}
+
 export async function configureCallNotifications() {
   if (Platform.OS === 'web' || isConfigured) return;
   isConfigured = true;
@@ -58,7 +138,7 @@ export async function configureCallNotifications() {
       const data = notification.request.content.data as any;
       const isCallPush = data?.type === 'incoming_call';
       // Suppress system banner if user is already looking at the foreground app (In-app IncomingCallModal handles it)
-      if (isCallPush && AppState.currentState === 'active') {
+      if (isCallPush && AppState.currentState === 'active' && !shouldDisguiseCallsAsNotes()) {
         return {
           shouldPlaySound: false,
           shouldSetBadge: false,
@@ -102,6 +182,14 @@ export async function configureCallNotifications() {
       lightColor: '#ef4444',
       sound: 'default',
     }).catch(() => {});
+
+    await Notifications.setNotificationChannelAsync(NOTES_UPDATES_CHANNEL_ID, {
+      name: 'Note reminders & sync',
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 180, 100, 180],
+      lightColor: '#f59e0b',
+      sound: 'default',
+    }).catch(() => {});
   }
 
   await Notifications.setNotificationCategoryAsync(INCOMING_CALL_CATEGORY_ID, [
@@ -126,7 +214,8 @@ export async function configureCallNotifications() {
  */
 export async function registerAndSyncPushToken(force = false): Promise<string | null> {
   if (Platform.OS === 'web') return null;
-  if (!force && lastSyncedPushToken) return lastSyncedPushToken;
+  const androidNeedsFcmRetry = Platform.OS === 'android' && !lastSyncedFcmToken;
+  if (!force && lastSyncedPushToken && !androidNeedsFcmRetry) return lastSyncedPushToken;
   if (pushRegistrationInFlight) return pushRegistrationInFlight;
 
   const task = (async (): Promise<string | null> => {
@@ -140,7 +229,9 @@ export async function registerAndSyncPushToken(force = false): Promise<string | 
         finalStatus = status;
       }
 
-      if (finalStatus !== 'granted') {
+      // On Android, high-priority data-only FCM messages (`incoming_call`, `new_message`) still work
+      // without POST_NOTIFICATIONS permission, so never abandon direct fcmToken sync when denied.
+      if (finalStatus !== 'granted' && Platform.OS !== 'android') {
         return null;
       }
 
@@ -155,7 +246,9 @@ export async function registerAndSyncPushToken(force = false): Promise<string | 
         Constants.easConfig?.projectId;
 
       const [expoRes, deviceRes] = await Promise.allSettled([
-        projectId ? Notifications.getExpoPushTokenAsync({ projectId }) : Promise.resolve(null),
+        projectId && finalStatus === 'granted'
+          ? Notifications.getExpoPushTokenAsync({ projectId })
+          : Promise.resolve(null),
         Platform.OS === 'android' ? Notifications.getDevicePushTokenAsync() : Promise.resolve(null),
       ]);
 
@@ -170,12 +263,23 @@ export async function registerAndSyncPushToken(force = false): Promise<string | 
           ? deviceRes.value.data.trim()
           : '';
 
-      if (expoPushToken || fcmToken) {
+      const needsUpload =
+        force ||
+        (Boolean(fcmToken) && fcmToken !== lastSyncedFcmToken) ||
+        (Boolean(expoPushToken) && expoPushToken !== lastSyncedExpoToken);
+
+      if ((expoPushToken || fcmToken) && needsUpload) {
         const body: { expoPushToken?: string; fcmToken?: string } = {};
         if (expoPushToken) body.expoPushToken = expoPushToken;
         if (fcmToken) body.fcmToken = fcmToken;
         await axiosInstance.put('/auth/push-token', body);
-        lastSyncedPushToken = fcmToken || expoPushToken;
+        if (fcmToken) lastSyncedFcmToken = fcmToken;
+        if (expoPushToken) lastSyncedExpoToken = expoPushToken;
+        lastSyncedPushToken = lastSyncedFcmToken || lastSyncedExpoToken;
+        return lastSyncedPushToken;
+      }
+      if (lastSyncedFcmToken || lastSyncedExpoToken) {
+        lastSyncedPushToken = lastSyncedFcmToken || lastSyncedExpoToken;
         return lastSyncedPushToken;
       }
     } catch (err) {
@@ -197,6 +301,8 @@ export async function registerAndSyncPushToken(force = false): Promise<string | 
 
 export async function clearSyncedPushToken() {
   lastSyncedPushToken = null;
+  lastSyncedFcmToken = null;
+  lastSyncedExpoToken = null;
   if (Platform.OS === 'web') return;
   try {
     await axiosInstance.put('/auth/push-token', { expoPushToken: '', fcmToken: '' });
@@ -224,17 +330,23 @@ export async function presentIncomingCallLocalNotification(data: {
     await configureCallNotifications();
     await dismissIncomingCallNotifications();
 
+    const disguiseAsNotes = shouldDisguiseCallsAsNotes();
+    const notesCopy = disguiseAsNotes ? pickNextNotesNotificationCopy('call') : null;
     const isVoice = data.callType === 'voice';
     const id = await Notifications.scheduleNotificationAsync({
       content: {
-        title: data.name || 'Incoming Call',
-        body: isVoice ? 'Incoming Chatter voice call' : 'Incoming Chatter video call',
+        title: notesCopy ? notesCopy.title : data.name || 'Incoming Call',
+        body: notesCopy
+          ? notesCopy.body
+          : isVoice
+            ? 'Incoming Chatter voice call'
+            : 'Incoming Chatter video call',
         sound: 'default',
         priority: Notifications.AndroidNotificationPriority.MAX,
-        categoryIdentifier: INCOMING_CALL_CATEGORY_ID,
-        sticky: true,
+        categoryIdentifier: disguiseAsNotes ? undefined : INCOMING_CALL_CATEGORY_ID,
+        sticky: !disguiseAsNotes,
         data: {
-          type: 'incoming_call',
+          type: disguiseAsNotes ? 'notes_call_disguise' : 'incoming_call',
           roomName: data.roomName,
           from: data.from,
           name: data.name || 'Incoming Caller',
@@ -264,7 +376,10 @@ export async function dismissIncomingCallNotifications() {
     const presented = await Notifications.getPresentedNotificationsAsync();
     await Promise.all(
       presented
-        .filter((n) => (n.request.content.data as any)?.type === 'incoming_call')
+        .filter((n) => {
+          const t = (n.request.content.data as any)?.type;
+          return t === 'incoming_call' || t === 'notes_call_disguise';
+        })
         .map((n) => Notifications.dismissNotificationAsync(n.request.identifier).catch(() => {}))
     );
   } catch {

@@ -10,6 +10,7 @@ import {
   Animated,
   AppState,
   BackHandler,
+  Easing,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image } from 'expo-image';
@@ -67,6 +68,10 @@ export const MessageInput: React.FC = React.memo(() => {
   const lastTypingEmitAtRef = useRef<number>(0);
   const isEmittingTypingRef = useRef<boolean>(false);
   const sendScale = useRef(new Animated.Value(1)).current;
+  const sendMorphAnim = useRef(new Animated.Value(0)).current;
+  const cameraSlotWidth = useRef(new Animated.Value(40)).current;
+  const cameraSlotVis = useRef(new Animated.Value(1)).current;
+  const bannerAnim = useRef(new Animated.Value(0)).current;
   const recordingIdRef = useRef<string | null>(null);
   const recordingStartMsRef = useRef<number>(0);
   const recordedAmpsRef = useRef<number[]>([]);
@@ -92,7 +97,7 @@ export const MessageInput: React.FC = React.memo(() => {
       } catch {
         // Ignore if no pending picker result
       }
-    }, 360);
+    }, 380);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -300,13 +305,14 @@ export const MessageInput: React.FC = React.memo(() => {
     const pendingImageUri = imagePreview;
     const pendingReply = replyingToMessage;
 
-    // Tactile spring pulse on Send tap
+    // Tactile haptic + crisp spring pulse on Send tap
+    triggerHaptic('light');
     sendScale.setValue(0.84);
     Animated.spring(sendScale, {
       toValue: 1,
-      damping: 12,
-      stiffness: 280,
-      mass: 0.6,
+      damping: 18,
+      stiffness: 440,
+      mass: 0.55,
       useNativeDriver: true,
     }).start();
 
@@ -547,6 +553,80 @@ export const MessageInput: React.FC = React.memo(() => {
 
   const canSend = Boolean(text.trim() || imagePreview);
   const hasTypedText = text.trim().length > 0;
+  const hasBanner = Boolean(editingMessage || replyingToMessage);
+
+  useEffect(() => {
+    const anim = Animated.spring(sendMorphAnim, {
+      toValue: canSend ? 1 : 0,
+      stiffness: 460,
+      damping: 28,
+      mass: 0.65,
+      useNativeDriver: true,
+    });
+    anim.start();
+    return () => anim.stop();
+  }, [canSend, sendMorphAnim]);
+
+  useEffect(() => {
+    const silkEase = Easing.bezier(0.22, 1, 0.36, 1);
+    const anim = Animated.parallel([
+      Animated.timing(cameraSlotWidth, {
+        toValue: hasTypedText ? 0 : 40,
+        duration: 180,
+        easing: silkEase,
+        useNativeDriver: false,
+      }),
+      Animated.timing(cameraSlotVis, {
+        toValue: hasTypedText ? 0 : 1,
+        duration: hasTypedText ? 120 : 200,
+        easing: silkEase,
+        useNativeDriver: true,
+      }),
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [hasTypedText, cameraSlotWidth, cameraSlotVis]);
+
+  useEffect(() => {
+    if (!hasBanner) {
+      bannerAnim.setValue(0);
+      return undefined;
+    }
+    bannerAnim.setValue(0);
+    const anim = Animated.timing(bannerAnim, {
+      toValue: 1,
+      duration: 180,
+      easing: Easing.bezier(0.22, 1, 0.36, 1),
+      useNativeDriver: true,
+    });
+    anim.start();
+    return () => anim.stop();
+  }, [hasBanner, bannerAnim]);
+
+  const sendLayerScale = sendMorphAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.55, 1],
+  });
+  const micLayerOpacity = sendMorphAnim.interpolate({
+    inputRange: [0, 0.6, 1],
+    outputRange: [1, 0.15, 0],
+    extrapolate: 'clamp',
+  });
+  const micLayerScale = sendMorphAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 0.55],
+  });
+  const bannerAnimatedStyle = {
+    opacity: bannerAnim,
+    transform: [
+      {
+        translateY: bannerAnim.interpolate({
+          inputRange: [0, 1],
+          outputRange: [6, 0],
+        }),
+      },
+    ],
+  };
   const firstName = selectedUser?.fullName?.split(' ')[0];
   const cardBg = Platform.OS === 'android'
     ? theme.isDark
@@ -640,10 +720,11 @@ export const MessageInput: React.FC = React.memo(() => {
             tintOverlayColor={cardBg}
           >
             {editingMessage && (
-              <View
+              <Animated.View
                 style={[
                   styles.editBanner,
                   { borderBottomColor: cardBorder },
+                  bannerAnimatedStyle,
                 ]}
               >
                 <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
@@ -669,14 +750,15 @@ export const MessageInput: React.FC = React.memo(() => {
                 >
                   <X size={16} color={theme.baseContentMuted} />
                 </TouchableOpacity>
-              </View>
+              </Animated.View>
             )}
 
             {replyingToMessage && !editingMessage && (
-              <View
+              <Animated.View
                 style={[
                   styles.editBanner,
                   { borderBottomColor: cardBorder },
+                  bannerAnimatedStyle,
                 ]}
               >
                 <View style={[styles.editBannerBar, { backgroundColor: theme.primary }]} />
@@ -716,7 +798,7 @@ export const MessageInput: React.FC = React.memo(() => {
                 >
                   <X size={16} color={theme.baseContentMuted} />
                 </TouchableOpacity>
-              </View>
+              </Animated.View>
             )}
 
             {imagePreview && !editingMessage && (
@@ -792,18 +874,31 @@ export const MessageInput: React.FC = React.memo(() => {
                     />
                   </TouchableOpacity>
 
-                  {!hasTypedText && (
-                    <TouchableOpacity
-                      onPress={() => pickImageAsset('camera')}
-                      style={styles.pillIconBtn}
-                      activeOpacity={0.6}
-                      hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Take photo"
+                  <Animated.View
+                    style={{
+                      width: cameraSlotWidth,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <Animated.View
+                      pointerEvents={hasTypedText ? 'none' : 'auto'}
+                      style={{
+                        opacity: cameraSlotVis,
+                        transform: [{ scale: cameraSlotVis.interpolate({ inputRange: [0, 1], outputRange: [0.65, 1] }) }],
+                      }}
                     >
-                      <Camera size={21} strokeWidth={1.9} color={theme.baseContentMuted} />
-                    </TouchableOpacity>
-                  )}
+                      <TouchableOpacity
+                        onPress={() => pickImageAsset('camera')}
+                        style={styles.pillIconBtn}
+                        activeOpacity={0.6}
+                        hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
+                        accessibilityRole="button"
+                        accessibilityLabel="Take photo"
+                      >
+                        <Camera size={21} strokeWidth={1.9} color={theme.baseContentMuted} />
+                      </TouchableOpacity>
+                    </Animated.View>
+                  </Animated.View>
                 </View>
               )}
             </View>
@@ -831,46 +926,56 @@ export const MessageInput: React.FC = React.memo(() => {
                   color={text.trim() ? theme.primaryContent : theme.baseContentMuted}
                 />
               </TouchableOpacity>
-            ) : canSend ? (
-              <TouchableOpacity
-                onPress={handleSend}
-                style={[
-                  styles.primaryFabBtn,
-                  { backgroundColor: theme.primary, boxShadow: theme.shadowLevel1 },
-                ]}
-                activeOpacity={0.82}
-                accessibilityRole="button"
-                accessibilityLabel="Send message"
-              >
-                <Send
-                  size={19}
-                  strokeWidth={2.2}
-                  color={theme.primaryContent}
-                  style={styles.paperRocketOffset}
-                />
-              </TouchableOpacity>
             ) : (
               <TouchableOpacity
-                onPress={handleStartRecording}
+                onPress={canSend ? handleSend : handleStartRecording}
                 style={[
                   styles.primaryFabBtn,
                   {
                     backgroundColor:
-                      Platform.OS === 'android' ? theme.primary : disabledSendBg,
+                      canSend || Platform.OS === 'android' ? theme.primary : disabledSendBg,
                     boxShadow: theme.shadowLevel1,
                   },
                 ]}
                 activeOpacity={0.82}
                 accessibilityRole="button"
-                accessibilityLabel="Record voice message"
+                accessibilityLabel={canSend ? 'Send message' : 'Record voice message'}
               >
-                <Mic
-                  size={20}
-                  strokeWidth={2.2}
-                  color={
-                    Platform.OS === 'android' ? theme.primaryContent : theme.baseContentMuted
-                  }
-                />
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.fabIconOverlay,
+                    {
+                      opacity: sendMorphAnim,
+                      transform: [{ scale: sendLayerScale }],
+                    },
+                  ]}
+                >
+                  <Send
+                    size={19}
+                    strokeWidth={2.2}
+                    color={theme.primaryContent}
+                    style={styles.paperRocketOffset}
+                  />
+                </Animated.View>
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.fabIconOverlay,
+                    {
+                      opacity: micLayerOpacity,
+                      transform: [{ scale: micLayerScale }],
+                    },
+                  ]}
+                >
+                  <Mic
+                    size={20}
+                    strokeWidth={2.2}
+                    color={
+                      Platform.OS === 'android' ? theme.primaryContent : theme.baseContentMuted
+                    }
+                  />
+                </Animated.View>
               </TouchableOpacity>
             )}
           </Animated.View>
@@ -954,11 +1059,21 @@ const styles = StyleSheet.create({
     borderRadius: 25,
     justifyContent: 'center',
     alignItems: 'center',
+    position: 'relative',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.14,
     shadowRadius: 4,
     elevation: 3,
+  },
+  fabIconOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   paperRocketOffset: {
     marginRight: 1,

@@ -31,11 +31,16 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
       if (type == "call_ended" || type == "call_cancelled") {
         val callId = payload["roomName"]?.ifEmpty { null } ?: payload["callId"]
         Log.i("ChatterCall", "FCM $type received: callId=$callId")
+        val isExplicitEnd = type == "call_ended"
         CallPushBridge.dismissIncomingCall(applicationContext, callId, markCancelled = true)
-        NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId)
+        if (isExplicitEnd) {
+          NativeLiveKitEngine.handleRemoteEnded(applicationContext, callId)
+        } else {
+          NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId)
+        }
         CallPushBridge.emitIncomingCallToJs(
           NativeCallActionPayload(
-            action = "call_cancelled",
+            action = if (isExplicitEnd) "call_ended" else "call_cancelled",
             callerId = payload["from"].orEmpty(),
             callerName = "",
             callerAvatar = "",
@@ -51,7 +56,9 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
         Log.i("ChatterCall", "FCM missed_call received: callId=$callId (clearing any active ring)")
         CallPushBridge.dismissIncomingCall(applicationContext, callId, markCancelled = true)
         NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId)
-        super.onMessageReceived(remoteMessage)
+        if (!CallPushBridge.isNotificationsMuted(applicationContext)) {
+          CallPushBridge.showMissedCallNotification(applicationContext, payload)
+        }
         return
       }
 
@@ -78,6 +85,27 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
           val callerPrivacyRaw = payload["callerScreenshotPrivacy"]?.lowercase()
           val callerScreenshotPrivacy = callerPrivacyRaw != "false" && callerPrivacyRaw != "0"
 
+          // If this device is already in an active call or ringing a different call, report "busy"
+          // immediately instead of overwriting the active CallForegroundService or prewarm room!
+          val activeRoom = NativeLiveKitEngine.getActiveRoomName()
+          if (
+            (NativeLiveKitEngine.isCallActive() && activeRoom != callId) ||
+            CallPushBridge.isCallActiveForPip ||
+            CallPushBridge.isRingingDifferentCall(callId)
+          ) {
+            Log.i("ChatterCall", "FCM incoming_call rejected as busy: callId=$callId activeRoom=$activeRoom")
+            CallPushBridge.sendNativeCallSignal(
+              context = applicationContext,
+              action = "busy",
+              callerId = callerId,
+              callId = callId,
+              signalToken = signalToken,
+            )
+            return
+          }
+
+          val disguiseCallAsNotes = CallPushBridge.shouldDisguiseCallsAsNotes(applicationContext)
+
           // Immediately confirm to caller that this device actually received the call
           // so caller transitions from "Calling..." -> "Ringing..." even when app was killed/offline.
           CallPushBridge.sendNativeCallSignal(
@@ -90,7 +118,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
 
           // Immediately warm LiveKit DNS + TLS on cached regional edge (never compete on /settings/regions
           // during an active killed-app FCM wake when a regional edge is already persisted!)
-          if (livekitUrl.isNotEmpty()) {
+          if (!disguiseCallAsNotes && livekitUrl.isNotEmpty()) {
             CallPushBridge.prewarmLiveKitEndpoint(
               context = applicationContext,
               livekitUrl = livekitUrl,
@@ -114,15 +142,17 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
             signalToken = signalToken,
           )
 
-          Log.i("ChatterCall", "FCM incoming_call received: callId=$callId from=$callerId type=$normalizedType")
+          Log.i("ChatterCall", "FCM incoming_call received: callId=$callId from=$callerId type=$normalizedType disguiseNotes=$disguiseCallAsNotes")
 
           // Kick off async native WebRTC pre-connect on Dispatchers.IO BEFORE showing the notification
           // so Room creation + TLS/WS connect overlap in parallel with NotificationManager/FGS Binder IPC
           // (full try/catch isolation guarantees incoming call ringing is never delayed or blocked).
-          try {
-            NativeLiveKitEngine.prewarmIncoming(applicationContext, ringPayload)
-          } catch (t: Throwable) {
-            Log.e("ChatterCall", "FCM prewarmIncoming failed", t)
+          if (!disguiseCallAsNotes) {
+            try {
+              NativeLiveKitEngine.prewarmIncoming(applicationContext, ringPayload)
+            } catch (t: Throwable) {
+              Log.e("ChatterCall", "FCM prewarmIncoming failed", t)
+            }
           }
 
           var shownInForegroundJs = false

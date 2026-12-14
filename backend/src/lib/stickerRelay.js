@@ -221,7 +221,8 @@ export async function relayOrQueueSticker({
   );
 
   // Low-latency WhatsApp relay: push immediately in RAM (~15-25ms) to online peers IN PARALLEL
-  // with MongoDB persist, while still awaiting DB commit before ACKing the sender!
+  // with durable MongoDB upsert. When recipient is online, ACK sender right away instead of
+  // blocking on a multi-hundred-KB MongoDB commit; when offline, await DB commit before ACK.
   const alreadySentRecently = isRecentStickerId(cleanId);
   rememberStickerId(cleanId);
 
@@ -238,36 +239,50 @@ export async function relayOrQueueSticker({
     }
   }
 
-  const upsertRes = await upsertPromise;
-  const insertedNow = Boolean(upsertRes.upsertedCount > 0);
-  let hydratedMissingBytes = false;
-  if (!insertedNow && hasBase64) {
-    // Support peer `requestSticker` retry hydrating bytes for a hash-only row
-    const hydrateRes = await PendingSticker.updateOne(
-      { messageId: cleanId, dataBase64: null },
-      { $set: { dataBase64 } }
-    );
-    hydratedMissingBytes = Boolean(hydrateRes.modifiedCount > 0);
-    if (hydratedMissingBytes && !emittedOptimistically && isTargetOnline && io) {
-      io.to(toId).emit("newSticker", wireSticker);
-    }
-  }
+  // Always finalize DB persist & clean up if recipient already ACKed before upsert completed
+  const finalizeDbPromise = upsertPromise
+    .then(async (upsertRes) => {
+      const insertedNow = Boolean(upsertRes.upsertedCount > 0);
+      let hydratedMissingBytes = false;
+      if (!insertedNow && hasBase64) {
+        const hydrateRes = await PendingSticker.updateOne(
+          { messageId: cleanId, dataBase64: null },
+          { $set: { dataBase64 } }
+        );
+        hydratedMissingBytes = Boolean(hydrateRes.modifiedCount > 0);
+        if (hydratedMissingBytes && !emittedOptimistically && isTargetOnline && io) {
+          io.to(toId).emit("newSticker", wireSticker);
+        }
+      }
+      if (recentlyAckedStickerIds.has(cleanId)) {
+        PendingSticker.deleteOne({ messageId: cleanId }).catch(() => {});
+      }
+      return { insertedNow, hydratedMissingBytes };
+    })
+    .catch(() => ({ insertedNow: false, hydratedMissingBytes: false }));
 
-  // If ultra-fast recipient ACKed `stickerDelivered` BEFORE the parallel upsert finished, clean up immediately!
-  if (recentlyAckedStickerIds.has(cleanId)) {
-    PendingSticker.deleteOne({ messageId: cleanId }).catch(() => {});
+  if (!isTargetOnline || !io || alreadySentRecently) {
+    const { insertedNow, hydratedMissingBytes } = await finalizeDbPromise;
+    const isDuplicate = !insertedNow && !hydratedMissingBytes && alreadySentRecently;
+    return {
+      status: 200,
+      ok: true,
+      delivered: false,
+      serverQueued: true,
+      deduplicated: isDuplicate,
+      offline: !isTargetOnline,
+      messageId: cleanId,
+      ...(expiresIso ? { expiresAt: expiresIso } : {}),
+    };
   }
-
-  const isDuplicate = !insertedNow && !hydratedMissingBytes && alreadySentRecently;
 
   return {
     status: 200,
     ok: true,
-    // Never lie with delivered:true before recipient confirms local save via `stickerDelivered`
     delivered: false,
     serverQueued: true,
-    deduplicated: isDuplicate,
-    offline: !isTargetOnline,
+    deduplicated: false,
+    offline: false,
     messageId: cleanId,
     ...(expiresIso ? { expiresAt: expiresIso } : {}),
   };

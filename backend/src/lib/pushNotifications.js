@@ -358,9 +358,11 @@ export async function sendCallCancelledPush({
   fcmToken = "",
   callerId,
   roomName,
+  type = "call_cancelled",
+  onInvalidToken = null,
 }) {
   const data = {
-    type: "call_cancelled",
+    type: type === "call_ended" ? "call_ended" : "call_cancelled",
     roomName,
     from: callerId,
     sentAt: String(Date.now()),
@@ -372,6 +374,7 @@ export async function sendCallCancelledPush({
       data,
       priority: "HIGH",
       ttlSeconds: 30,
+      onInvalidToken,
     });
     if (sentDirect) return true;
   }
@@ -409,6 +412,7 @@ export async function sendMissedCallPush({
     roomName,
     from: callerId,
     senderId: callerId,
+    callerName: callerName || "Missed Call",
     callType: callType || "video",
   };
 
@@ -416,10 +420,8 @@ export async function sendMissedCallPush({
     const sentDirect = await postDirectFcm({
       fcmToken,
       data,
-      priority: "NORMAL",
+      priority: "HIGH",
       ttlSeconds: 86400,
-      notification: { title, body },
-      channelId: "missed_calls",
     });
     if (sentDirect) return true;
   }

@@ -77,23 +77,34 @@ function formatDuration(seconds: number) {
 
 const VIDEO_PIP_W = 122;
 const VIDEO_PIP_H = 178;
+const VIDEO_PIP_LARGE_W = 184;
+const VIDEO_PIP_LARGE_H = 262;
 const VOICE_PIP_W = 176;
 const VOICE_PIP_H = 68;
 const PIP_EDGE = 14;
 
-const CORNER_PIP_W = 108;
-const CORNER_PIP_H = 156;
-const CORNER_EDGE = 16;
-const CORNER_TOP_Y = 112;
+const CORNER_PIP_W = 88;
+const CORNER_PIP_H = 124;
+const CORNER_PIP_LARGE_W = 136;
+const CORNER_PIP_LARGE_H = 192;
+const CORNER_EDGE = 14;
+const CORNER_TOP_Y = 44;
 
 type CornerAnchor = 'tl' | 'tr' | 'bl' | 'br';
 
-function getCornerCoords(anchor: CornerAnchor, controlsShown: boolean, win: ScaledSize) {
+function getCornerCoords(
+  anchor: CornerAnchor,
+  controlsShown: boolean,
+  win: ScaledSize,
+  enlarged = false
+) {
+  const w = enlarged ? CORNER_PIP_LARGE_W : CORNER_PIP_W;
+  const h = enlarged ? CORNER_PIP_LARGE_H : CORNER_PIP_H;
   const leftX = CORNER_EDGE;
-  const rightX = Math.max(CORNER_EDGE, win.width - CORNER_PIP_W - CORNER_EDGE);
+  const rightX = Math.max(CORNER_EDGE, win.width - w - CORNER_EDGE);
   const topY = CORNER_TOP_Y;
-  const bottomMargin = controlsShown ? 132 : 34;
-  const bottomY = Math.max(topY, win.height - CORNER_PIP_H - bottomMargin);
+  const bottomMargin = controlsShown ? 104 : 18;
+  const bottomY = Math.max(topY, win.height - h - bottomMargin);
 
   switch (anchor) {
     case 'tl':
@@ -174,6 +185,7 @@ export const ActiveCallView = () => {
     callConnectedAtMs,
     facingMode,
     targetUser,
+    caller,
     callerName,
     callerAvatar,
     remoteHasVideo,
@@ -209,14 +221,75 @@ export const ActiveCallView = () => {
   const controlsOpacity = useRef(new Animated.Value(1)).current;
 
   const isVoice = callType === 'voice';
-  const pipWidth = isVoice ? VOICE_PIP_W : VIDEO_PIP_W;
-  const pipHeight = isVoice ? VOICE_PIP_H : VIDEO_PIP_H;
+  const [isPipEnlarged, setIsPipEnlarged] = useState(false);
+  const isPipEnlargedRef = useRef(false);
+  const pipShrinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Draggable in-app floating PiP position
+  const [isCornerEnlarged, setIsCornerEnlarged] = useState(false);
+  const isCornerEnlargedRef = useRef(false);
+  const cornerShrinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const setPipEnlargedState = React.useCallback((enlarged: boolean) => {
+    if (pipShrinkTimerRef.current) {
+      clearTimeout(pipShrinkTimerRef.current);
+      pipShrinkTimerRef.current = null;
+    }
+    isPipEnlargedRef.current = enlarged;
+    setIsPipEnlarged(enlarged);
+    if (enlarged) {
+      pipShrinkTimerRef.current = setTimeout(() => {
+        isPipEnlargedRef.current = false;
+        setIsPipEnlarged(false);
+        pipShrinkTimerRef.current = null;
+      }, 5000);
+    }
+  }, []);
+
+  const setCornerEnlargedState = React.useCallback((enlarged: boolean) => {
+    if (cornerShrinkTimerRef.current) {
+      clearTimeout(cornerShrinkTimerRef.current);
+      cornerShrinkTimerRef.current = null;
+    }
+    isCornerEnlargedRef.current = enlarged;
+    setIsCornerEnlarged(enlarged);
+    if (enlarged) {
+      cornerShrinkTimerRef.current = setTimeout(() => {
+        isCornerEnlargedRef.current = false;
+        setIsCornerEnlarged(false);
+        cornerShrinkTimerRef.current = null;
+      }, 5000);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pipShrinkTimerRef.current) clearTimeout(pipShrinkTimerRef.current);
+      if (cornerShrinkTimerRef.current) clearTimeout(cornerShrinkTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isMinimized) {
+      setPipEnlargedState(false);
+    } else {
+      setCornerEnlargedState(false);
+    }
+  }, [isMinimized, setPipEnlargedState, setCornerEnlargedState]);
+
+  const pipWidth = isVoice ? VOICE_PIP_W : isPipEnlarged ? VIDEO_PIP_LARGE_W : VIDEO_PIP_W;
+  const pipHeight = isVoice ? VOICE_PIP_H : isPipEnlarged ? VIDEO_PIP_LARGE_H : VIDEO_PIP_H;
+  const pipAnimW = useRef(new Animated.Value(pipWidth)).current;
+  const pipAnimH = useRef(new Animated.Value(pipHeight)).current;
+  const cornerAnimW = useRef(new Animated.Value(CORNER_PIP_W)).current;
+  const cornerAnimH = useRef(new Animated.Value(CORNER_PIP_H)).current;
+
+  // Draggable in-app floating PiP position (remember exact side & Y the user moved it to!)
   const initialX = Math.max(PIP_EDGE, windowSize.width - pipWidth - PIP_EDGE);
   const initialY = 86;
   const pan = useRef(new Animated.ValueXY({ x: initialX, y: initialY })).current;
   const currentPosRef = useRef({ x: initialX, y: initialY });
+  const pipSnapLeftRef = useRef(false);
+  const pipSavedYRef = useRef(initialY);
 
   // Draggable 4-corner self/remote preview card inside fullscreen video calls
   const cornerAnchorRef = useRef<CornerAnchor>('br');
@@ -241,11 +314,30 @@ export const ActiveCallView = () => {
   useEffect(() => {
     const maxX = Math.max(PIP_EDGE, windowSize.width - pipWidth - PIP_EDGE);
     const maxY = Math.max(54, windowSize.height - pipHeight - 96);
-    const clampedX = currentPosRef.current.x < windowSize.width / 2 ? PIP_EDGE : maxX;
-    const clampedY = Math.max(54, Math.min(maxY, currentPosRef.current.y));
-    currentPosRef.current = { x: clampedX, y: clampedY };
-    pan.setValue({ x: clampedX, y: clampedY });
-  }, [pipWidth, pipHeight, windowSize.width, windowSize.height, isMinimized, pan]);
+    const targetX = pipSnapLeftRef.current ? PIP_EDGE : maxX;
+    const targetY = Math.max(54, Math.min(maxY, pipSavedYRef.current));
+    currentPosRef.current = { x: targetX, y: targetY };
+    Animated.parallel([
+      Animated.spring(pipAnimW, {
+        toValue: pipWidth,
+        useNativeDriver: false,
+        friction: 8,
+        tension: 80,
+      }),
+      Animated.spring(pipAnimH, {
+        toValue: pipHeight,
+        useNativeDriver: false,
+        friction: 8,
+        tension: 80,
+      }),
+      Animated.spring(pan, {
+        toValue: { x: targetX, y: targetY },
+        useNativeDriver: false,
+        friction: 8,
+        tension: 80,
+      }),
+    ]).start();
+  }, [pipWidth, pipHeight, windowSize.width, windowSize.height, isMinimized, pan, pipAnimW, pipAnimH]);
 
   const panResponder = useMemo(
     () =>
@@ -267,23 +359,40 @@ export const ActiveCallView = () => {
 
           const moved = Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6;
           if (!moved) {
-            setMinimized(false);
+            if (!isPipEnlargedRef.current) {
+              setPipEnlargedState(true);
+            } else {
+              setPipEnlargedState(false);
+              setMinimized(false);
+            }
             return;
           }
 
           const win = Dimensions.get('window');
           const latestCallType = useCallStore.getState().callType;
-          const w = latestCallType === 'voice' ? VOICE_PIP_W : VIDEO_PIP_W;
-          const h = latestCallType === 'voice' ? VOICE_PIP_H : VIDEO_PIP_H;
+          const w =
+            latestCallType === 'voice'
+              ? VOICE_PIP_W
+              : isPipEnlargedRef.current
+              ? VIDEO_PIP_LARGE_W
+              : VIDEO_PIP_W;
+          const h =
+            latestCallType === 'voice'
+              ? VOICE_PIP_H
+              : isPipEnlargedRef.current
+              ? VIDEO_PIP_LARGE_H
+              : VIDEO_PIP_H;
 
           const rawX = currentPosRef.current.x + gesture.dx;
           const rawY = currentPosRef.current.y + gesture.dy;
 
           const snapLeft = rawX + w / 2 < win.width / 2;
+          pipSnapLeftRef.current = snapLeft;
           const targetX = snapLeft ? PIP_EDGE : Math.max(PIP_EDGE, win.width - w - PIP_EDGE);
           const minY = 52;
           const maxY = Math.max(minY, win.height - h - 96);
           const targetY = Math.max(minY, Math.min(maxY, rawY));
+          pipSavedYRef.current = targetY;
 
           currentPosRef.current = { x: targetX, y: targetY };
           Animated.spring(pan, {
@@ -319,20 +428,32 @@ export const ActiveCallView = () => {
 
           const moved = Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6;
           if (!moved) {
-            toggleSwap();
+            if (!isCornerEnlargedRef.current) {
+              setCornerEnlargedState(true);
+            } else {
+              toggleSwap();
+              setCornerEnlargedState(true);
+            }
             return;
           }
 
           const win = Dimensions.get('window');
+          const cw = isCornerEnlargedRef.current ? CORNER_PIP_LARGE_W : CORNER_PIP_W;
+          const ch = isCornerEnlargedRef.current ? CORNER_PIP_LARGE_H : CORNER_PIP_H;
           const rawX = cornerPosRef.current.x + gesture.dx;
           const rawY = cornerPosRef.current.y + gesture.dy;
 
-          const isLeft = rawX + CORNER_PIP_W / 2 < win.width / 2;
-          const isTop = rawY + CORNER_PIP_H / 2 < win.height / 2;
+          const isLeft = rawX + cw / 2 < win.width / 2;
+          const isTop = rawY + ch / 2 < win.height / 2;
           const nextAnchor: CornerAnchor = isTop ? (isLeft ? 'tl' : 'tr') : isLeft ? 'bl' : 'br';
 
           cornerAnchorRef.current = nextAnchor;
-          const target = getCornerCoords(nextAnchor, showControlsRef.current, win);
+          const target = getCornerCoords(
+            nextAnchor,
+            showControlsRef.current,
+            win,
+            isCornerEnlargedRef.current
+          );
           cornerPosRef.current = target;
           Animated.spring(cornerPan, {
             toValue: target,
@@ -340,6 +461,9 @@ export const ActiveCallView = () => {
             friction: 7,
             tension: 75,
           }).start();
+          if (isCornerEnlargedRef.current) {
+            setCornerEnlargedState(true);
+          }
         },
         onPanResponderTerminate: () => {
           cornerDraggingRef.current = false;
@@ -347,7 +471,8 @@ export const ActiveCallView = () => {
           const target = getCornerCoords(
             cornerAnchorRef.current,
             showControlsRef.current,
-            Dimensions.get('window')
+            Dimensions.get('window'),
+            isCornerEnlargedRef.current
           );
           cornerPosRef.current = target;
           Animated.spring(cornerPan, {
@@ -358,7 +483,7 @@ export const ActiveCallView = () => {
           }).start();
         },
       }),
-    [cornerPan, toggleSwap]
+    [cornerPan, toggleSwap, setCornerEnlargedState]
   );
 
   // Forward AppState, screen lock/off, and System PiP transitions to singleton CallEngine
@@ -487,15 +612,36 @@ export const ActiveCallView = () => {
 
   useEffect(() => {
     if (!callActive || cornerDraggingRef.current) return;
-    const target = getCornerCoords(cornerAnchorRef.current, previewShowControls, windowSize);
+    const targetW = isCornerEnlarged ? CORNER_PIP_LARGE_W : CORNER_PIP_W;
+    const targetH = isCornerEnlarged ? CORNER_PIP_LARGE_H : CORNER_PIP_H;
+    const target = getCornerCoords(
+      cornerAnchorRef.current,
+      previewShowControls,
+      windowSize,
+      isCornerEnlarged
+    );
     cornerPosRef.current = target;
-    Animated.spring(cornerPan, {
-      toValue: target,
-      useNativeDriver: false,
-      friction: 8,
-      tension: 80,
-    }).start();
-  }, [callActive, previewShowControls, windowSize, cornerPan]);
+    Animated.parallel([
+      Animated.spring(cornerAnimW, {
+        toValue: targetW,
+        useNativeDriver: false,
+        friction: 8,
+        tension: 80,
+      }),
+      Animated.spring(cornerAnimH, {
+        toValue: targetH,
+        useNativeDriver: false,
+        friction: 8,
+        tension: 80,
+      }),
+      Animated.spring(cornerPan, {
+        toValue: target,
+        useNativeDriver: false,
+        friction: 8,
+        tension: 80,
+      }),
+    ]).start();
+  }, [callActive, previewShowControls, windowSize, cornerPan, cornerAnimW, cornerAnimH, isCornerEnlarged]);
 
   // Only render visible UI when callActive is true (pre-warming happens headlessly in Room ref!)
   if (!callActive) return null;
@@ -558,12 +704,17 @@ export const ActiveCallView = () => {
     ? 'Calling...'
     : 'Connecting...';
 
+  // Audio calls use the Return pill in the chat header & chat list instead of a floating PiP card
+  if (isVoice && isInAppMinimized) {
+    return null;
+  }
+
   const containerStyle = isInAppMinimized
     ? [
         styles.minimizedContainer,
         {
-          width: pipWidth,
-          height: pipHeight,
+          width: pipAnimW,
+          height: pipAnimH,
           borderRadius: isVoice ? 34 : 18,
           transform: pan.getTranslateTransform(),
         },
@@ -574,12 +725,20 @@ export const ActiveCallView = () => {
       ];
 
   return (
+    <>
+      {isInAppMinimized && isPipEnlarged && (
+        <Pressable
+          style={styles.pipOutsideBackdrop}
+          onPress={() => setPipEnlargedState(false)}
+        />
+      )}
     <Animated.View style={containerStyle} pointerEvents="box-none">
       {!isInAppMinimized && !isSystemPip && <StatusBar style="light" />}
 
       {/* Layer 0: Full-Screen Profile Image Backdrop (shown on audio calls & before video starts) */}
       {!isInAppMinimized && !isSystemPip && (
         <CallFullScreenBackdrop
+          peerId={targetUser?._id || caller}
           avatarUri={participantAvatar}
           name={participantName}
           subtitle={topSubtitle}
@@ -633,6 +792,10 @@ export const ActiveCallView = () => {
           ]}
           disabled={isInAppMinimized || isSystemPip}
           onPress={() => {
+            if (isCornerEnlargedRef.current) {
+              setCornerEnlargedState(false);
+              return;
+            }
             if (!isVoice && hasLiveRemoteVideo) {
               setControlsVisible(!controlsVisible);
             }
@@ -682,7 +845,11 @@ export const ActiveCallView = () => {
         <Animated.View
           style={[
             styles.cornerPreviewCard,
-            { transform: cornerPan.getTranslateTransform() },
+            {
+              width: cornerAnimW,
+              height: cornerAnimH,
+              transform: cornerPan.getTranslateTransform(),
+            },
           ]}
           {...cornerPanResponder.panHandlers}
         >
@@ -746,10 +913,27 @@ export const ActiveCallView = () => {
                   <Avatar uri={participantAvatar} size={52} />
                 </View>
               )}
-              <View style={styles.videoPipTopRow}>
-                <View style={styles.miniExpandPill}>
-                  <Maximize2 size={12} color="#ffffff" />
+              {hasLiveRemoteVideo && hasLiveLocalVideo && localVideoRef && (
+                <View style={styles.pipNestedSelfWrap} pointerEvents="none">
+                  <RoundedPipVideoView
+                    trackRef={localVideoRef}
+                    cornerRadius={7}
+                    mirror={facingMode === 'user'}
+                    style={styles.videoFill}
+                  />
                 </View>
+              )}
+              <View style={styles.videoPipTopRow}>
+                <TouchableOpacity
+                  onPress={() => {
+                    setPipEnlargedState(false);
+                    setMinimized(false);
+                  }}
+                  style={styles.miniExpandPill}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Maximize2 size={12} color="#ffffff" />
+                </TouchableOpacity>
               </View>
               <View style={styles.videoPipBottomBar}>
                 <Text style={styles.videoPipTimer} numberOfLines={1}>
@@ -872,25 +1056,8 @@ export const ActiveCallView = () => {
                     </SpringPressable>
                     <Text style={styles.gridLabel}>Mute</Text>
                   </View>
-                </View>
 
-                <View style={styles.gridRow}>
-                  {/* 4. Minimize to Chat (In-App Floating PiP) */}
-                  <View style={styles.gridItem}>
-                    <SpringPressable
-                      onPress={() => setMinimized(true)}
-                      scaleTo={0.91}
-                      haptic="light"
-                      accessibilityRole="button"
-                      accessibilityLabel="Minimize to chat"
-                      style={styles.gridCircleBtn}
-                    >
-                      <MessageSquare size={23} color="#ffffff" strokeWidth={2.1} />
-                    </SpringPressable>
-                    <Text style={styles.gridLabel}>Chat</Text>
-                  </View>
-
-                  {/* 5. Center Red End Call */}
+                  {/* 4. Red End Call */}
                   <View style={styles.gridItem}>
                     <SpringPressable
                       onPress={() => leaveCall(true)}
@@ -903,28 +1070,6 @@ export const ActiveCallView = () => {
                       <PhoneOff size={25} color="#ffffff" strokeWidth={2.2} />
                     </SpringPressable>
                     <Text style={styles.gridLabel}>End</Text>
-                  </View>
-
-                  {/* 6. Flip Camera (enabled when camera active) */}
-                  <View style={styles.gridItem}>
-                    <SpringPressable
-                      onPress={switchCamera}
-                      disabled={isCameraOff}
-                      scaleTo={0.91}
-                      haptic="selection"
-                      accessibilityRole="button"
-                      accessibilityLabel="Flip camera"
-                      style={[styles.gridCircleBtn, isCameraOff && styles.gridCircleDisabled]}
-                    >
-                      <SwitchCamera
-                        size={23}
-                        color={isCameraOff ? 'rgba(255,255,255,0.38)' : '#ffffff'}
-                        strokeWidth={2.1}
-                      />
-                    </SpringPressable>
-                    <Text style={[styles.gridLabel, isCameraOff && styles.gridLabelDisabled]}>
-                      Flip
-                    </Text>
                   </View>
                 </View>
               </View>
@@ -992,6 +1137,7 @@ export const ActiveCallView = () => {
         </>
       )}
     </Animated.View>
+    </>
   );
 };
 
@@ -1039,13 +1185,35 @@ const styles = StyleSheet.create({
     left: 0,
     width: CORNER_PIP_W,
     height: CORNER_PIP_H,
-    borderRadius: 18,
+    borderRadius: 16,
     overflow: 'hidden',
     backgroundColor: '#12151C',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.24)',
     zIndex: 20,
     boxShadow: '0 8px 24px rgba(0, 0, 0, 0.42)',
+  },
+  pipOutsideBackdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 998,
+    backgroundColor: 'transparent',
+  },
+  pipNestedSelfWrap: {
+    position: 'absolute',
+    right: 6,
+    bottom: 6,
+    width: '30%',
+    height: '34%',
+    borderRadius: 8,
+    overflow: 'hidden',
+    backgroundColor: '#12151C',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.28)',
+    zIndex: 12,
   },
   videoHoldOverlay: {
     position: 'absolute',
@@ -1238,14 +1406,13 @@ const styles = StyleSheet.create({
   },
   controlsBox: {
     width: '100%',
-    maxWidth: 348,
-    borderRadius: 34,
+    maxWidth: 356,
+    borderRadius: 32,
     backgroundColor: 'rgba(16, 19, 25, 0.72)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.14)',
-    paddingHorizontal: 14,
-    paddingVertical: 20,
-    gap: 18,
+    paddingHorizontal: 12,
+    paddingVertical: 16,
     alignItems: 'center',
     boxShadow: '0 10px 30px rgba(0, 0, 0, 0.42)',
   },
@@ -1256,14 +1423,14 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   gridItem: {
+    flex: 1,
     alignItems: 'center',
-    width: 82,
     gap: 7,
   },
   gridCircleBtn: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
+    width: 54,
+    height: 54,
+    borderRadius: 27,
     backgroundColor: 'rgba(255, 255, 255, 0.16)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.14)',

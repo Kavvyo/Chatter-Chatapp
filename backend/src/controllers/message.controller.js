@@ -22,6 +22,7 @@ import {
     cancelPendingMessageById,
     updatePendingMessageText,
     getPendingMessagesForUser,
+    deleteSingleMessageBySender,
     recordDeletedTombstone,
     runWithMessageIdempotency,
     primePairSeq,
@@ -133,12 +134,22 @@ export const getMessages = async (req, res) => {
                       .lean()
                 : Promise.resolve([]);
 
-        // Strip any empty/default callLog stub left by earlier Mongoose schema defaults so
-        // normal text/image messages never masquerade as call log bubbles on clients.
+        // Strip any empty/default callLog stub left by earlier Mongoose schema defaults and
+        // clear stale fields on soft-deleted messages.
         const sanitizeLeanMessages = (list) => {
             if (!Array.isArray(list)) return [];
             for (const doc of list) {
-                if (doc && doc.callLog && (!doc.callLog.callType || !doc.callLog.status)) {
+                if (!doc) continue;
+                if (doc.isDeleted) {
+                    delete doc.text;
+                    delete doc.image;
+                    delete doc.replyTo;
+                    delete doc.callLog;
+                    delete doc.isEdited;
+                    delete doc.editedAt;
+                    continue;
+                }
+                if (doc.callLog && (!doc.callLog.callType || !doc.callLog.status)) {
                     delete doc.callLog;
                 }
             }
@@ -437,10 +448,10 @@ export const sendMessages = async (req, res) => {
 
                 if (!targetHasForegroundMobile && req.user) {
                     User.findById(receiverId)
-                        .select("expoPushToken fcmToken muteAllNotifications")
+                        .select("expoPushToken fcmToken")
                         .lean()
                         .then((target) => {
-                            if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
+                            if (target?.fcmToken || target?.expoPushToken) {
                                 sendNewMessagePush({
                                     expoPushToken: target.expoPushToken || "",
                                     fcmToken: target.fcmToken || "",
@@ -516,10 +527,10 @@ export const sendStickerHttp = async (req, res) => {
 
         if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && req.user) {
             User.findById(targetId)
-                .select("expoPushToken fcmToken muteAllNotifications")
+                .select("expoPushToken fcmToken")
                 .lean()
                 .then((target) => {
-                    if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
+                    if (target?.fcmToken || target?.expoPushToken) {
                         sendNewMessagePush({
                             expoPushToken: target.expoPushToken || "",
                             fcmToken: target.fcmToken || "",
@@ -528,6 +539,8 @@ export const sendStickerHttp = async (req, res) => {
                             senderAvatar: req.user.profilePic || "",
                             messageId: result.messageId,
                             isSticker: true,
+                            createdAt,
+                            expiresAt: result.expiresAt || "",
                         });
                     }
                 })
@@ -577,10 +590,10 @@ export const sendVoiceHttp = async (req, res) => {
 
         if (result?.ok && !result.deduplicated && !targetHasForegroundMobile && req.user) {
             User.findById(targetId)
-                .select("expoPushToken fcmToken muteAllNotifications")
+                .select("expoPushToken fcmToken")
                 .lean()
                 .then((target) => {
-                    if ((target?.fcmToken || target?.expoPushToken) && !target?.muteAllNotifications) {
+                    if (target?.fcmToken || target?.expoPushToken) {
                         sendVoiceMessagePush({
                             expoPushToken: target.expoPushToken || "",
                             fcmToken: target.fcmToken || "",
@@ -690,7 +703,7 @@ export const deleteVoiceMessageHttp = async (req, res) => {
             peerId,
             io,
         });
-        return res.status(200).json(result);
+        return res.status(result.status || (result.ok ? 200 : 500)).json(result);
     } catch (error) {
         console.log("Error in deleteVoiceMessageHttp:", error.message);
         return res.status(500).json({ ok: false, message: "Internal Server Error" });
@@ -754,78 +767,21 @@ export const editMessage = async (req, res) => {
 export const deleteSingleMessage = async (req, res) => {
     try {
         const myId = req.user._id;
-        const myIdStr = myId.toString();
         const { messageId } = req.params;
         const requestedPeerId = req.query?.peerId || req.body?.peerId || null;
 
-        if (!messageId) {
-            return res.status(400).json({ ok: false, message: "Missing messageId" });
+        const result = await deleteSingleMessageBySender({
+            messageId,
+            actorId: myId,
+            peerId: requestedPeerId,
+            io,
+        });
+
+        if (!result.ok) {
+            return res.status(result.status || 400).json(result);
         }
 
-        const cleanId = messageId.toString();
-        const cancelledDoc = cancelPendingMessageById(cleanId, myIdStr);
-        let peerId = requestedPeerId ? requestedPeerId.toString() : null;
-
-        if (cancelledDoc) {
-            const s = cancelledDoc.senderId?.toString();
-            const r = cancelledDoc.receiverId?.toString();
-            peerId = s === myIdStr ? r : s;
-        }
-
-        if (mongoose.Types.ObjectId.isValid(cleanId)) {
-            const deleted = await Message.findOneAndDelete({
-                _id: cleanId,
-                $or: [{ senderId: myId }, { receiverId: myId }],
-            })
-                .select("senderId receiverId")
-                .lean();
-
-            if (deleted) {
-                const s = deleted.senderId?.toString();
-                const r = deleted.receiverId?.toString();
-                peerId = s === myIdStr ? r : s;
-            }
-        } else {
-            // Local-only sticker or voice message: also clear any uncollected cloud copy
-            const [deletedSticker, deletedVoice] = await Promise.all([
-                PendingSticker.findOneAndDelete({
-                    messageId: cleanId,
-                    $or: [{ from: myId }, { to: myId }],
-                })
-                    .select("from to")
-                    .lean()
-                    .catch(() => null),
-                PendingVoice.findOneAndDelete({
-                    messageId: cleanId,
-                    $or: [{ from: myId }, { to: myId }],
-                })
-                    .select("from to")
-                    .lean()
-                    .catch(() => null),
-            ]);
-            const found = deletedSticker || deletedVoice;
-            if (!peerId && found) {
-                const f = found.from?.toString();
-                const t = found.to?.toString();
-                peerId = f === myIdStr ? t : f;
-            }
-        }
-
-        if (peerId) {
-            recordDeletedTombstone(myIdStr, peerId, cleanId);
-            io.to(peerId).emit("messageDeleted", {
-                messageId: cleanId,
-                peerId: myIdStr,
-                deletedBy: myIdStr,
-            });
-            io.to(myIdStr).emit("messageDeleted", {
-                messageId: cleanId,
-                peerId,
-                deletedBy: myIdStr,
-            });
-        }
-
-        return res.status(200).json({ ok: true, messageId: cleanId, peerId });
+        return res.status(200).json(result);
     } catch (error) {
         console.log("Error in deleteSingleMessage:", error.message);
         return res.status(500).json({ ok: false, message: "Internal Server Error" });
@@ -997,6 +953,20 @@ function toSummaryMessage(doc) {
     const senderId = doc.senderId?.toString();
     const receiverId = doc.receiverId?.toString();
     if (!senderId || !receiverId) return null;
+    if (doc.isDeleted) {
+        return {
+            _id: doc._id?.toString(),
+            senderId,
+            receiverId,
+            ...(typeof doc.seq === "number" && doc.seq > 0 ? { seq: doc.seq } : {}),
+            isDeleted: true,
+            deletedAt: doc.deletedAt ? new Date(doc.deletedAt).toISOString() : null,
+            delivered: Boolean(doc.delivered),
+            read: Boolean(doc.read),
+            expiresAt: doc.expiresAt ? new Date(doc.expiresAt).toISOString() : null,
+            createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
+        };
+    }
     return {
         _id: doc._id?.toString(),
         senderId,

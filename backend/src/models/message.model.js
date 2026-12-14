@@ -60,6 +60,14 @@ const messageSchema = new mongoose.Schema(
             type: Date,
             default: null,
         },
+        isDeleted: {
+            type: Boolean,
+            default: false,
+        },
+        deletedAt: {
+            type: Date,
+            default: null,
+        },
         replyTo: {
             messageId: { type: String, default: null },
             senderId: { type: String, default: null },

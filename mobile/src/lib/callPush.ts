@@ -196,13 +196,76 @@ export function endNativeCall(notifyRemote = true, reason = 'ended'): void {
   }
 }
 
-export function handleNativeRemoteCancelled(roomName?: string | null): void {
+export function handleNativeRemoteCancelled(roomName?: string | null, forceEnded = false): void {
   if (!nativeModule?.handleNativeRemoteCancelled) return;
   try {
-    nativeModule.handleNativeRemoteCancelled(roomName || '');
+    if (forceEnded && nativeModule?.handleNativeRemoteEnded) {
+      nativeModule.handleNativeRemoteEnded(roomName || '');
+    } else {
+      nativeModule.handleNativeRemoteCancelled(roomName || '');
+    }
   } catch {
     // ignore
   }
+}
+
+export function setNativeRemoteCallHold(roomName: string | null | undefined, onHold: boolean): void {
+  if (!nativeModule?.setNativeRemoteCallHold) return;
+  try {
+    nativeModule.setNativeRemoteCallHold(roomName || '', Boolean(onHold));
+  } catch {
+    // ignore
+  }
+}
+
+export function toggleNativeCallMic(): void {
+  if (!nativeModule?.toggleNativeCallMic) return;
+  try {
+    nativeModule.toggleNativeCallMic();
+  } catch {
+    // ignore
+  }
+}
+
+export function reopenNativeCallUi(): boolean {
+  if (!nativeModule?.reopenNativeCallUi) return false;
+  try {
+    nativeModule.reopenNativeCallUi();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function prewarmCallPalettes(entries: Array<{ peerId: string; avatarUrl?: string | null }>): void {
+  if (!nativeModule?.prewarmCallPalettes || !Array.isArray(entries) || entries.length === 0) return;
+  try {
+    const clean = entries
+      .filter((e) => Boolean(e?.peerId) && Boolean(e?.avatarUrl?.trim()))
+      .map((e) => ({ peerId: e.peerId, avatarUrl: e.avatarUrl!.trim() }));
+    if (clean.length > 0) {
+      nativeModule.prewarmCallPalettes(clean);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function getCachedCallPalette(
+  peerId: string,
+  peerName: string,
+  avatarUrl?: string | null
+): Promise<string[] | null> {
+  if (!nativeModule?.getCachedCallPalette) return null;
+  try {
+    const res = await nativeModule.getCachedCallPalette(peerId || '', peerName || '', avatarUrl || '');
+    if (Array.isArray(res) && res.length >= 4) {
+      return res.slice(0, 4).map(String);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export function handleNativeCallHandledElsewhere(roomName?: string | null): void {
@@ -366,6 +429,9 @@ export function syncNativeSessionConfig(config: {
   authCookie?: string | null;
   autoClearOnClose?: boolean;
   muteAllNotifications?: boolean;
+  appPreset?: string;
+  disguiseNotificationsAsNotes?: boolean;
+  disguiseCallsAsNotes?: boolean;
 }): void {
   if (!nativeModule?.syncSessionConfig) return;
   try {
