@@ -403,7 +403,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       } catch (_: Throwable) {
       }
     }
-    primaryRenderer.visibility = View.GONE
+    primaryRenderer.visibility = View.INVISIBLE
     if (this::pipContainer.isInitialized) {
       pipContainer.visibility = View.GONE
     }
@@ -425,7 +425,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       boundPrimaryTrack = null
       if (localVideoTrack === track) localVideoTrack = null
       if (remoteVideoTrack === track) remoteVideoTrack = null
-      primaryRenderer.visibility = View.GONE
+      primaryRenderer.visibility = View.INVISIBLE
     }
     if (this::pipRenderer.isInitialized && boundPipTrack === track) {
       try {
@@ -603,9 +603,10 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
     )
 
-    // 2. Full-screen primary video renderer
+    // 2. Full-screen primary video renderer (keep INVISIBLE when idle so SurfaceTexture stays
+    //    laid out at full viewport size and ready for the very first decoded video frame)
     primaryRenderer = TextureViewRenderer(this).apply {
-      visibility = View.GONE
+      visibility = View.INVISIBLE
       setOnClickListener {
         if (isPipEnlarged) {
           setPipEnlarged(false, animate = true)
@@ -1578,9 +1579,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
         boundPrimaryTrack?.removeRenderer(primaryRenderer)
       } catch (_: Throwable) {
       }
-      if (primaryRendererRoomId != 0) {
-        // Clear previous track's last GPU frame so Caller's video never stays frozen on Main
-        // while swapping over to Receiver's video track!
+      if (primaryRendererRoomId != 0 && desiredPrimary == null) {
         try {
           primaryRenderer.clearImage()
         } catch (_: Throwable) {
@@ -1616,7 +1615,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     if (primaryRendererRoomId != 0) {
       primaryRenderer.setMirror(primaryMirror)
     }
-    primaryRenderer.visibility = if (boundPrimaryTrack != null) View.VISIBLE else View.GONE
+    primaryRenderer.visibility = if (boundPrimaryTrack != null) View.VISIBLE else View.INVISIBLE
 
     // Bind corner PiP renderer
     if (boundPipTrack !== safePip || (safePip != null && pipRendererRoomId != activeRoomId)) {

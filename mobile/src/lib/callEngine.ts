@@ -111,9 +111,9 @@ function getVideoProfile(transport: NativeNetworkTransport) {
 function createCallRoom(transport: NativeNetworkTransport): Room {
   const videoProfile = getVideoProfile(transport);
   return new Room({
-    // Match receiver viewport & smoothly adapt bitrate on congestion
-    adaptiveStream: true,
-    dynacast: true,
+    // Disable adaptiveStream/dynacast in 1-on-1 calls so SFU never pauses the sole video layer
+    adaptiveStream: false,
+    dynacast: false,
     stopLocalTrackOnUnpublish: true,
     audioCaptureDefaults: {
       echoCancellation: true,
@@ -136,8 +136,8 @@ function createCallRoom(transport: NativeNetworkTransport): Room {
       },
       simulcast: false,
       videoSimulcastLayers: [],
-      videoCodec: 'h264',
-      backupCodec: true,
+      videoCodec: 'vp8',
+      backupCodec: false,
       degradationPreference: 'balanced',
       videoEncoding: {
         maxBitrate: videoProfile.maxBitrate,
@@ -1471,11 +1471,11 @@ class CallEngine {
               if (camTrack) {
                 await room.localParticipant.publishTrack(camTrack, {
                   source: Track.Source.Camera,
-                  simulcast: true,
-                  videoSimulcastLayers: [VideoPresets.h180],
-                  videoCodec: 'h264',
-                  backupCodec: true,
-                  degradationPreference: 'maintain-framerate',
+                  simulcast: false,
+                  videoSimulcastLayers: [],
+                  videoCodec: 'vp8',
+                  backupCodec: false,
+                  degradationPreference: 'balanced',
                   videoEncoding: {
                     maxBitrate: profile.maxBitrate,
                     maxFramerate: profile.maxFramerate,

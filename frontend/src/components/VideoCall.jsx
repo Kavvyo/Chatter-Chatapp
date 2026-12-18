@@ -96,6 +96,7 @@ function VideoCall() {
     const el = mainVideoRef.current;
     if (!el || !mainTrack) return;
     mainTrack.attach(el);
+    el.play?.().catch(() => {});
     return () => {
       mainTrack.detach(el);
     };
@@ -106,6 +107,7 @@ function VideoCall() {
     const el = pipVideoRef.current;
     if (!el || !pipTrack) return;
     pipTrack.attach(el);
+    el.play?.().catch(() => {});
     return () => {
       pipTrack.detach(el);
     };

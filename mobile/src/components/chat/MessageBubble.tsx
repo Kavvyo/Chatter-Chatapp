@@ -437,18 +437,23 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
       }
     };
 
+    // Bidirectional swipe-to-reply animation + lazy highlight flash
+    const swipeX = useRef(new Animated.Value(0)).current;
+    const swipeTriggeredRef = useRef(false);
+
     // Animate each live sent/received message EXACTLY ONCE with a single phase-locked
     // native UI-thread progress driver so opacity, glide, and bloom move as one liquid curve.
     const stableMsgKey = message.localId || message._id;
     const shouldAnimateOnMount = useRef(
       !previewOnly && claimMessageEntryAnimation(stableMsgKey, message.clientCreatedAt)
     ).current;
+    const [enterDone, setEnterDone] = useState(!shouldAnimateOnMount);
     const enterProgress = useRef(
       shouldAnimateOnMount ? new Animated.Value(0) : null
     ).current;
 
     const enterStyle = useMemo(() => {
-      if (!shouldAnimateOnMount || !enterProgress) return null;
+      if (!shouldAnimateOnMount || !enterProgress || enterDone) return null;
       const startY = message.isSticker ? 14 : isSender ? 20 : 12;
       const startX = message.isSticker ? 0 : isSender ? 4 : -6;
       const startScale = message.isSticker ? 0.82 : isSender ? 0.94 : 0.95;
@@ -466,10 +471,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             }),
           },
           {
-            translateX: enterProgress.interpolate({
-              inputRange: [0, 1],
-              outputRange: [startX, 0],
-            }),
+            translateX: Animated.add(
+              enterProgress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [startX, 0],
+              }),
+              swipeX
+            ),
           },
           {
             scale: enterProgress.interpolate({
@@ -479,11 +487,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           },
         ],
       };
-    }, [shouldAnimateOnMount, enterProgress, isSender, message.isSticker]);
+    }, [shouldAnimateOnMount, enterProgress, enterDone, isSender, message.isSticker, swipeX]);
 
-    // Bidirectional swipe-to-reply animation + lazy highlight flash
-    const swipeX = useRef(new Animated.Value(0)).current;
-    const swipeTriggeredRef = useRef(false);
     const highlightAnim = useRef<Animated.Value | null>(null);
     if (isHighlighted && !highlightAnim.current) {
       highlightAnim.current = new Animated.Value(0);
@@ -519,17 +524,18 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
           !isPendingRef.current &&
           !messageRef.current.isDeleted &&
           !(messageRef.current.callLog?.callType && messageRef.current.callLog?.status) &&
-          Math.abs(g.dx) > 12 &&
-          Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
+          Math.abs(g.dx) > 10 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
         onMoveShouldSetPanResponderCapture: (_evt, g) =>
           Boolean(onReplyRef.current) &&
           !isPendingRef.current &&
           !messageRef.current.isDeleted &&
           !(messageRef.current.callLog?.callType && messageRef.current.callLog?.status) &&
-          Math.abs(g.dx) > 16 &&
-          Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
+          Math.abs(g.dx) > 14 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
+          swipeX.stopAnimation();
           swipeTriggeredRef.current = false;
           setIsSwiping(true);
         },
@@ -553,10 +559,12 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         onPanResponderRelease: () => {
           const shouldFire = swipeTriggeredRef.current;
           swipeTriggeredRef.current = false;
-          Animated.timing(swipeX, {
+          Animated.spring(swipeX, {
             toValue: 0,
-            duration: 110,
-            easing: Easing.out(Easing.cubic),
+            stiffness: 420,
+            damping: 32,
+            mass: 0.7,
+            overshootClamping: true,
             useNativeDriver: true,
           }).start(() => setIsSwiping(false));
           if (shouldFire && onReplyRef.current) {
@@ -565,10 +573,12 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
         },
         onPanResponderTerminate: () => {
           swipeTriggeredRef.current = false;
-          Animated.timing(swipeX, {
+          Animated.spring(swipeX, {
             toValue: 0,
-            duration: 110,
-            easing: Easing.out(Easing.cubic),
+            stiffness: 420,
+            damping: 32,
+            mass: 0.7,
+            overshootClamping: true,
             useNativeDriver: true,
           }).start(() => setIsSwiping(false));
         },
@@ -643,7 +653,9 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
               easing: Easing.bezier(0.22, 1, 0.36, 1),
               useNativeDriver: true,
             });
-      anim.start();
+      anim.start(({ finished }) => {
+        if (finished) setEnterDone(true);
+      });
       return () => anim.stop();
     }, [shouldAnimateOnMount, enterProgress, isSender, message.isSticker]);
 
@@ -799,11 +811,7 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
             styles.row,
             rowSpacingStyle,
             isSender ? styles.senderRow : styles.receiverRow,
-            enterStyle
-              ? enterStyle
-              : isSwiping
-                ? { transform: [{ translateX: swipeX }] }
-                : undefined,
+            enterStyle ? enterStyle : { transform: [{ translateX: swipeX }] },
           ]}
         >
           {message.isDeleted ? (

@@ -17,11 +17,12 @@ import {
   stopCallSounds,
 } from "../lib/callSounds";
 
-// Tuned for ultra-low-latency 1-on-1 calling (single adaptive 360p stream + 32kbps Opus speech + RED)
+// Tuned for rock-solid 1-on-1 calling (single VP8 stream + 32kbps Opus speech + RED;
+// disable adaptiveStream/dynacast so 1-on-1 video is never paused to a black screen)
 function createOptimizedRoom() {
   return new Room({
-    adaptiveStream: true, // Dynamically match receiver viewport & bandwidth
-    dynacast: true,
+    adaptiveStream: false,
+    dynacast: false,
     audioCaptureDefaults: {
       echoCancellation: true,
       noiseSuppression: true,
@@ -35,7 +36,7 @@ function createOptimizedRoom() {
       frameRate: 24,
     },
     publishDefaults: {
-      simulcast: false, // Single adaptive stream avoids dual-encode jitter & audio starvation on mobile peers
+      simulcast: false,
       videoSimulcastLayers: [],
       dtx: false,
       red: true,
@@ -43,8 +44,8 @@ function createOptimizedRoom() {
         maxBitrate: 32_000,
         priority: "high",
       },
-      videoCodec: "h264",
-      backupCodec: true,
+      videoCodec: "vp8",
+      backupCodec: false,
       degradationPreference: "balanced",
       videoEncoding: {
         maxBitrate: 550_000,
@@ -742,13 +743,13 @@ export const useCallStore = create((set, get) => ({
       await room.localParticipant
         .publishTrack(camTrack, {
           source: Track.Source.Camera,
-          simulcast: true,
-          videoSimulcastLayers: [VideoPresets.h180],
-          videoCodec: "h264",
-          backupCodec: true,
-          degradationPreference: "maintain-framerate",
+          simulcast: false,
+          videoSimulcastLayers: [],
+          videoCodec: "vp8",
+          backupCodec: false,
+          degradationPreference: "balanced",
           videoEncoding: {
-            maxBitrate: 450_000,
+            maxBitrate: 550_000,
             maxFramerate: 24,
             priority: "low",
           },

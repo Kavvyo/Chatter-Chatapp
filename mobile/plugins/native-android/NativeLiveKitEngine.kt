@@ -944,6 +944,8 @@ object NativeLiveKitEngine {
         } catch (_: Throwable) {
         }
         startRoomEventCollector(newRoom, gen, appCtx)
+    cameraAutoPausedForPrivacy = false
+    videoAutoPausedForNetwork = false
         Log.i(TAG, "prewarmIncoming: connecting room=$callId transport=$transport")
         val ok = connectRoomWithCellularFallback(
           targetRoom = newRoom,
@@ -1017,6 +1019,8 @@ object NativeLiveKitEngine {
     prewarmExpiryJob?.cancel()
     prewarmExpiryJob = null
     stopRingbackTone()
+    cameraAutoPausedForPrivacy = false
+    videoAutoPausedForNetwork = false
 
     val effectiveToken = payload.token.trim().ifEmpty { prewarmToken.orEmpty() }
     val effectiveUrl = payload.livekitUrl.trim()
@@ -1266,6 +1270,8 @@ object NativeLiveKitEngine {
       audioHandler = deferredAudio
     }
     startRoomEventCollector(newRoom, gen, appCtx)
+    cameraAutoPausedForPrivacy = false
+    videoAutoPausedForNetwork = false
 
     // Pre-warm Android AudioRecord AFTER MODE_IN_COMMUNICATION + Speakerphone route settles
     // so video calls always capture via the far-field speakerphone mic calibration instead of handset gain.
@@ -1408,6 +1414,8 @@ object NativeLiveKitEngine {
     prewarmExpiryJob?.cancel()
     prewarmExpiryJob = null
     stopRingbackTone()
+    cameraAutoPausedForPrivacy = false
+    videoAutoPausedForNetwork = false
 
     val nextStatus = if (snapshot.status == "connected") "connected" else "connecting"
     updateSnapshot(snapshot.copy(callAccepted = true, status = nextStatus))
@@ -2267,8 +2275,10 @@ object NativeLiveKitEngine {
     }
 
     val roomOptions = RoomOptions(
-      adaptiveStream = true,
-      dynacast = true,
+      // 1-on-1 video calls must NEVER use adaptiveStream/dynacast with a single layer:
+      // ViewVisibility 0x0 during layout/swap tells SFU to pause the sole video layer -> black screen!
+      adaptiveStream = false,
+      dynacast = false,
       audioTrackCaptureDefaults = LocalAudioTrackOptions(
         noiseSuppression = true,
         echoCancellation = true,
@@ -2290,12 +2300,10 @@ object NativeLiveKitEngine {
         videoEncoding = videoEncoding,
         simulcast = false,
         simulcastLayers = emptyList(),
-        videoCodec = "h264",
-        backupCodec = BackupVideoCodec(
-          codec = "vp8",
-          encoding = VideoEncoding(maxBitrate = 320_000, maxFps = 20),
-          simulcast = false,
-        ),
+        // VP8 guarantees universal hardware/software decode across all Android OEMs (MediaTek/Exynos/
+        // Qualcomm/Honor) and Web browsers without H.264 profile/SPS-PPS black-screen mismatches.
+        videoCodec = "vp8",
+        backupCodec = null,
         degradationPreference = RtpParameters.DegradationPreference.BALANCED,
       ),
     )
@@ -2409,10 +2417,9 @@ object NativeLiveKitEngine {
       Attempt(
         url = primaryUrl,
         isRegional = usedRegional,
-        // 1-RTT Single PeerConnection (/rtc/v1) so prewarmIncoming shares ONE already-connected
-        // PeerConnection for both Subscribe and Publish (0ms Publisher ICE/DTLS on Accept!).
-        // LiveKit Android SDK 2.31.0 automatically retries legacy dual-PC if a server lacks /rtc/v1.
-        singlePeerConnection = true,
+        // Standard Dual PeerConnection isolates publisher camera offers from subscriber remote-video
+        // offers (eliminates experimental /rtc/v1 single-PC SDP glare causing one-way black video).
+        singlePeerConnection = false,
         forceRelay = false,
         timeoutMs = 4500L,
         delayBeforeMs = 0L,
