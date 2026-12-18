@@ -19,6 +19,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @DoNotStrip
 class ChatterApkFileProvider : FileProvider()
@@ -28,6 +29,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
 
   private val downloadExecutor = Executors.newSingleThreadExecutor()
+  private val isDownloading = AtomicBoolean(false)
 
   @Volatile
   private var listenerCount: Int = 0
@@ -89,13 +91,18 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
   @DoNotStrip
   fun downloadAndInstallApk(apkUrl: String, fileName: String?, promise: Promise) {
     val cleanUrl = apkUrl.trim()
-    if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
-      promise.reject("INVALID_URL", "Invalid APK download URL")
+    if (!cleanUrl.startsWith("https://")) {
+      promise.reject("INVALID_URL", "APK updates must be downloaded over HTTPS")
+      return
+    }
+    if (!isDownloading.compareAndSet(false, true)) {
+      promise.reject("DOWNLOAD_IN_PROGRESS", "An update download is already in progress")
       return
     }
 
     downloadExecutor.execute {
       var connection: HttpURLConnection? = null
+      var tmpFile: File? = null
       try {
         val updatesDir = File(reactContext.cacheDir, "updates").apply {
           if (exists()) {
@@ -114,6 +121,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
           .replace(Regex("[^A-Za-z0-9._-]"), "_")
           .let { if (it.endsWith(".apk")) it else "$it.apk" }
         val targetFile = File(updatesDir, safeName)
+        tmpFile = File(updatesDir, "$safeName.part")
 
         connection = openConnectionWithRedirects(cleanUrl, 8)
         val status = connection.responseCode
@@ -132,7 +140,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
         emitProgress(0, 0L, totalBytes)
         connection.inputStream.use { input ->
-          FileOutputStream(targetFile).use { output ->
+          FileOutputStream(tmpFile).use { output ->
             val buf = ByteArray(16 * 1024)
             while (true) {
               val read = input.read(buf)
@@ -150,9 +158,15 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
           }
         }
 
-        if (!targetFile.exists() || targetFile.length() < 100_000L) {
+        if (!tmpFile.exists() || tmpFile.length() < 100_000L) {
+          tmpFile.delete()
           promise.reject("DOWNLOAD_CORRUPT", "Downloaded file is incomplete or invalid")
           return@execute
+        }
+
+        if (!tmpFile.renameTo(targetFile)) {
+          tmpFile.copyTo(targetFile, overwrite = true)
+          tmpFile.delete()
         }
 
         emitProgress(100, bytesWritten, totalBytes)
@@ -170,8 +184,10 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         result.putString("status", "installing")
         promise.resolve(result)
       } catch (t: Throwable) {
+        try { tmpFile?.delete() } catch (_: Throwable) {}
         promise.reject("APK_UPDATE_ERR", t.message ?: "Failed to download update", t)
       } finally {
+        isDownloading.set(false)
         try {
           connection?.disconnect()
         } catch (_: Throwable) {
@@ -184,7 +200,12 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
   @DoNotStrip
   fun installDownloadedApk(filePath: String, promise: Promise) {
     try {
-      val file = File(filePath)
+      val updatesDir = File(reactContext.cacheDir, "updates").canonicalFile
+      val file = File(filePath).canonicalFile
+      if (!file.path.startsWith(updatesDir.path + File.separator)) {
+        promise.reject("APK_INVALID_PATH", "Invalid update APK path")
+        return
+      }
       if (!file.exists() || file.length() < 100_000L) {
         promise.reject("APK_MISSING", "Update APK file not found on device")
         return
@@ -198,6 +219,11 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
     } catch (t: Throwable) {
       promise.reject("APK_INSTALL_ERR", t.message ?: "Failed to open Android installer", t)
     }
+  }
+
+  override fun invalidate() {
+    downloadExecutor.shutdownNow()
+    super.invalidate()
   }
 
   @ReactMethod
@@ -256,7 +282,11 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         if (next.isNullOrBlank() || hops >= maxHops) {
           throw IllegalStateException("Too many redirects while downloading APK")
         }
-        currentUrl = URL(URL(currentUrl), next).toString()
+        val resolved = URL(URL(currentUrl), next).toString()
+      if (!resolved.startsWith("https://")) {
+        throw SecurityException("Refused insecure redirect while downloading APK")
+      }
+      currentUrl = resolved
         hops += 1
         continue
       }

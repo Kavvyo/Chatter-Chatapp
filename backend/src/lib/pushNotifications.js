@@ -18,7 +18,7 @@ const expoPushClient = axios.create({
 });
 const fcmHttpClient = axios.create({
   httpsAgent: keepAliveAgent,
-  timeout: 7000,
+  timeout: 3500,
   headers: {
     Accept: "application/json",
     "Content-Type": "application/json",
@@ -69,12 +69,12 @@ function base64UrlEncode(input) {
     .replace(/\//g, "_");
 }
 
-async function getFcmAccessToken() {
+async function getFcmAccessToken({ forceRefresh = false } = {}) {
   const sa = loadFirebaseServiceAccount();
   if (!sa) return null;
 
   const nowMs = Date.now();
-  if (cachedFcmAccessToken && nowMs < cachedFcmAccessTokenExpMs - 120_000) {
+  if (!forceRefresh && cachedFcmAccessToken && nowMs < cachedFcmAccessTokenExpMs - 120_000) {
     return { token: cachedFcmAccessToken, projectId: sa.projectId };
   }
   if (fcmTokenRefreshInFlight) {
@@ -141,8 +141,9 @@ if (typeof warmFcmTimer.unref === "function") warmFcmTimer.unref();
 
 const refreshFcmInterval = setInterval(() => {
   if (loadFirebaseServiceAccount()) {
-    cachedFcmAccessTokenExpMs = 0; // force proactive refresh ahead of 60-min expiry
-    getFcmAccessToken().catch(() => {});
+    // Refresh proactively WITHOUT wiping cachedFcmAccessTokenExpMs first,
+    // so a transient OAuth2 hiccup keeps using the valid remaining token window.
+    getFcmAccessToken({ forceRefresh: true }).catch(() => {});
   }
 }, 45 * 60 * 1000);
 if (typeof refreshFcmInterval.unref === "function") refreshFcmInterval.unref();
@@ -161,6 +162,60 @@ function isValidFcmToken(token) {
     !token.startsWith("ExponentPushToken[") &&
     !token.startsWith("ExpoPushToken[")
   );
+}
+
+function truncateUtf8(str, maxBytes) {
+  if (!str || maxBytes <= 0) return "";
+  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+  let end = str.length;
+  // Binary search UTF-16 code unit cut that fits within maxBytes UTF-8
+  let lo = 0;
+  let hi = end;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(str.slice(0, mid), "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return str.slice(0, lo);
+}
+
+/**
+ * Ensures FCM data payload stays safely under Google's strict 4096-byte UTF-8 limit
+ * (especially for Sinhala/Emoji/CJK messages or incoming calls carrying two JWTs).
+ */
+function fitFcmDataBudget(rawMap, maxBytes = 3800) {
+  const map = stringifyDataMap(rawMap);
+  const measure = () => Buffer.byteLength(JSON.stringify(map), "utf8");
+  if (measure() <= maxBytes) return map;
+
+  // Progressively trim non-essential/large fields while keeping signaling tokens & IDs intact
+  const trimOrder = [
+    ["replyTo", 0],
+    ["senderAvatar", 0],
+    ["avatar", 0],
+    ["previewBody", 140],
+    ["text", 900],
+    ["text", 300],
+    ["text", 0],
+  ];
+  for (const [field, limit] of trimOrder) {
+    if (measure() <= maxBytes) break;
+    if (!map[field]) continue;
+    if (limit === 0) {
+      delete map[field];
+      if (field === "text") map.truncated = "true";
+    } else {
+      const next = truncateUtf8(map[field], limit);
+      if (next.length < map[field].length) {
+        map[field] = next;
+        if (field === "text") map.truncated = "true";
+      }
+    }
+  }
+  return map;
 }
 
 function stringifyDataMap(data = {}) {
@@ -190,7 +245,7 @@ async function postDirectFcm({
 
   const message = {
     token: fcmToken.trim(),
-    data: stringifyDataMap(data),
+    data: fitFcmDataBudget(data),
     android: {
       priority,
       ttl: `${Math.max(1, Math.round(ttlSeconds))}s`,
@@ -240,7 +295,7 @@ async function postDirectFcm({
         return false;
       }
 
-      if (status === 401) {
+      if (status === 401 && cachedFcmAccessToken === auth.token) {
         cachedFcmAccessToken = "";
         cachedFcmAccessTokenExpMs = 0;
       }
@@ -261,10 +316,11 @@ async function postDirectFcm({
   return false;
 }
 
-async function postExpoPush(payload, retries = 0) {
+async function postExpoPush(payload, retries = 0, { onInvalidExpoToken = null } = {}) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const res = await expoPushClient.post(EXPO_PUSH_URL, payload);
+      const safePayload = payload?.data ? { ...payload, data: fitFcmDataBudget(payload.data) } : payload;
+      const res = await expoPushClient.post(EXPO_PUSH_URL, safePayload);
       const rawData = res?.data?.data;
       const tickets = Array.isArray(rawData) ? rawData : rawData ? [rawData] : [];
       let hadFatalTicketError = false;
@@ -272,6 +328,13 @@ async function postExpoPush(payload, retries = 0) {
         if (ticket?.status === "error") {
           hadFatalTicketError = true;
           const errCode = ticket?.details?.error || "UnknownError";
+          if (errCode === "DeviceNotRegistered" && typeof onInvalidExpoToken === "function") {
+            try {
+              onInvalidExpoToken();
+            } catch {
+              // ignore
+            }
+          }
           console.warn(
             `[Push] Expo ticket error (${errCode}) for ${payload?.data?.type || "push"}:`,
             ticket?.message || "No details"
@@ -305,6 +368,7 @@ export async function sendIncomingCallPush({
   callerScreenshotPrivacy = true,
   signalToken = "",
   onInvalidToken = null,
+  onInvalidExpoToken = null,
 }) {
   const data = {
     type: "incoming_call",
@@ -345,8 +409,7 @@ export async function sendIncomingCallPush({
   };
 
   try {
-    await postExpoPush(payload, 1);
-    return true;
+    return await postExpoPush(payload, 1, { onInvalidExpoToken });
   } catch (error) {
     console.warn("Failed to dispatch incoming call push notification:", error.message);
     return false;
@@ -360,6 +423,7 @@ export async function sendCallCancelledPush({
   roomName,
   type = "call_cancelled",
   onInvalidToken = null,
+  onInvalidExpoToken = null,
 }) {
   const data = {
     type: type === "call_ended" ? "call_ended" : "call_cancelled",
@@ -368,12 +432,13 @@ export async function sendCallCancelledPush({
     sentAt: String(Date.now()),
   };
 
+  // Cancel TTL (90s) MUST exceed incoming_call TTL (45s) so a cancel never expires before the invite
   if (isValidFcmToken(fcmToken)) {
     const sentDirect = await postDirectFcm({
       fcmToken,
       data,
       priority: "HIGH",
-      ttlSeconds: 30,
+      ttlSeconds: 90,
       onInvalidToken,
     });
     if (sentDirect) return true;
@@ -384,14 +449,13 @@ export async function sendCallCancelledPush({
   const payload = {
     to: expoPushToken,
     priority: "high",
-    ttl: 30,
+    ttl: 90,
     _contentAvailable: true,
     data,
   };
 
   try {
-    await postExpoPush(payload, 1);
-    return true;
+    return await postExpoPush(payload, 1, { onInvalidExpoToken });
   } catch {
     return false;
   }
@@ -404,9 +468,9 @@ export async function sendMissedCallPush({
   callerName,
   callType,
   roomName,
+  onInvalidToken = null,
+  onInvalidExpoToken = null,
 }) {
-  const title = callerName || "Missed Call";
-  const body = callType === "voice" ? "Missed voice call" : "Missed video call";
   const data = {
     type: "missed_call",
     roomName,
@@ -422,6 +486,7 @@ export async function sendMissedCallPush({
       data,
       priority: "HIGH",
       ttlSeconds: 86400,
+      onInvalidToken,
     });
     if (sentDirect) return true;
   }
@@ -440,8 +505,7 @@ export async function sendMissedCallPush({
   };
 
   try {
-    await postExpoPush(payload, 1);
-    return true;
+    return await postExpoPush(payload, 1, { onInvalidExpoToken });
   } catch {
     return false;
   }
@@ -462,6 +526,9 @@ export async function sendNewMessagePush({
   createdAt,
   expiresAt,
   replyTo,
+  priority = "HIGH",
+  onInvalidToken = null,
+  onInvalidExpoToken = null,
 }) {
   if (!isValidFcmToken(fcmToken) && !isValidExpoToken(expoPushToken)) return false;
 
@@ -514,12 +581,14 @@ export async function sendNewMessagePush({
     sentAt: String(Date.now()),
   };
 
+  const fcmPriority = priority === "NORMAL" ? "NORMAL" : "HIGH";
   if (isValidFcmToken(fcmToken)) {
     const sentDirect = await postDirectFcm({
       fcmToken,
       data,
-      priority: "HIGH",
+      priority: fcmPriority,
       ttlSeconds: 60 * 60 * 24 * 7,
+      onInvalidToken,
     });
     if (sentDirect) return true;
   }
@@ -528,14 +597,14 @@ export async function sendNewMessagePush({
 
   const payload = {
     to: expoPushToken,
-    priority: "high",
+    priority: fcmPriority === "NORMAL" ? "normal" : "high",
     ttl: 60 * 60 * 24 * 7,
     _contentAvailable: true,
     data,
   };
 
   try {
-    return await postExpoPush(payload, 1);
+    return await postExpoPush(payload, 1, { onInvalidExpoToken });
   } catch (error) {
     console.warn("Failed to dispatch message push notification:", error?.message || error);
     return false;
@@ -559,6 +628,9 @@ export async function sendVoiceMessagePush({
   mimeType = "audio/mp4",
   createdAt = "",
   expiresAt = "",
+  priority = "HIGH",
+  onInvalidToken = null,
+  onInvalidExpoToken = null,
 }) {
   if (!isValidFcmToken(fcmToken) && !isValidExpoToken(expoPushToken)) return false;
 
@@ -580,12 +652,14 @@ export async function sendVoiceMessagePush({
     sentAt: String(Date.now()),
   };
 
+  const fcmPriority = priority === "NORMAL" ? "NORMAL" : "HIGH";
   if (isValidFcmToken(fcmToken)) {
     const sentDirect = await postDirectFcm({
       fcmToken,
       data,
-      priority: "HIGH",
+      priority: fcmPriority,
       ttlSeconds: 60 * 60 * 24 * 3,
+      onInvalidToken,
     });
     if (sentDirect) return true;
   }
@@ -594,14 +668,14 @@ export async function sendVoiceMessagePush({
 
   const payload = {
     to: expoPushToken,
-    priority: "high",
+    priority: fcmPriority === "NORMAL" ? "normal" : "high",
     ttl: 60 * 60 * 24 * 3, // Match 3-day cloud retention
     _contentAvailable: true,
     data,
   };
 
   try {
-    return await postExpoPush(payload, 1);
+    return await postExpoPush(payload, 1, { onInvalidExpoToken });
   } catch (error) {
     console.warn("Failed to dispatch voice message push notification:", error?.message || error);
     return false;

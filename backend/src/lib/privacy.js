@@ -1,7 +1,8 @@
 import User from "../models/user.model.js";
+import { BoundedTtlCache } from "./lruCache.js";
 
-// In-memory privacy cache avoids DB queries on frequent Socket.IO online broadcasts
-const privacyCache = new Map();
+// Bounded in-memory privacy cache avoids DB queries on frequent Socket.IO online broadcasts
+const privacyCache = new BoundedTtlCache({ maxSize: 5000, ttlMs: 10 * 60 * 1000 });
 
 export function cacheUserPrivacy(userDoc) {
   if (!userDoc?._id) return null;

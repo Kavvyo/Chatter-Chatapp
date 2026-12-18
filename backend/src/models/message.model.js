@@ -10,6 +10,20 @@ const callLogSchema = new mongoose.Schema(
     { _id: false }
 );
 
+const replyToSchema = new mongoose.Schema(
+    {
+        messageId: { type: String, default: null },
+        senderId: { type: String, default: null },
+        senderName: { type: String, default: null },
+        text: { type: String, default: null },
+        hasImage: { type: Boolean, default: false },
+        isSticker: { type: Boolean, default: false },
+        isVoice: { type: Boolean, default: false },
+        voiceDurationMs: { type: Number, default: 0 },
+    },
+    { _id: false }
+);
+
 const messageSchema = new mongoose.Schema(
     {
         senderId: {
@@ -69,14 +83,8 @@ const messageSchema = new mongoose.Schema(
             default: null,
         },
         replyTo: {
-            messageId: { type: String, default: null },
-            senderId: { type: String, default: null },
-            senderName: { type: String, default: null },
-            text: { type: String, default: null },
-            hasImage: { type: Boolean, default: false },
-            isSticker: { type: Boolean, default: false },
-            isVoice: { type: Boolean, default: false },
-            voiceDurationMs: { type: Number, default: 0 },
+            type: replyToSchema,
+            default: undefined,
         },
         callLog: {
             type: callLogSchema,
@@ -93,6 +101,7 @@ const messageSchema = new mongoose.Schema(
 messageSchema.index({ senderId: 1, receiverId: 1, createdAt: 1 });
 messageSchema.index({ receiverId: 1, senderId: 1, createdAt: 1 });
 messageSchema.index({ participantsKey: 1, seq: 1 });
+messageSchema.index({ participantsKey: 1, createdAt: -1 });
 messageSchema.index({ participantsKey: 1, updatedAt: 1 });
 messageSchema.index(
     { senderId: 1, localId: 1 },

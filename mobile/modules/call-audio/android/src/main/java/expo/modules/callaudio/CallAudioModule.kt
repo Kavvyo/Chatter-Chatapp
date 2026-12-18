@@ -81,6 +81,11 @@ class CallAudioModule : Module() {
   private var endToneActiveUntilMs: Long = 0L
   @Volatile
   private var pendingCredentialCallback: ((Boolean) -> Unit)? = null
+  @Volatile
+  private var activeBiometricCancelSignal: CancellationSignal? = null
+  private var voiceAudioFocusRequest: AudioFocusRequest? = null
+  private var legacyVoiceAudioFocusGranted = false
+  private val voiceWakeLockGuard = Any()
 
   // Voice message recording & playback state
   private var voiceRecorder: MediaRecorder? = null
@@ -444,17 +449,22 @@ class CallAudioModule : Module() {
     }
 
     OnDestroy {
+      try { activeBiometricCancelSignal?.cancel() } catch (_: Throwable) {}
+      activeBiometricCancelSignal = null
       pendingCredentialCallback = null
       cancelVoiceRecordingInternal()
       stopVoicePlaybackInternal()
-      cleanupCallAudio(immediate = true)
-    }
-
-    View(RoundedVideoClipView::class) {
-      Name("RoundedVideoClipView")
-      Prop("cornerRadius") { view: RoundedVideoClipView, radius: Float ->
-        view.setCornerRadiusDp(radius)
+      try {
+        endToneCleanupRunnable?.let { ringHandler.removeCallbacks(it) }
+        endToneTrack?.apply { if (playState == AudioTrack.PLAYSTATE_PLAYING) stop(); release() }
+        endToneGen?.apply { stopTone(); release() }
+      } catch (_: Throwable) {
       }
+      endToneCleanupRunnable = null
+      endToneTrack = null
+      endToneGen = null
+      cleanupCallAudio(immediate = true)
+      ringHandler.removeCallbacksAndMessages(null)
     }
   }
 
@@ -611,15 +621,20 @@ class CallAudioModule : Module() {
         }
 
         val prompt = builder.build()
+        try { activeBiometricCancelSignal?.cancel() } catch (_: Throwable) {}
+        val cancelSignal = CancellationSignal()
+        activeBiometricCancelSignal = cancelSignal
         prompt.authenticate(
-          CancellationSignal(),
+          cancelSignal,
           mainExecutor,
           object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+              if (activeBiometricCancelSignal === cancelSignal) activeBiometricCancelSignal = null
               resolveOnce(true)
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+              if (activeBiometricCancelSignal === cancelSignal) activeBiometricCancelSignal = null
               val isUserCancel =
                 errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
                   errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
@@ -655,6 +670,10 @@ class CallAudioModule : Module() {
     val chosenClass = aliasMap[presetId] ?: return false
     return try {
       val pm = context.packageManager
+      context.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
+        .edit()
+        .putString("active_launcher_preset", presetId)
+        .commit()
       // Enable target alias first so there is never zero launcher components
       pm.setComponentEnabledSetting(
         ComponentName(context.packageName, chosenClass),
@@ -670,10 +689,6 @@ class CallAudioModule : Module() {
           )
         }
       }
-      context.getSharedPreferences("chatter_app_prefs", Context.MODE_PRIVATE)
-        .edit()
-        .putString("active_launcher_preset", presetId)
-        .apply()
       true
     } catch (_: Exception) {
       false
@@ -1393,21 +1408,27 @@ class CallAudioModule : Module() {
   }
 
   private fun resolveVoiceFile(uriOrId: String): File {
+    val voiceDir = getVoiceDir().canonicalFile
     val trimmed = uriOrId.trim()
-    if (trimmed.startsWith("file://")) {
-      val parsedPath = Uri.parse(trimmed).path
-      if (!parsedPath.isNullOrBlank()) return File(parsedPath)
+    val rawCandidate: File? = when {
+      trimmed.startsWith("file://") -> Uri.parse(trimmed).path?.takeIf { it.isNotBlank() }?.let { File(it) }
+      trimmed.startsWith("/") -> File(trimmed)
+      else -> null
     }
-    if (trimmed.startsWith("/")) {
-      return File(trimmed)
+    if (rawCandidate != null) {
+      val canonical = try { rawCandidate.canonicalFile } catch (_: Throwable) { null }
+      if (canonical != null && canonical.path.startsWith(voiceDir.path + File.separator)) {
+        return canonical
+      }
     }
-    val safeName = sanitizeVoiceId(trimmed)
+    val safeName = sanitizeVoiceId(trimmed.substringAfterLast('/'))
     val fileName = if (safeName.endsWith(".m4a")) safeName else "$safeName.m4a"
-    return File(getVoiceDir(), fileName)
+    return File(voiceDir, fileName)
   }
 
   @Synchronized
   private fun startVoiceRecordingInternal(messageId: String): String {
+    if (isAudioCallSessionActive || isNativeCallEngineActive()) return ""
     stopVoicePlaybackInternal()
     cancelVoiceRecordingInternal()
 
@@ -1415,8 +1436,9 @@ class CallAudioModule : Module() {
     file.parentFile?.mkdirs()
     if (file.exists()) file.delete()
 
+    var recorder: MediaRecorder? = null
     return try {
-      val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         MediaRecorder(context)
       } else {
         @Suppress("DEPRECATION")
@@ -1437,10 +1459,8 @@ class CallAudioModule : Module() {
       voiceRecordStartMs = SystemClock.elapsedRealtime()
       Uri.fromFile(file).toString()
     } catch (_: Throwable) {
-      try {
-        file.delete()
-      } catch (_: Throwable) {
-      }
+      try { recorder?.release() } catch (_: Throwable) {}
+      try { file.delete() } catch (_: Throwable) {}
       voiceRecorder = null
       voiceRecordFile = null
       ""
@@ -1546,7 +1566,7 @@ class CallAudioModule : Module() {
   }
 
   private fun startVoiceProximityMonitoring() {
-    if (isAudioCallSessionActive) return
+    if (isAudioCallSessionActive || isNativeCallEngineActive()) return
     stopVoiceProximityMonitoring()
     try {
       val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
@@ -1595,31 +1615,81 @@ class CallAudioModule : Module() {
   }
 
   private fun releaseVoiceProximityWakeLock() {
+    synchronized(voiceWakeLockGuard) {
+      try {
+        voiceProximityWakeLock?.let { wl ->
+          if (wl.isHeld) {
+            wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+          }
+        }
+      } catch (_: Throwable) {
+        try {
+          if (voiceProximityWakeLock?.isHeld == true) voiceProximityWakeLock?.release()
+        } catch (_: Throwable) {
+        }
+      }
+      voiceProximityWakeLock = null
+    }
+  }
+
+  private fun requestVoiceAudioFocus() {
+    if (isAudioCallSessionActive || isNativeCallEngineActive()) return
     try {
-      if (voiceProximityWakeLock?.isHeld == true) {
-        voiceProximityWakeLock?.release()
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (voiceAudioFocusRequest == null) {
+          val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+          voiceAudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs)
+            .build()
+        }
+        voiceAudioFocusRequest?.let { am.requestAudioFocus(it) }
+      } else {
+        @Suppress("DEPRECATION")
+        val res = am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        legacyVoiceAudioFocusGranted = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
       }
     } catch (_: Throwable) {
     }
-    voiceProximityWakeLock = null
+  }
+
+  private fun abandonVoiceAudioFocus() {
+    try {
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        voiceAudioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+      } else if (legacyVoiceAudioFocusGranted) {
+        @Suppress("DEPRECATION")
+        am.abandonAudioFocus(null)
+        legacyVoiceAudioFocusGranted = false
+      }
+    } catch (_: Throwable) {
+    }
   }
 
   private fun applyVoicePlaybackAudioRoute(earpiece: Boolean) {
-    if (isAudioCallSessionActive) return
+    if (isAudioCallSessionActive || isNativeCallEngineActive()) return
     try {
       val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
       if (earpiece) {
         am.mode = AudioManager.MODE_IN_COMMUNICATION
         applySpeakerRoute(am, false)
-        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (voiceProximityWakeLock == null && pm.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
-          voiceProximityWakeLock = pm.newWakeLock(
-            PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
-            "Chatter::VoiceMessageProximity"
-          )
-        }
-        if (voiceProximityWakeLock?.isHeld == false) {
-          voiceProximityWakeLock?.acquire(5 * 60 * 1000L)
+        synchronized(voiceWakeLockGuard) {
+          val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+          if (voiceProximityWakeLock == null && pm.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+            voiceProximityWakeLock = pm.newWakeLock(
+              PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+              "Chatter::VoiceMessageProximity"
+            ).apply {
+              setReferenceCounted(false)
+            }
+          }
+          if (voiceProximityWakeLock?.isHeld == false) {
+            voiceProximityWakeLock?.acquire(5 * 60 * 1000L)
+          }
         }
       } else {
         releaseVoiceProximityWakeLock()
@@ -1636,6 +1706,7 @@ class CallAudioModule : Module() {
 
   @Synchronized
   private fun playVoiceFileInternal(uriOrId: String, startPositionMs: Int, speed: Float): Boolean {
+    if (isAudioCallSessionActive || isNativeCallEngineActive()) return false
     stopVoicePlaybackInternal()
     val file = resolveVoiceFile(uriOrId)
     if (!file.exists() || file.length() <= 0L) return false
@@ -1644,8 +1715,10 @@ class CallAudioModule : Module() {
     voicePlaybackSpeed = safeSpeed
     voicePlaybackCompleted = false
 
+    var player: MediaPlayer? = null
     return try {
-      val player = MediaPlayer().apply {
+      requestVoiceAudioFocus()
+      player = MediaPlayer().apply {
         setAudioAttributes(
           AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1666,6 +1739,7 @@ class CallAudioModule : Module() {
         setOnCompletionListener {
           voicePlaybackCompleted = true
           stopVoiceProximityMonitoring()
+          abandonVoiceAudioFocus()
         }
         setOnErrorListener { _, _, _ ->
           voicePlaybackCompleted = true
@@ -1679,6 +1753,7 @@ class CallAudioModule : Module() {
       startVoiceProximityMonitoring()
       true
     } catch (_: Throwable) {
+      try { player?.release() } catch (_: Throwable) {}
       stopVoicePlaybackInternal()
       false
     }
@@ -1766,6 +1841,7 @@ class CallAudioModule : Module() {
       }
     }
     stopVoiceProximityMonitoring()
+    abandonVoiceAudioFocus()
   }
 
   private fun getVoicePlaybackStatusInternal(): Map<String, Any> {

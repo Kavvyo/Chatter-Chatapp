@@ -16,15 +16,14 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
       val type = payload["type"].orEmpty()
 
       if (type == "voice_message") {
-        // Always download voice note locally & clear cloud copy even when notifications are muted
-        CallPushBridge.downloadVoiceInBackground(applicationContext, payload)
+        // Hold WakeLock across bounded synchronous download + ACK so Doze never suspends mid-download
+        CallPushBridge.downloadVoiceInBackgroundSync(applicationContext, payload)
         return
       }
 
       if (type == "new_message") {
-        // Always persist incoming messages to device storage & ACK double-ticks in background,
-        // even when notifications are muted (banner itself respects mute + Notes disguise).
-        CallPushBridge.handleBackgroundMessage(applicationContext, payload)
+        // Persist incoming messages & ACK double-ticks synchronously inside FCM worker + WakeLock
+        CallPushBridge.handleBackgroundMessageSync(applicationContext, payload)
         return
       }
 
@@ -196,7 +195,7 @@ class ChatterFirebaseMessagingService : ExpoFirebaseMessagingService() {
       val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
       pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "chatter:fcm_wake").apply {
         setReferenceCounted(false)
-        acquire(6_000L)
+        acquire(15_000L)
       }
     } catch (_: Throwable) {
       null

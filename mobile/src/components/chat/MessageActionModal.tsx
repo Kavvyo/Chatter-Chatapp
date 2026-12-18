@@ -56,7 +56,10 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
     const setEditingMessage = useChatStore((s) => s.setEditingMessage);
     const setReplyingToMessage = useChatStore((s) => s.setReplyingToMessage);
     const retryMessage = useChatStore((s) => s.retryMessage);
+    const retrySticker = useChatStore((s) => s.retrySticker);
+    const retryVoiceMessage = useChatStore((s) => s.retryVoiceMessage);
     const deleteMessage = useChatStore((s) => s.deleteMessage);
+    const deleteVoiceMessage = useChatStore((s) => s.deleteVoiceMessage);
 
     const rootRef = useRef<React.ComponentRef<typeof View>>(null);
     const [containerHeight, setContainerHeight] = useState(
@@ -134,14 +137,26 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
     }> = [];
 
     if (message && !message.isDeleted) {
-      if (isSender && message.status === 'failed') {
+      const canRetry =
+        isSender &&
+        (message.status === 'failed' ||
+          message.stickerStatus === 'failed' ||
+          message.voiceStatus === 'failed' ||
+          message.voiceStatus === 'expired');
+      if (canRetry) {
         actions.push({
           key: 'retry',
           label: 'Retry Send',
           Icon: RotateCcw,
           onPress: () => {
             onClose();
-            retryMessage(message.localId || message._id, peerId);
+            if (message.isSticker) {
+              retrySticker(message._id, peerId);
+            } else if (message.isVoice) {
+              retryVoiceMessage(message._id, peerId);
+            } else {
+              retryMessage(message.localId || message._id, peerId);
+            }
           },
         });
       }
@@ -208,7 +223,11 @@ export const MessageActionModal: React.FC<MessageActionModalProps> = React.memo(
                   text: 'Delete',
                   style: 'destructive',
                   onPress: async () => {
-                    await deleteMessage(message._id, peerId);
+                    if (message.isVoice) {
+                      await deleteVoiceMessage(message._id, peerId);
+                    } else {
+                      await deleteMessage(message._id, peerId);
+                    }
                     showToast('Message deleted', 'info');
                   },
                 },

@@ -44,6 +44,7 @@ import {
 const CHAT_BG_TILE = require('../../../assets/images/chat-bg-tile.png');
 
 const BURST_WINDOW_MS = 5 * 60 * 1000;
+const EMPTY_MESSAGES: Message[] = [];
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -89,8 +90,9 @@ export default function ChatConversationScreen() {
   const insets = useSafeAreaInsets();
   const theme = useThemeStore((s) => s.theme);
   const authUser = useAuthStore((s) => s.authUser);
-  const isPeerBlocked = useAuthStore((s) => Boolean(id && s.blockedPeerIds.includes(String(id))));
-  const messages = useChatStore((s) => s.messages);
+  const peerIdStr = id ? String(id) : '';
+  const isPeerBlocked = useAuthStore((s) => Boolean(peerIdStr && s.blockedPeerIds.includes(peerIdStr)));
+  const messages = useChatStore((s) => (peerIdStr ? s.messagesByUser[peerIdStr] || EMPTY_MESSAGES : EMPTY_MESSAGES));
   const getMessages = useChatStore((s) => s.getMessages);
   const loadOlderMessages = useChatStore((s) => s.loadOlderMessages);
   const hasMoreOlder = useChatStore((s) => (id ? s.hasMoreOlderByUser[id] === true : false));
@@ -127,6 +129,8 @@ export default function ChatConversationScreen() {
   } | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const markReadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [justReceivedIncoming, setJustReceivedIncoming] = useState(false);
 
   const flatListRef = useRef<FlatList<ChatTimelineRow>>(null);
   const chatBlurTargetRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -238,7 +242,9 @@ export default function ChatConversationScreen() {
   }, [messages, firstUnreadId, authUser?._id]);
 
   const reversedRowsRef = useRef(reversedRows);
-  reversedRowsRef.current = reversedRows;
+  useEffect(() => {
+    reversedRowsRef.current = reversedRows;
+  }, [reversedRows]);
 
   // Automatically close chat screen if peer becomes mutually blocked
   useEffect(() => {
@@ -318,6 +324,10 @@ export default function ChatConversationScreen() {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
       }
+      if (markReadTimerRef.current) {
+        clearTimeout(markReadTimerRef.current);
+        markReadTimerRef.current = null;
+      }
       useVoicePlayerStore.getState().stop();
       if (id && useChatStore.getState().selectedUser?._id === id) {
         setSelectedUser(null);
@@ -369,31 +379,35 @@ export default function ChatConversationScreen() {
       initialUnreadCountRef.current = 0;
 
       const peerIdToMark = String(id);
-      const timer = setTimeout(() => {
+      if (markReadTimerRef.current) {
+        clearTimeout(markReadTimerRef.current);
+      }
+      markReadTimerRef.current = setTimeout(() => {
+        markReadTimerRef.current = null;
         if (useChatStore.getState().selectedUser?._id === peerIdToMark) {
           markMessageAsRead(peerIdToMark, unreadIds.length > 0 ? unreadIds : undefined);
         }
       }, 340);
-      return () => clearTimeout(timer);
     }
-    return undefined;
-  }, [messages, id, authUser, markMessageAsRead]);
+  }, [messages, id, authUser, markMessageAsRead, firstUnreadId]);
 
   // Track newest live message; scroll to bottom ONLY if user was scrolled up (never jitter at offset 0)
   const newestItem = reversedRows[0]?.message;
   const newestKey = newestItem ? newestItem.localId || newestItem._id : null;
-  const justReceivedIncoming = Boolean(
-    newestItem &&
-      newestItem.senderId !== authUser?._id &&
-      newestItem.clientCreatedAt &&
-      Date.now() - newestItem.clientCreatedAt < 1500
-  );
 
   useEffect(() => {
     if (!newestItem || !newestKey) return;
 
+    const isMine = newestItem.senderId === authUser?._id;
+    let incomingPulseTimer: ReturnType<typeof setTimeout> | null = null;
+    if (!isMine && newestItem.clientCreatedAt && Date.now() - newestItem.clientCreatedAt < 1500) {
+      setJustReceivedIncoming(true);
+      incomingPulseTimer = setTimeout(() => setJustReceivedIncoming(false), 1500);
+    } else {
+      setJustReceivedIncoming(false);
+    }
+
     if (lastNewestKeyRef.current && newestKey !== lastNewestKeyRef.current) {
-      const isMine = newestItem.senderId === authUser?._id;
       if (isMine) {
         if (isScrolledUpRef.current) {
           flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
@@ -406,6 +420,9 @@ export default function ChatConversationScreen() {
       }
     }
     lastNewestKeyRef.current = newestKey;
+    return () => {
+      if (incomingPulseTimer) clearTimeout(incomingPulseTimer);
+    };
   }, [newestKey, newestItem, authUser?._id]);
 
   const handleListScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -625,7 +642,9 @@ export default function ChatConversationScreen() {
   );
 
   const selectedUserRef = useRef(selectedUser);
-  selectedUserRef.current = selectedUser;
+  useEffect(() => {
+    selectedUserRef.current = selectedUser;
+  }, [selectedUser]);
 
   const handlePressCallLog = useCallback(
     (callType: 'voice' | 'video') => {
@@ -793,7 +812,7 @@ export default function ChatConversationScreen() {
 
       <KeyboardAvoidingView
         style={[styles.keyboardAvoid, { backgroundColor: theme.base100 }]}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
       >
         {/* Subtle tiled chat wallpaper (BitmapShader repeat — zero offscreen FBO allocation on mount) */}

@@ -217,20 +217,44 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
     socket.off('unfriendNotify');
 
     socket.on('newFriendship', (newFriendship: FriendRequest) => {
+      if (!newFriendship?._id) return;
       if (useAuthStore.getState().blockedPeerIds.includes(newFriendship.requester?._id)) return;
       const myId = useAuthStore.getState().authUser?._id;
-      const updated = [...get().pendingRequests, newFriendship];
-      set({ pendingRequests: updated });
-      if (myId) setCachedPendingRequests(myId, updated);
+      let nextList: FriendRequest[] | null = null;
+      set((state) => {
+        if (state.pendingRequests.some((r) => String(r._id) === String(newFriendship._id))) {
+          return state;
+        }
+        nextList = [...state.pendingRequests, newFriendship];
+        return { pendingRequests: nextList };
+      });
+      if (myId && nextList) setCachedPendingRequests(myId, nextList);
     });
 
     socket.on('acceptedFriendship', () => {
+      lastFriendsFetchedAtMs = 0;
       get().getFriends(true);
     });
 
-    socket.on('unfriendNotify', () => {
-      get().getFriends(true);
-      useChatStore.getState().setSelectedUser(null);
+    socket.on('unfriendNotify', async (payload?: string | { userId?: string; peerId?: string; by?: string }) => {
+      lastFriendsFetchedAtMs = 0;
+      const unfriendedId =
+        typeof payload === 'string'
+          ? payload
+          : payload?.userId || payload?.peerId || payload?.by || '';
+      await get().getFriends(true);
+      const selected = useChatStore.getState().selectedUser;
+      if (!selected?._id) return;
+      if (unfriendedId) {
+        if (String(selected._id) === String(unfriendedId)) {
+          useChatStore.getState().setSelectedUser(null);
+        }
+      } else {
+        const stillFriend = get().friends.some((f) => String(f._id) === String(selected._id));
+        if (!stillFriend) {
+          useChatStore.getState().setSelectedUser(null);
+        }
+      }
     });
   },
 

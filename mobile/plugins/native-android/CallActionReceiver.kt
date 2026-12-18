@@ -4,7 +4,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.telecom.DisconnectCause
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CallActionReceiver : BroadcastReceiver() {
   companion object {
@@ -15,6 +18,7 @@ class CallActionReceiver : BroadcastReceiver() {
 
   override fun onReceive(context: Context, intent: Intent?) {
     if (intent == null) return
+    val appCtx = context.applicationContext
     when (intent.action) {
       ACTION_PIP_TOGGLE_MIC -> {
         if (NativeLiveKitEngine.isCallActive()) {
@@ -25,19 +29,38 @@ class CallActionReceiver : BroadcastReceiver() {
         return
       }
       ACTION_PIP_END_CALL -> {
+        val pending = goAsync()
+        val finished = AtomicBoolean(false)
+        val finishOnce = {
+          if (finished.compareAndSet(false, true)) {
+            try { pending.finish() } catch (_: Throwable) {}
+          }
+        }
+        Handler(Looper.getMainLooper()).postDelayed(finishOnce, 3500L)
         if (NativeLiveKitEngine.isCallActive()) {
-          NativeLiveKitEngine.endCall(context, notifyRemote = true, reason = "ended")
+          NativeLiveKitEngine.endCall(appCtx, notifyRemote = true, reason = "ended")
         } else {
           CallPushBridge.emitCallControlEvent("end_call")
           if (!CallPushBridge.isReactContextActive() || !CallPushBridge.isCallActiveForPip) {
-            CallPushBridge.stopCallForegroundService(context)
+            CallPushBridge.stopCallForegroundService(appCtx)
           }
         }
+        Handler(Looper.getMainLooper()).postDelayed(finishOnce, 900L)
         return
       }
       ACTION_DECLINE_CALL -> Unit
       else -> return
     }
+
+    val pending = goAsync()
+    val finished = AtomicBoolean(false)
+    val finishOnce = {
+      if (finished.compareAndSet(false, true)) {
+        try { pending.finish() } catch (_: Throwable) {}
+      }
+    }
+    // Always bound goAsync() well under Android's 10s BroadcastReceiver ANR limit
+    Handler(Looper.getMainLooper()).postDelayed(finishOnce, 4500L)
 
     val callerId = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_ID)?.trim().orEmpty()
     val callerName = intent.getStringExtra(CallPushBridge.EXTRA_CALLER_NAME)?.trim().orEmpty()
@@ -49,17 +72,10 @@ class CallActionReceiver : BroadcastReceiver() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       ChatterConnectionService.endCall(callId.ifEmpty { null }, DisconnectCause.REJECTED)
     }
-    CallPushBridge.dismissIncomingCall(context, callId.ifEmpty { null }, markCancelled = true)
-    NativeLiveKitEngine.handleRemoteCancelled(context, callId.ifEmpty { null })
+    CallPushBridge.dismissIncomingCall(appCtx, callId.ifEmpty { null }, markCancelled = true)
+    NativeLiveKitEngine.handleRemoteCancelled(appCtx, callId.ifEmpty { null })
 
     if (callerId.isNotEmpty()) {
-      CallPushBridge.sendNativeCallSignal(
-        context = context.applicationContext,
-        action = "decline",
-        callerId = callerId,
-        callId = callId,
-        signalToken = signalToken,
-      )
       CallPushBridge.dispatchAction(
         NativeCallActionPayload(
           action = "decline",
@@ -71,6 +87,16 @@ class CallActionReceiver : BroadcastReceiver() {
           signalToken = signalToken,
         )
       )
+      CallPushBridge.sendNativeCallSignal(
+        context = appCtx,
+        action = "decline",
+        callerId = callerId,
+        callId = callId,
+        signalToken = signalToken,
+        onComplete = finishOnce,
+      )
+    } else {
+      finishOnce()
     }
   }
 }

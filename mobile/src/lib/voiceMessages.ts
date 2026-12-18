@@ -129,6 +129,10 @@ export function clearAllLocalVoiceFiles(): boolean {
   return clearAllNativeVoiceFiles();
 }
 
+export async function stopVoicePlayback(): Promise<void> {
+  useVoicePlayerStore.getState().stop();
+}
+
 interface VoicePlayerState {
   activeMessageId: string | null;
   activeUri: string | null;
@@ -155,6 +159,54 @@ function stopPlaybackPolling() {
     clearInterval(playbackPollTimer);
     playbackPollTimer = null;
   }
+}
+
+function startPlaybackPolling(
+  messageId: string,
+  get: () => VoicePlayerState,
+  set: (partial: Partial<VoicePlayerState>) => void
+) {
+  stopPlaybackPolling();
+  let stoppedTicks = 0;
+  playbackPollTimer = setInterval(() => {
+    const st = getNativeVoicePlaybackStatus();
+    const cur = get();
+    if (cur.activeMessageId !== messageId) {
+      stopPlaybackPolling();
+      return;
+    }
+    if (
+      st.completed ||
+      (!st.isPlaying && st.durationMs > 0 && st.positionMs >= st.durationMs - 150)
+    ) {
+      stopPlaybackPolling();
+      const cb = onEndedCallback;
+      onEndedCallback = null;
+      set({ isPlaying: false, positionMs: 0 });
+      cb?.();
+      return;
+    }
+    if (!st.isPlaying) {
+      stoppedTicks += 1;
+      if (stoppedTicks >= 2) {
+        stopPlaybackPolling();
+        onEndedCallback = null;
+        set({
+          isPlaying: false,
+          positionMs: st.positionMs,
+          durationMs: st.durationMs > 0 ? st.durationMs : cur.durationMs,
+        });
+        return;
+      }
+    } else {
+      stoppedTicks = 0;
+    }
+    set({
+      isPlaying: st.isPlaying,
+      positionMs: st.positionMs,
+      durationMs: st.durationMs > 0 ? st.durationMs : cur.durationMs,
+    });
+  }, 90);
 }
 
 export const useVoicePlayerStore = create<VoicePlayerState>((set, get) => ({
@@ -189,28 +241,7 @@ export const useVoicePlayerStore = create<VoicePlayerState>((set, get) => ({
       if (resumed) {
         onEndedCallback = onEnded || null;
         set({ isPlaying: true });
-        stopPlaybackPolling();
-        playbackPollTimer = setInterval(() => {
-          const st = getNativeVoicePlaybackStatus();
-          const cur = get();
-          if (cur.activeMessageId !== messageId) {
-            stopPlaybackPolling();
-            return;
-          }
-          if (st.completed || (!st.isPlaying && st.durationMs > 0 && st.positionMs >= st.durationMs - 150)) {
-            stopPlaybackPolling();
-            const cb = onEndedCallback;
-            onEndedCallback = null;
-            set({ isPlaying: false, positionMs: 0 });
-            cb?.();
-            return;
-          }
-          set({
-            isPlaying: st.isPlaying,
-            positionMs: st.positionMs,
-            durationMs: st.durationMs > 0 ? st.durationMs : cur.durationMs,
-          });
-        }, 90);
+        startPlaybackPolling(messageId, get, set);
         return true;
       }
     }
@@ -233,27 +264,7 @@ export const useVoicePlayerStore = create<VoicePlayerState>((set, get) => ({
       durationMs: initStatus.durationMs > 0 ? initStatus.durationMs : fallbackDurationMs,
     });
 
-    playbackPollTimer = setInterval(() => {
-      const st = getNativeVoicePlaybackStatus();
-      const cur = get();
-      if (cur.activeMessageId !== messageId) {
-        stopPlaybackPolling();
-        return;
-      }
-      if (st.completed || (!st.isPlaying && st.durationMs > 0 && st.positionMs >= st.durationMs - 150)) {
-        stopPlaybackPolling();
-        const cb = onEndedCallback;
-        onEndedCallback = null;
-        set({ isPlaying: false, positionMs: 0 });
-        cb?.();
-        return;
-      }
-      set({
-        isPlaying: st.isPlaying,
-        positionMs: st.positionMs,
-        durationMs: st.durationMs > 0 ? st.durationMs : cur.durationMs,
-      });
-    }, 90);
+    startPlaybackPolling(messageId, get, set);
 
     return true;
   },

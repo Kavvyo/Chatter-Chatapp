@@ -275,7 +275,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = React.memo(({ onSelec
             initialNumToRender={16}
             maxToRenderPerBatch={12}
             windowSize={5}
-            removeClippedSubviews
+            removeClippedSubviews={false}
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.gridContent}
             columnWrapperStyle={styles.gridColumn}

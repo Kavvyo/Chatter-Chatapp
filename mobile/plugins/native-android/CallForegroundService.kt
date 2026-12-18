@@ -270,17 +270,26 @@ class CallForegroundService : Service() {
       isOngoingForegroundActive = false
       hasMicrophoneFgsCapability = false
       hasCameraFgsCapability = false
+      // Unblock any coroutines awaiting ongoing FGS readiness immediately on stop
+      val waiters = ArrayList(ongoingReadyWaiters)
+      ongoingReadyWaiters.clear()
+      for (cb in waiters) {
+        try { cb() } catch (_: Throwable) {}
+      }
       try {
         if (needsContractFulfillment) {
-          // On Android 12–16, calling stopService() before a queued startForegroundService()
-          // executes startForeground() throws ForegroundServiceDidNotStartInTimeException,
-          // and background startService() throws IllegalStateException — so always use
-          // ContextCompat.startForegroundService(ACTION_STOP) so onStartCommand satisfies
-          // startForeground() on the silent channel and immediately stops itself cleanly!
+          // A queued startForegroundService() has not yet called startForeground(); deliver
+          // ACTION_STOP via startService() if allowed or let the queued intent observe fgsStopEpoch!
           val stopIntent = Intent(appCtx, CallForegroundService::class.java).apply {
             action = ACTION_STOP
           }
-          ContextCompat.startForegroundService(appCtx, stopIntent)
+          try {
+            appCtx.startService(stopIntent)
+          } catch (_: Throwable) {
+            // Do NOT issue a second startForegroundService() from background (can throw
+            // ForegroundServiceStartNotAllowedException on Android 12+); the queued start intent
+            // already checks fgsStopEpoch / isIncomingMode and stops itself cleanly!
+          }
         } else {
           appCtx.stopService(Intent(appCtx, CallForegroundService::class.java))
         }
@@ -302,8 +311,16 @@ class CallForegroundService : Service() {
   private var cpuWakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private val serviceHandler = Handler(Looper.getMainLooper())
+  @Volatile
+  private var latestStartId: Int = -1
+  @Volatile
+  private var activeIncomingCallId: String = ""
   private val incomingTimeoutRunnable = Runnable {
-    if (isIncomingMode) {
+    if (isIncomingMode && !isOngoingForegroundActive) {
+      val timedOutId = activeIncomingCallId
+      if (timedOutId.isNotEmpty()) {
+        CallPushBridge.dismissIncomingCall(applicationContext, timedOutId, markCancelled = false)
+      }
       stopSelfSafely()
     }
   }
@@ -311,11 +328,12 @@ class CallForegroundService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    latestStartId = startId
     if (intent == null || intent.action == ACTION_STOP) {
       if (awaitingStartForeground.getAndSet(false)) {
         promoteMinimalSilentForeground()
       }
-      stopSelfSafely()
+      stopSelfSafely(startId)
       return START_NOT_STICKY
     }
 
@@ -330,7 +348,7 @@ class CallForegroundService : Service() {
         if (awaitingStartForeground.getAndSet(false)) {
           promoteMinimalSilentForeground()
         }
-        stopSelfSafely()
+        stopSelfSafely(startId)
       }
       return START_NOT_STICKY
     }
@@ -355,9 +373,10 @@ class CallForegroundService : Service() {
       // and immediately stop the service.
       if (!isIncomingMode || CallPushBridge.isCallCancelled(callId)) {
         promoteMinimalSilentForeground()
-        stopSelfSafely()
+        stopSelfSafely(startId)
         return START_NOT_STICKY
       }
+      activeIncomingCallId = callId
 
       acquireLocks()
       val notification = CallPushBridge.buildIncomingCallNotification(
@@ -408,7 +427,7 @@ class CallForegroundService : Service() {
       if (awaitingStartForeground.getAndSet(false)) {
         promoteMinimalSilentForeground()
       }
-      stopSelfSafely()
+      stopSelfSafely(startId)
       return START_NOT_STICKY
     }
 
@@ -441,7 +460,8 @@ class CallForegroundService : Service() {
       connectedAtMs = connectedAtMs,
     )
 
-    val appliedMask = promoteToForeground(notification, wantCamera = hasCamera || callType == "video")
+    // Only claim FOREGROUND_SERVICE_TYPE_CAMERA when the camera is actually enabled
+    val appliedMask = promoteToForeground(notification, wantCamera = hasCamera)
     if (appliedMask >= 0) {
       isRunning = true
       val hasMic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -486,7 +506,9 @@ class CallForegroundService : Service() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       val masks = mutableListOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
       if (hasRecordAudio) masks.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-      masks.add(0)
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        masks.add(0)
+      }
       for (mask in masks.distinct()) {
         try {
           ServiceCompat.startForeground(this, ONGOING_CALL_NOTIFICATION_ID, notif, mask)
@@ -517,7 +539,9 @@ class CallForegroundService : Service() {
       if (hasRecordAudio) {
         masks.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
       }
-      masks.add(0)
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        masks.add(0)
+      }
       for (notif in notifCandidates) {
         for (mask in masks.distinct()) {
           try {
@@ -811,13 +835,14 @@ class CallForegroundService : Service() {
     wifiLock = null
   }
 
-  private fun stopSelfSafely() {
+  private fun stopSelfSafely(startId: Int = latestStartId) {
     serviceHandler.removeCallbacks(incomingTimeoutRunnable)
     isRunning = false
     isIncomingMode = false
     isOngoingForegroundActive = false
     hasMicrophoneFgsCapability = false
     hasCameraFgsCapability = false
+    activeIncomingCallId = ""
     releaseLocks()
     try {
       ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -829,7 +854,11 @@ class CallForegroundService : Service() {
       nm?.cancel(CallPushBridge.CALL_NOTIFICATION_ID)
     } catch (_: Throwable) {
     }
-    stopSelf()
+    if (startId >= 0) {
+      stopSelf(startId)
+    } else {
+      stopSelf()
+    }
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {

@@ -2,23 +2,7 @@ import {
   NativeEventEmitter,
   NativeModules,
   Platform,
-  UIManager,
-  requireNativeComponent,
-  type ViewProps,
 } from 'react-native';
-
-export interface TextureVideoViewProps extends ViewProps {
-  streamURL?: string;
-  mirror?: boolean;
-  cornerRadius?: number;
-}
-
-export const NativeTextureVideoView =
-  Platform.OS === 'android' &&
-  typeof UIManager.getViewManagerConfig === 'function' &&
-  Boolean(UIManager.getViewManagerConfig('ChatterTextureVideoView'))
-    ? requireNativeComponent<TextureVideoViewProps>('ChatterTextureVideoView')
-    : null;
 
 export interface NativeCallActionPayload {
   action: 'accept' | 'decline' | 'ring' | 'prewarm' | 'cancel_prewarm' | 'call_cancelled';
@@ -291,6 +275,52 @@ export interface NativeCallStateEvent {
   isMicMuted: boolean;
   isCameraOff: boolean;
   isSpeakerOn: boolean;
+  localOnHold?: boolean;
+  remoteOnHold?: boolean;
+  lastEndReason?: string;
+  lastEndedRoomName?: string;
+}
+
+function normalizeNativeCallStatePayload(payload: any): NativeCallStateEvent {
+  return {
+    active: Boolean(payload?.active),
+    roomName: typeof payload?.roomName === 'string' ? payload.roomName : '',
+    peerId: typeof payload?.peerId === 'string' ? payload.peerId : '',
+    peerName: typeof payload?.peerName === 'string' ? payload.peerName : '',
+    peerAvatar: typeof payload?.peerAvatar === 'string' ? payload.peerAvatar : '',
+    callType: payload?.callType === 'voice' || payload?.callType === 'audio' ? 'voice' : 'video',
+    isCaller: Boolean(payload?.isCaller),
+    callAccepted: Boolean(payload?.callAccepted),
+    status: typeof payload?.status === 'string' ? payload.status : 'idle',
+    connectedAtMs: typeof payload?.connectedAtMs === 'number' ? payload.connectedAtMs : 0,
+    isMicMuted: Boolean(payload?.isMicMuted),
+    isCameraOff: Boolean(payload?.isCameraOff),
+    isSpeakerOn: Boolean(payload?.isSpeakerOn),
+    localOnHold: Boolean(payload?.localOnHold),
+    remoteOnHold: Boolean(payload?.remoteOnHold),
+    lastEndReason: typeof payload?.lastEndReason === 'string' ? payload.lastEndReason : '',
+    lastEndedRoomName: typeof payload?.lastEndedRoomName === 'string' ? payload.lastEndedRoomName : '',
+  };
+}
+
+export async function getNativeCallState(): Promise<NativeCallStateEvent | null> {
+  if (!nativeModule?.getNativeCallState) return null;
+  try {
+    const payload = await nativeModule.getNativeCallState();
+    return payload && typeof payload === 'object' ? normalizeNativeCallStatePayload(payload) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getNativeCallDiagnostics(): Promise<string[]> {
+  if (!nativeModule?.getCallDiagnostics) return [];
+  try {
+    const list = await nativeModule.getCallDiagnostics();
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
 }
 
 export function subscribeNativeCallStateChanged(
@@ -298,21 +328,7 @@ export function subscribeNativeCallStateChanged(
 ): () => void {
   if (!emitter) return () => {};
   const sub = emitter.addListener('onNativeCallStateChanged', (payload: any) => {
-    listener({
-      active: Boolean(payload?.active),
-      roomName: typeof payload?.roomName === 'string' ? payload.roomName : '',
-      peerId: typeof payload?.peerId === 'string' ? payload.peerId : '',
-      peerName: typeof payload?.peerName === 'string' ? payload.peerName : '',
-      peerAvatar: typeof payload?.peerAvatar === 'string' ? payload.peerAvatar : '',
-      callType: payload?.callType === 'voice' || payload?.callType === 'audio' ? 'voice' : 'video',
-      isCaller: Boolean(payload?.isCaller),
-      callAccepted: Boolean(payload?.callAccepted),
-      status: typeof payload?.status === 'string' ? payload.status : 'idle',
-      connectedAtMs: typeof payload?.connectedAtMs === 'number' ? payload.connectedAtMs : 0,
-      isMicMuted: Boolean(payload?.isMicMuted),
-      isCameraOff: Boolean(payload?.isCameraOff),
-      isSpeakerOn: Boolean(payload?.isSpeakerOn),
-    });
+    listener(normalizeNativeCallStatePayload(payload));
   });
   return () => {
     try {
@@ -784,4 +800,29 @@ export function subscribeNativeNetworkChanged(
       // ignore
     }
   };
+}
+
+export function recordNativeDiagnostic(
+  tag: string,
+  message: string,
+  level: 'info' | 'warn' | 'error' = 'info'
+): void {
+  if (!nativeModule?.recordDiagnostic) return;
+  try {
+    nativeModule.recordDiagnostic(tag, message, level);
+  } catch {
+    // ignore
+  }
+}
+
+export function triggerNativeDiagnosticUpload(
+  trigger: 'call_failure' | 'js_error' | 'manual' = 'js_error',
+  reason = ''
+): void {
+  if (!nativeModule?.triggerDiagnosticUpload) return;
+  try {
+    nativeModule.triggerDiagnosticUpload(trigger, reason);
+  } catch {
+    // ignore
+  }
 }

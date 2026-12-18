@@ -22,18 +22,33 @@ export function optimizeCloudinaryUrl(secureUrl, { preserveGif = false } = {}) {
     return secureUrl.replace('/image/upload/', '/image/upload/f_auto,q_auto:good/');
 }
 
+const IMAGE_DATA_URI_RE = /^data:image\/(?:jpeg|jpg|png|webp|gif|heic|heif|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+export function isValidImageDataUri(value) {
+    return typeof value === 'string' && value.length <= 15 * 1024 * 1024 && IMAGE_DATA_URI_RE.test(value.trim());
+}
+
 /**
  * Validates that a client-supplied pre-uploaded imageUrl belongs to our Cloudinary account.
  */
 export function isTrustedCloudinaryUrl(url) {
     if (typeof url !== 'string') return false;
     const trimmed = url.trim();
-    if (!trimmed.startsWith('https://res.cloudinary.com/')) return false;
-    const cloudName = process.env.CLOUDINARY_CLOUDNAME;
-    if (cloudName && !trimmed.startsWith(`https://res.cloudinary.com/${cloudName}/`)) {
+    if (!trimmed || trimmed.length > 1024) return false;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') {
+            return false;
+        }
+        if (parsed.pathname.includes('..') || parsed.pathname.includes('\\')) {
+            return false;
+        }
+        const cloudName = process.env.CLOUDINARY_CLOUDNAME?.trim();
+        if (!cloudName) return false;
+        return parsed.pathname.startsWith(`/${cloudName}/`);
+    } catch {
         return false;
     }
-    return trimmed.length <= 1024;
 }
 
 /**
@@ -75,7 +90,10 @@ export function uploadChatImageBuffer(buffer, contentType = 'image/jpeg') {
  * Uploads a legacy data: URI image to Cloudinary with the same 1600px cap & quality optimization.
  */
 export async function uploadChatImageDataUri(dataUri) {
-    const isGif = typeof dataUri === 'string' && dataUri.startsWith('data:image/gif');
+    if (!isValidImageDataUri(dataUri)) {
+        throw new Error('Invalid image data URI');
+    }
+    const isGif = dataUri.trim().toLowerCase().startsWith('data:image/gif');
     const result = await cloudinary.uploader.upload(dataUri, {
         folder: 'chatter/chat-images',
         resource_type: 'image',

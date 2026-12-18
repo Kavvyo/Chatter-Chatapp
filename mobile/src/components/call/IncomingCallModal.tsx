@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Animated, AppState, Easing, Keyboard, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { Animated, Easing, Keyboard, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Phone, PhoneOff, Video } from 'lucide-react-native';
@@ -10,47 +10,18 @@ import { CallFullScreenBackdrop } from './CallFullScreenBackdrop';
 export const IncomingCallModal = React.memo(function IncomingCallModal() {
   const insets = useSafeAreaInsets();
   const receivingCall = useCallStore((s) => s.receivingCall);
+  const incomingHandoffVisible = useCallStore((s) => s.incomingHandoffVisible);
   const caller = useCallStore((s) => s.caller);
   const callerName = useCallStore((s) => s.callerName);
   const callerAvatar = useCallStore((s) => s.callerAvatar);
   const callType = useCallStore((s) => s.callType);
   const callAccepted = useCallStore((s) => s.callAccepted);
-  const nativeCallActive = useCallStore((s) => s.nativeCallActive);
   const answerCall = useCallStore((s) => s.answerCall);
   const rejectCall = useCallStore((s) => s.rejectCall);
 
   const ringAnim = useRef(new Animated.Value(0)).current;
-  const wasRingingRef = useRef(false);
-  const [holdingForNative, setHoldingForNative] = useState(false);
-
   const isRinging = Boolean(receivingCall && !callAccepted);
-  if (isRinging) {
-    wasRingingRef.current = true;
-  }
-
-  useEffect(() => {
-    if (isRinging) {
-      setHoldingForNative(false);
-      return;
-    }
-    if (wasRingingRef.current && callAccepted && nativeCallActive) {
-      wasRingingRef.current = false;
-      setHoldingForNative(true);
-      const timer = setTimeout(() => setHoldingForNative(false), 550);
-      const sub = AppState.addEventListener('change', (state) => {
-        if (state !== 'active') {
-          setHoldingForNative(false);
-        }
-      });
-      return () => {
-        clearTimeout(timer);
-        sub.remove();
-      };
-    }
-    wasRingingRef.current = false;
-    setHoldingForNative(false);
-  }, [isRinging, callAccepted, nativeCallActive]);
-
+  const holdingForNative = Boolean(incomingHandoffVisible && !isRinging);
   const visible = isRinging || holdingForNative;
 
   useEffect(() => {

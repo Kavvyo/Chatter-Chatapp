@@ -501,8 +501,11 @@ export default function ChatsTab() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([getFriends(true), fetchUnreadCounts()]);
-    setRefreshing(false);
+    try {
+      await Promise.all([getFriends(true), fetchUnreadCounts()]);
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   // Build conversation items: visible conversations exclude PIN-hidden chats;
@@ -824,7 +827,7 @@ export default function ChatsTab() {
             maxToRenderPerBatch={10}
             updateCellsBatchingPeriod={16}
             windowSize={7}
-            removeClippedSubviews={Platform.OS === 'android'}
+            removeClippedSubviews={false}
             contentContainerStyle={[
               styles.listContent,
               { paddingBottom: Math.max(insets.bottom, 12) + 96 },
@@ -938,7 +941,7 @@ export default function ChatsTab() {
                 initialNumToRender={12}
                 maxToRenderPerBatch={10}
                 windowSize={7}
-                removeClippedSubviews={Platform.OS === 'android'}
+                removeClippedSubviews={false}
                 renderItem={renderPickerFriendItem}
                 ListEmptyComponent={
                   <View style={styles.pickerEmpty}>
