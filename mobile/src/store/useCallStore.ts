@@ -346,24 +346,70 @@ export const useCallStore = create<CallState>((set, get) => ({
         connectedAtMs: 0,
       });
 
-      const res = await axiosInstance.post(
-        '/livekit/call',
-        {
-          targetUserId: userToCall._id,
-          callType: type,
-          roomName,
-        },
-        { timeout: 12000 }
-      );
+      const callPayload = {
+        userToCall: userToCall._id,
+        roomName,
+        callType: type,
+        name: authUser.fullName || 'User',
+        avatar: authUser.profilePic || '',
+        receiverName: userToCall.fullName || 'User',
+      };
+
+      const socket = useAuthStore.getState().socket;
+      let data: any = null;
+
+      if (socket?.connected) {
+        data = await new Promise<any>((resolve) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(null);
+            }
+          }, 3500);
+          socket.emit('callUser', callPayload, (ack: any) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(ack || null);
+            }
+          });
+        });
+      }
 
       if (myGen !== callGeneration || get().roomName !== roomName || !get().nativeCallActive) {
         return;
       }
 
-      const data = res.data || {};
-      if (data.token && data.url) {
-        setNativeCallCredentials(roomName, String(data.url), String(data.token));
+      if (!data || (!data.ok && !data.reason)) {
+        const res = await axiosInstance.post('/livekit/call', callPayload, { timeout: 12000 });
+        data = res.data || {};
       }
+
+      if (myGen !== callGeneration || get().roomName !== roomName || !get().nativeCallActive) {
+        return;
+      }
+
+      if (data.ok === false || !data.token || !data.url) {
+        const reason = data.reason || 'failed';
+        const msg =
+          reason === 'busy'
+            ? 'User is busy on another call'
+            : data.message || 'Could not start call. Please check your connection.';
+        if (get().nativeCallActive) {
+          endNativeCall(false, reason);
+        }
+        set({ ...INITIAL_CALL_STATE });
+        if (reason !== 'cancelled') {
+          useToastStore.getState().showToast(msg, reason === 'busy' ? 'info' : 'error');
+        }
+        return;
+      }
+
+      if (typeof data.peerScreenshotPrivacy === 'boolean') {
+        set({ callerScreenshotPrivacy: data.peerScreenshotPrivacy });
+      }
+      setNativeCallCredentials(roomName, String(data.url), String(data.token));
       if (data.signalToken) {
         set({ pendingSignalToken: String(data.signalToken) });
       }

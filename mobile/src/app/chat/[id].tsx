@@ -812,7 +812,7 @@ export default function ChatConversationScreen() {
 
       <KeyboardAvoidingView
         style={[styles.keyboardAvoid, { backgroundColor: theme.base100 }]}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
       >
         {/* Subtle tiled chat wallpaper (BitmapShader repeat — zero offscreen FBO allocation on mount) */}
