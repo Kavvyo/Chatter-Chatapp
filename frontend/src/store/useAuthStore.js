@@ -1,7 +1,7 @@
 import toast from 'react-hot-toast';
 import {io} from 'socket.io-client'
 import {create} from 'zustand';
-import {axiosInstanace} from '../lib/axios.js';
+import { axiosInstanace, clearWebAuthToken, getWebAuthToken } from '../lib/axios.js';
 import { useChatStore } from './useChatStore.js';
 import { useCallStore } from './useCallStore.js';
 import { useFriendsStore } from './useFriendsStore.js';
@@ -106,6 +106,7 @@ export const useAuthStore = create((set, get) => ({
 
         } catch (error) {
             console.log('Error in checkAuth: ', error);
+            clearWebAuthToken();
             set({ authUser: null, blockedPeerIds: [] });
         }
         finally{
@@ -147,6 +148,7 @@ export const useAuthStore = create((set, get) => ({
         } catch (error) {
             toast.error(error?.response?.data?.message || "Failed to log out");
         } finally {
+            clearWebAuthToken();
             set({ authUser: null, blockedPeerIds: [], onlineUsers: [], lastSeenMap: {} });
             get().disConnectSocket();
             useChatStore.getState().reset(prevUserId);
@@ -194,9 +196,13 @@ export const useAuthStore = create((set, get) => ({
 
         const socket = io(BASE_URL, {
             withCredentials: true,
-            auth: {
-                platform: "web",
-                foreground: typeof document === "undefined" ? true : document.visibilityState === "visible",
+            auth: (cb) => {
+                const token = getWebAuthToken();
+                cb({
+                    ...(token ? { token } : {}),
+                    platform: "web",
+                    foreground: typeof document === "undefined" ? true : document.visibilityState === "visible",
+                });
             },
             query: {
                 userId: authUser._id,
@@ -206,7 +212,8 @@ export const useAuthStore = create((set, get) => ({
                         ? "true"
                         : "false",
             },
-            transports: ["websocket", "polling"],
+            transports: ["polling", "websocket"],
+            upgrade: true,
             timeout: 15000,
             reconnection: true,
             reconnectionDelay: 250,
