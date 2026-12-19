@@ -123,11 +123,15 @@ const STATIC_ALLOWED_ORIGINS = new Set([
     "https://chatter-chatapp-production.up.railway.app",
 ]);
 
+const VERCEL_PREVIEW_ORIGIN_RE =
+    /^https:\/\/chatter-chatapp-[a-z0-9-]+-kavvyos-projects\.vercel\.app$/i;
+
 export function isAllowedOrigin(origin) {
     // Allow non-browser requests (native mobile apps, curl, server-to-server)
     if (!origin) return true;
     const normalized = String(origin).trim().replace(/\/+$/, "");
     if (STATIC_ALLOWED_ORIGINS.has(normalized)) return true;
+    if (VERCEL_PREVIEW_ORIGIN_RE.test(normalized)) return true;
     if (
         normalized.startsWith("http://localhost:") ||
         normalized.startsWith("http://127.0.0.1:") ||
