@@ -8,7 +8,8 @@ import { useFriendsStore } from './useFriendsStore.js';
 import { useStickerStore } from './useStickerStore.js';
 import { usePrivacyStore } from './usePrivacyStore.js';
 
-const BASE_URL = import.meta.env.MODE === "development" ? "http://localhost:5001": "/";
+const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "https://chatter-chatapp.duckdns.org").replace(/\/+$/, "");
+const BASE_URL = import.meta.env.MODE === "development" ? "http://localhost:5001" : BACKEND_URL;
 
 let webPresenceListenersBound = false;
 let webDisconnectGraceTimer = null;
