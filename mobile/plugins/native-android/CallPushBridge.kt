@@ -105,7 +105,7 @@ object CallPushBridge {
   const val CALL_NOTIFICATION_ID = 9901
   const val CALL_CHANNEL_ID = "incoming_calls_v2"
   const val PREFS_NAME = "chatter_call_prefs"
-  const val DEFAULT_API_URL = "https://chatter-chatapp-production.up.railway.app/api"
+  const val DEFAULT_API_URL = "https://chatter-chatapp.duckdns.org/api"
 
   const val KEY_FULL_SCREEN_CALLS = "full_screen_calls_enabled"
   const val KEY_MUTE_ALL_NOTIFICATIONS = "mute_all_notifications"
