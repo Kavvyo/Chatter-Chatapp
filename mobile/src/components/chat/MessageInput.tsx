@@ -19,12 +19,14 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import { useChatStore, type ReplyToSnapshot } from '../../store/useChatStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { useCallStore } from '../../store/useCallStore';
 import { useThemeStore } from '../../store/useThemeStore';
 import { useToastStore } from '../../store/useToastStore';
 import { triggerHaptic } from '../../lib/callAudio';
 import { markExternalActivityOpen } from '../../lib/callPush';
 import {
   cancelVoiceRecording,
+  deleteLocalVoiceFile,
   formatVoiceDuration,
   requestMicrophonePermission,
   resampleWaveform,
@@ -33,6 +35,7 @@ import {
   stopVoiceRecording,
   useVoicePlayerStore,
 } from '../../lib/voiceMessages';
+import type { ThemeColors } from '../../constants/themes';
 import { StickerPicker } from './StickerPicker';
 import { getReplyPreviewMeta } from './MessageBubble';
 import { LiquidGlassView } from '../ui/LiquidPrimitives';
@@ -41,6 +44,131 @@ export const PENDING_PICKER_CHAT_KEY = 'chatter_pending_image_chat_id';
 
 const LIVE_WAVE_INDICES = Array.from({ length: 28 }, (_, i) => i);
 
+interface VoiceRecordingBarProps {
+  theme: ThemeColors;
+  cardBg: string;
+  recordingStartMsRef: React.RefObject<number>;
+  recordedAmpsRef: React.RefObject<number[]>;
+  selectedPeerId?: string;
+  onCancel: () => void;
+  onFinish: () => void;
+}
+
+/**
+ * Isolated recording leaf so the 100ms amplitude + timer ticker ONLY re-renders
+ * the waveform bar rather than the full MessageInput & StickerPicker tree.
+ */
+const VoiceRecordingBar: React.FC<VoiceRecordingBarProps> = React.memo(
+  ({ theme, cardBg, recordingStartMsRef, recordedAmpsRef, selectedPeerId, onCancel, onFinish }) => {
+    const [elapsedMs, setElapsedMs] = useState(0);
+    const [liveBars, setLiveBars] = useState<number[]>([]);
+    const dotPulse = useRef(new Animated.Value(1)).current;
+    const lastEmitRef = useRef(Date.now());
+    const onFinishRef = useRef(onFinish);
+
+    useEffect(() => {
+      onFinishRef.current = onFinish;
+    }, [onFinish]);
+
+    useEffect(() => {
+      const loop = Animated.loop(
+        Animated.sequence([
+          Animated.timing(dotPulse, { toValue: 0.25, duration: 500, useNativeDriver: true }),
+          Animated.timing(dotPulse, { toValue: 1, duration: 500, useNativeDriver: true }),
+        ])
+      );
+      loop.start();
+      return () => {
+        loop.stop();
+        dotPulse.setValue(1);
+      };
+    }, [dotPulse]);
+
+    useEffect(() => {
+      const timer = setInterval(() => {
+        const elapsed = Date.now() - recordingStartMsRef.current;
+        const amp = sampleVoiceRecordingAmplitude();
+        recordedAmpsRef.current.push(amp);
+        setElapsedMs(elapsed);
+        setLiveBars((prev) => [...prev.slice(-27), Math.max(12, amp)]);
+
+        const nowMs = Date.now();
+        const sock = useAuthStore.getState().socket;
+        if (sock && selectedPeerId && nowMs - lastEmitRef.current >= 2500) {
+          sock.emit('typing', { to: selectedPeerId, activity: 'recording' });
+          lastEmitRef.current = nowMs;
+        }
+
+        if (elapsed >= 5 * 60 * 1000) {
+          onFinishRef.current();
+        }
+      }, 100);
+      return () => clearInterval(timer);
+    }, [recordingStartMsRef, recordedAmpsRef, selectedPeerId]);
+
+    return (
+      <LiquidGlassView
+        strong
+        borderRadius={26}
+        style={styles.recordingCardWrap}
+        contentStyle={styles.recordingCard}
+        tintOverlayColor={cardBg}
+      >
+        <TouchableOpacity
+          onPress={onCancel}
+          style={[styles.recordCancelBtn, { backgroundColor: theme.error + '1c' }]}
+          activeOpacity={0.75}
+          accessibilityLabel="Cancel voice recording"
+        >
+          <Trash2 size={19} color={theme.error} />
+        </TouchableOpacity>
+
+        <View style={styles.recordCenter}>
+          <View style={styles.recordTimerRow}>
+            <Animated.View style={[styles.recordRedDot, { opacity: dotPulse }]} />
+            <Text style={[styles.recordTimerText, { color: theme.baseContent }]}>
+              {formatVoiceDuration(elapsedMs)}
+            </Text>
+          </View>
+          <View style={styles.liveWaveRow}>
+            {LIVE_WAVE_INDICES.map((i) => {
+              const amp = liveBars[liveBars.length - 28 + i] ?? 12;
+              const h = Math.max(4, Math.round((amp / 100) * 22));
+              return (
+                <View
+                  key={i}
+                  style={[
+                    styles.liveWaveBar,
+                    {
+                      height: h,
+                      backgroundColor:
+                        i >= 28 - liveBars.length ? theme.primary : theme.baseContentMuted + '40',
+                    },
+                  ]}
+                />
+              );
+            })}
+          </View>
+        </View>
+
+        <TouchableOpacity
+          onPress={onFinish}
+          style={[styles.primaryFabBtn, { backgroundColor: theme.primary }]}
+          activeOpacity={0.85}
+          accessibilityLabel="Send voice message"
+        >
+          <Send
+            size={19}
+            strokeWidth={2.2}
+            color={theme.primaryContent}
+            style={styles.paperRocketOffset}
+          />
+        </TouchableOpacity>
+      </LiquidGlassView>
+    );
+  }
+);
+
 export const MessageInput: React.FC = React.memo(() => {
   const insets = useSafeAreaInsets();
   const [text, setText] = useState('');
@@ -48,8 +176,7 @@ export const MessageInput: React.FC = React.memo(() => {
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [showStickers, setShowStickers] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [recordElapsedMs, setRecordElapsedMs] = useState(0);
-  const [liveBars, setLiveBars] = useState<number[]>([]);
+  const isNativeCallActive = useCallStore((s) => s.nativeCallActive || s.callActive);
   const sendMessage = useChatStore((s) => s.sendMessage);
   const editMessage = useChatStore((s) => s.editMessage);
   const editingMessage = useChatStore((s) => s.editingMessage);
@@ -75,8 +202,6 @@ export const MessageInput: React.FC = React.memo(() => {
   const recordingIdRef = useRef<string | null>(null);
   const recordingStartMsRef = useRef<number>(0);
   const recordedAmpsRef = useRef<number[]>([]);
-  const recordPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const dotPulse = useRef(new Animated.Value(1)).current;
 
   // Recover Android ImagePicker result if OS recreated Activity while external gallery/camera ran.
   // Deferred until after chat slide-in transition finishes so mount makes 0 unnecessary native bridge calls.
@@ -359,26 +484,7 @@ export const MessageInput: React.FC = React.memo(() => {
   };
 
   useEffect(() => {
-    if (!isRecording) return undefined;
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(dotPulse, { toValue: 0.25, duration: 500, useNativeDriver: true }),
-        Animated.timing(dotPulse, { toValue: 1, duration: 500, useNativeDriver: true }),
-      ])
-    );
-    loop.start();
     return () => {
-      loop.stop();
-      dotPulse.setValue(1);
-    };
-  }, [isRecording, dotPulse]);
-
-  useEffect(() => {
-    return () => {
-      if (recordPollRef.current) {
-        clearInterval(recordPollRef.current);
-        recordPollRef.current = null;
-      }
       if (recordingIdRef.current) {
         cancelVoiceRecording();
         recordingIdRef.current = null;
@@ -386,15 +492,45 @@ export const MessageInput: React.FC = React.memo(() => {
     };
   }, []);
 
-  const stopRecordingTimer = () => {
-    if (recordPollRef.current) {
-      clearInterval(recordPollRef.current);
-      recordPollRef.current = null;
+  const handleCancelRecording = useCallback(() => {
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
     }
-  };
+    if (isEmittingTypingRef.current) {
+      const s = useAuthStore.getState().socket;
+      const pid = useChatStore.getState().selectedUser?._id;
+      if (s && pid) s.emit('stopTyping', { to: pid });
+      isEmittingTypingRef.current = false;
+      lastTypingEmitAtRef.current = 0;
+    }
+    cancelVoiceRecording();
+    recordingIdRef.current = null;
+    recordedAmpsRef.current = [];
+    setIsRecording(false);
+  }, []);
+
+  // Auto-cancel active voice recording if app backgrounds or a call starts so mic is released immediately
+  useEffect(() => {
+    if (!isRecording) return undefined;
+    if (isNativeCallActive) {
+      handleCancelRecording();
+      return undefined;
+    }
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active' && recordingIdRef.current) {
+        handleCancelRecording();
+      }
+    });
+    return () => sub.remove();
+  }, [isRecording, isNativeCallActive, handleCancelRecording]);
 
   const handleStartRecording = async () => {
     if (isRecording || !selectedUser) return;
+    if (isNativeCallActive) {
+      showToast('Cannot record voice messages during an active call', 'info');
+      return;
+    }
     if (Platform.OS !== 'android') {
       showToast('Voice messages are currently supported on Android', 'info');
       return;
@@ -422,81 +558,58 @@ export const MessageInput: React.FC = React.memo(() => {
     recordingIdRef.current = msgId;
     recordingStartMsRef.current = Date.now();
     recordedAmpsRef.current = [];
-    setRecordElapsedMs(0);
-    setLiveBars([]);
     setIsRecording(true);
 
-    // Emit WhatsApp-style "recording audio..." status immediately and refresh every 2.5s
+    // Emit WhatsApp-style "recording audio..." status immediately
     if (socket && selectedUser) {
       socket.emit('typing', { to: selectedUser._id, activity: 'recording' });
       isEmittingTypingRef.current = true;
       lastTypingEmitAtRef.current = Date.now();
     }
-
-    stopRecordingTimer();
-    recordPollRef.current = setInterval(() => {
-      const elapsed = Date.now() - recordingStartMsRef.current;
-      const amp = sampleVoiceRecordingAmplitude();
-      recordedAmpsRef.current.push(amp);
-      setRecordElapsedMs(elapsed);
-      setLiveBars((prev) => [...prev.slice(-27), Math.max(12, amp)]);
-
-      const nowMs = Date.now();
-      if (socket && selectedUser && nowMs - lastTypingEmitAtRef.current >= 2500) {
-        socket.emit('typing', { to: selectedUser._id, activity: 'recording' });
-        lastTypingEmitAtRef.current = nowMs;
-      }
-
-      // Cap single voice note at 5 minutes to keep cloud & mobile storage fast
-      if (elapsed >= 5 * 60 * 1000) {
-        handleFinishAndSendRecording();
-      }
-    }, 100);
   };
 
-  const handleCancelRecording = () => {
-    stopRecordingTimer();
-    stopTypingNow();
-    cancelVoiceRecording();
-    recordingIdRef.current = null;
-    recordedAmpsRef.current = [];
-    setIsRecording(false);
-    setRecordElapsedMs(0);
-    setLiveBars([]);
-  };
-
-  const handleFinishAndSendRecording = async () => {
+  const handleFinishAndSendRecording = useCallback(async () => {
     if (!recordingIdRef.current) return;
     const msgId = recordingIdRef.current;
     const amps = [...recordedAmpsRef.current];
     const fallbackElapsed = Date.now() - recordingStartMsRef.current;
 
-    stopRecordingTimer();
-    stopTypingNow();
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (isEmittingTypingRef.current) {
+      const s = useAuthStore.getState().socket;
+      const pid = useChatStore.getState().selectedUser?._id;
+      if (s && pid) s.emit('stopTyping', { to: pid });
+      isEmittingTypingRef.current = false;
+      lastTypingEmitAtRef.current = 0;
+    }
     recordingIdRef.current = null;
     recordedAmpsRef.current = [];
     setIsRecording(false);
-    setRecordElapsedMs(0);
-    setLiveBars([]);
 
     const rec = stopVoiceRecording();
     const durationMs = rec.durationMs > 0 ? rec.durationMs : fallbackElapsed;
     if (!rec.uri || durationMs < 450) {
+      if (rec.uri) deleteLocalVoiceFile(rec.uri);
       showToast('Voice message too short', 'info');
       return;
     }
 
     const waveform = resampleWaveform(amps, 34);
-    const pendingReply = replyingToMessage;
+    const pendingReply = useChatStore.getState().replyingToMessage;
+    const curSelected = useChatStore.getState().selectedUser;
+    const curAuth = useAuthStore.getState().authUser;
     if (pendingReply) setReplyingToMessage(null);
     const replyTo: ReplyToSnapshot | undefined = pendingReply
       ? {
           messageId: pendingReply._id,
           senderId: pendingReply.senderId,
           senderName:
-            pendingReply.senderId === authUser?._id
-              ? authUser?.fullName
-              : selectedUser?.fullName,
+            pendingReply.senderId === curAuth?._id
+              ? curAuth?.fullName
+              : curSelected?.fullName,
           text: pendingReply.text,
           hasImage: Boolean(pendingReply.image),
           isSticker: Boolean(pendingReply.isSticker),
@@ -512,7 +625,7 @@ export const MessageInput: React.FC = React.memo(() => {
       messageId: msgId,
       replyTo,
     });
-  };
+  }, [sendVoiceMessage, setReplyingToMessage, showToast]);
 
   const replyPreviewMeta = useMemo(() => {
     if (!replyingToMessage) return null;
@@ -649,64 +762,15 @@ export const MessageInput: React.FC = React.memo(() => {
     >
       {/* Floating Apple Liquid Glass Composer + Send/Mic Pill */}
       {isRecording ? (
-        <LiquidGlassView
-          strong
-          borderRadius={26}
-          style={styles.recordingCardWrap}
-          contentStyle={styles.recordingCard}
-          tintOverlayColor={cardBg}
-        >
-          <TouchableOpacity
-            onPress={handleCancelRecording}
-            style={[styles.recordCancelBtn, { backgroundColor: theme.error + '1c' }]}
-            activeOpacity={0.75}
-            accessibilityLabel="Cancel voice recording"
-          >
-            <Trash2 size={19} color={theme.error} />
-          </TouchableOpacity>
-
-          <View style={styles.recordCenter}>
-            <View style={styles.recordTimerRow}>
-              <Animated.View style={[styles.recordRedDot, { opacity: dotPulse }]} />
-              <Text style={[styles.recordTimerText, { color: theme.baseContent }]}>
-                {formatVoiceDuration(recordElapsedMs)}
-              </Text>
-            </View>
-            <View style={styles.liveWaveRow}>
-              {LIVE_WAVE_INDICES.map((i) => {
-                const amp = liveBars[liveBars.length - 28 + i] ?? 12;
-                const h = Math.max(4, Math.round((amp / 100) * 22));
-                return (
-                  <View
-                    key={i}
-                    style={[
-                      styles.liveWaveBar,
-                      {
-                        height: h,
-                        backgroundColor:
-                          i >= 28 - liveBars.length ? theme.primary : theme.baseContentMuted + '40',
-                      },
-                    ]}
-                  />
-                );
-              })}
-            </View>
-          </View>
-
-          <TouchableOpacity
-            onPress={handleFinishAndSendRecording}
-            style={[styles.primaryFabBtn, { backgroundColor: theme.primary }]}
-            activeOpacity={0.85}
-            accessibilityLabel="Send voice message"
-          >
-            <Send
-              size={19}
-              strokeWidth={2.2}
-              color={theme.primaryContent}
-              style={styles.paperRocketOffset}
-            />
-          </TouchableOpacity>
-        </LiquidGlassView>
+        <VoiceRecordingBar
+          theme={theme}
+          cardBg={cardBg}
+          recordingStartMsRef={recordingStartMsRef}
+          recordedAmpsRef={recordedAmpsRef}
+          selectedPeerId={selectedUser?._id}
+          onCancel={handleCancelRecording}
+          onFinish={handleFinishAndSendRecording}
+        />
       ) : (
         <View style={styles.composerRow}>
           <LiquidGlassView

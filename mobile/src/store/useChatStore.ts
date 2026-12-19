@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { Directory, File as ExpoFile, Paths } from 'expo-file-system';
-import { axiosInstance, getStoredAuthCookie } from '../lib/axios';
+import { axiosInstance, getCachedJwtTokenSync, getStoredAuthCookie } from '../lib/axios';
 import { API_URL } from '../lib/config';
 import { useAuthStore } from './useAuthStore';
 import { isChatterForegroundVisible } from './usePrivacyStore';
@@ -19,6 +19,7 @@ import {
   prefetchImageUrls,
   prefetchImageUrlWithTimeout,
   removePendingMessageOutboxItem,
+  removePendingOutboxItemsForPeer,
   removePendingStickerOutboxItem,
   removePendingVoiceOutboxItem,
   setCachedConversationPeers,
@@ -112,6 +113,7 @@ export interface Message {
   voiceWaveform?: number[];
   voiceStatus?: 'uploading' | 'queued' | 'sent' | 'expired' | 'failed';
   localOnly?: boolean;
+  fromBgPush?: boolean;
   read: boolean;
   delivered?: boolean;
   isEdited?: boolean;
@@ -278,42 +280,42 @@ async function applyConversationClear(
 ) {
   bumpPeerMutationEpoch(peerId);
   const myId = useAuthStore.getState().authUser?._id;
-  let existing = get().messagesByUser[peerId];
-  if ((!existing || existing.length === 0) && myId) {
-    existing = (await getCachedMessages<Message>(myId, peerId)) || [];
+  let diskSeed: Message[] | null = null;
+  if ((!get().messagesByUser[peerId] || get().messagesByUser[peerId].length === 0) && myId) {
+    diskSeed = (await getCachedMessages<Message>(myId, peerId)) || [];
   }
 
-  const base = existing || [];
-  const pruned = pruneMessagesBefore(base, clearedAtIso);
-  const listChanged = pruned.length !== base.length;
-  if (listChanged) {
-    const keptIds = new Set(pruned.map((m) => m._id));
-    for (const msg of base) {
-      if (msg.isVoice && !keptIds.has(msg._id)) {
-        deleteLocalVoiceFile(msg.voiceUri || msg._id);
-      }
-    }
-  }
-  const shouldClearUnread = clearUnread && (get().unreadCounts[peerId] || 0) > 0;
-  const existingLast = get().lastMessageByUser[peerId];
-  const cutoffMs = clearedAtIso ? new Date(clearedAtIso).getTime() : NaN;
-  const lastShouldClear = Boolean(
-    existingLast &&
-      (!clearedAtIso ||
-        (!Number.isNaN(cutoffMs) && getMessageTimeMs(existingLast) <= cutoffMs))
-  );
-
-  if (!listChanged && !shouldClearUnread && !lastShouldClear) return;
-
-  if (listChanged && myId) {
-    await setCachedMessages(myId, peerId, pruned);
-  }
+  let prunedToCache: Message[] | null = null;
+  const voicesToDelete: string[] = [];
 
   set((state) => {
-    const nextUnread =
-      clearUnread && (state.unreadCounts[peerId] || 0) > 0
-        ? { ...state.unreadCounts, [peerId]: 0 }
-        : state.unreadCounts;
+    const base = state.messagesByUser[peerId]?.length ? state.messagesByUser[peerId] : diskSeed || [];
+    const pruned = pruneMessagesBefore(base, clearedAtIso);
+    const listChanged = pruned.length !== base.length;
+    if (listChanged) {
+      const keptIds = new Set(pruned.map((m) => m._id));
+      for (const msg of base) {
+        if (msg.isVoice && !keptIds.has(msg._id)) {
+          voicesToDelete.push(msg.voiceUri || msg._id);
+        }
+      }
+      prunedToCache = pruned;
+    }
+
+    const shouldClearUnread = clearUnread && (state.unreadCounts[peerId] || 0) > 0;
+    const existingLast = state.lastMessageByUser[peerId];
+    const cutoffMs = clearedAtIso ? new Date(clearedAtIso).getTime() : NaN;
+    const lastShouldClear = Boolean(
+      existingLast &&
+        (!clearedAtIso ||
+          (!Number.isNaN(cutoffMs) && getMessageTimeMs(existingLast) <= cutoffMs))
+    );
+
+    if (!listChanged && !shouldClearUnread && !lastShouldClear) return state;
+
+    const nextUnread = shouldClearUnread
+      ? { ...state.unreadCounts, [peerId]: 0 }
+      : state.unreadCounts;
     if (nextUnread !== state.unreadCounts && myId) {
       setCachedUnreadCounts(myId, nextUnread);
     }
@@ -343,6 +345,13 @@ async function applyConversationClear(
         : {}),
     };
   });
+
+  for (const uri of voicesToDelete) {
+    deleteLocalVoiceFile(uri);
+  }
+  if (prunedToCache && myId) {
+    await setCachedMessages(myId, peerId, prunedToCache);
+  }
 }
 
 function compareMessagesDeterministic(a: Message, b: Message): number {
@@ -434,7 +443,13 @@ function mergeMessagesById(existing: Message[], incoming: Message[]): Message[] 
 function getMaxSeqCursor(cached: Message[]): number {
   let maxSeq = 0;
   for (const m of cached) {
-    if (!m._id.startsWith('temp_') && !m.localOnly && typeof m.seq === 'number' && m.seq > maxSeq) {
+    if (
+      !m._id.startsWith('temp_') &&
+      !m.localOnly &&
+      !m.fromBgPush &&
+      typeof m.seq === 'number' &&
+      m.seq > maxSeq
+    ) {
       maxSeq = m.seq;
     }
   }
@@ -483,10 +498,13 @@ function rememberDeliveredIds(ids: string[]) {
 }
 
 const lastSyncAtByPeer = new Map<string, string>();
+const contiguousSeqByPeer = new Map<string, number>();
 const lastMarkReadAtByPeer = new Map<string, number>();
 // Per-conversation serial FIFO send queue so rapid messages NEVER invert order
 const peerSendChains = new Map<string, Promise<void>>();
 const inFlightOutboxLocalIds = new Set<string>();
+const inFlightStickerIds = new Set<string>();
+const inFlightVoiceIds = new Set<string>();
 let outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let stickerRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let voiceRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -614,6 +632,7 @@ async function uploadChatImageFast(
       // Slice an exact ArrayBuffer so React Native's Android fetch body never receives a larger/offset backing buffer
       const exactBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       const cookie = await getStoredAuthCookie();
+      const jwt = getCachedJwtTokenSync();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 30000);
       try {
@@ -622,6 +641,7 @@ async function uploadChatImageFast(
           headers: {
             'Content-Type': mime,
             ...(cookie ? { Cookie: cookie } : {}),
+            ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
           },
           credentials: 'include',
           body: exactBuffer as unknown as BodyInit,
@@ -1046,96 +1066,105 @@ async function ingestVoiceMessageIntoStore(
   bumpPeerMutationEpoch(peerId);
   clearTypingTimeout(peerId);
 
-  let existingList = get().messagesByUser[peerId];
-  if ((!existingList || existingList.length === 0) && myId) {
-    existingList = (await getCachedMessages<Message>(myId, peerId)) || [];
+  let diskSeed: Message[] | null = null;
+  if ((!get().messagesByUser[peerId] || get().messagesByUser[peerId].length === 0) && myId) {
+    diskSeed = (await getCachedMessages<Message>(myId, peerId)) || [];
   }
-  const baseList = existingList || [];
   const receivedAt = Date.now();
 
-  const voiceMsg: Message = {
-    _id: params.messageId,
-    senderId,
-    receiverId,
-    isVoice: true,
-    voiceUri: params.voiceUri,
-    voiceDurationMs: Math.max(0, Math.round(Number(params.durationMs) || 0)),
-    voiceWaveform: Array.isArray(params.waveform) ? params.waveform : [],
-    ...(params.replyTo?.messageId ? { replyTo: params.replyTo } : {}),
-    voiceStatus: 'sent',
-    localOnly: true,
-    read: isFromMe ? false : get().selectedUser?._id?.toString() === peerId,
-    delivered: Boolean(params.delivered ?? true),
-    expiresAt: params.expiresAt || null,
-    createdAt: params.createdAt || new Date().toISOString(),
-    clientCreatedAt: receivedAt,
-  };
+  let shouldMarkRead = false;
+  let updatedListToCache: Message[] | null = null;
 
-  const matchIdx = baseList.findIndex((m) => m._id === params.messageId);
-  const updatedList =
-    matchIdx !== -1
-      ? baseList.map((m, idx) =>
-          idx === matchIdx
-            ? {
-                ...m,
-                ...voiceMsg,
-                voiceUri: params.voiceUri || m.voiceUri,
-                localId: m.localId,
-                clientCreatedAt: m.clientCreatedAt,
-              }
-            : m
-        )
-      : [...baseList, voiceMsg];
+  set((state) => {
+    const baseList = state.messagesByUser[peerId]?.length
+      ? state.messagesByUser[peerId]
+      : diskSeed || [];
+    const isViewingPeer = Boolean(state.selectedUser && state.selectedUser._id.toString() === peerId);
+    const isActivelyViewing = Boolean(isViewingPeer && isChatterForegroundVisible());
 
-  if (myId) {
-    setCachedMessages(myId, peerId, updatedList, true);
-  }
-  const latestValid = getLatestValidMessage(updatedList);
-  const { selectedUser, unreadCounts } = get();
-  const isNewIncoming = matchIdx === -1 && !isFromMe;
-  if (!isFromMe) {
-    clearTypingTimeout(peerId);
-  }
-
-  const isViewingPeer = Boolean(selectedUser && selectedUser._id.toString() === peerId);
-  const isActivelyViewing = Boolean(isViewingPeer && isChatterForegroundVisible());
-
-  if (isActivelyViewing) {
-    set((state) => ({
-      messages: updatedList,
-      messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
-      lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId, true, true),
-      ...(isFromMe
-        ? {}
-        : {
-            isTyping: false,
-            typingActivity: null,
-            typingUsers: { ...state.typingUsers, [peerId]: false },
-            typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
-          }),
-    }));
-    if (isNewIncoming) {
-      get().markMessageAsRead(peerId, [params.messageId]);
-    }
-  } else if (isNewIncoming) {
-    const nextUnread = {
-      ...unreadCounts,
-      [peerId]: (unreadCounts[peerId] || 0) + 1,
+    const voiceMsg: Message = {
+      _id: params.messageId,
+      senderId,
+      receiverId,
+      isVoice: true,
+      voiceUri: params.voiceUri,
+      voiceDurationMs: Math.max(0, Math.round(Number(params.durationMs) || 0)),
+      voiceWaveform: Array.isArray(params.waveform) ? params.waveform : [],
+      ...(params.replyTo?.messageId ? { replyTo: params.replyTo } : {}),
+      voiceStatus: 'sent',
+      localOnly: true,
+      read: isFromMe ? false : isActivelyViewing,
+      delivered: Boolean(params.delivered ?? true),
+      expiresAt: params.expiresAt || null,
+      createdAt: params.createdAt || new Date().toISOString(),
+      clientCreatedAt: receivedAt,
     };
-    if (myId) setCachedUnreadCounts(myId, nextUnread, true);
-    set((state) => ({
+
+    const matchIdx = baseList.findIndex((m) => m._id === params.messageId);
+    const updatedList =
+      matchIdx !== -1
+        ? baseList.map((m, idx) =>
+            idx === matchIdx
+              ? {
+                  ...m,
+                  ...voiceMsg,
+                  voiceUri: params.voiceUri || m.voiceUri,
+                  localId: m.localId,
+                  clientCreatedAt: m.clientCreatedAt,
+                }
+              : m
+          )
+        : mergeMessagesById(baseList, [voiceMsg]);
+
+    updatedListToCache = updatedList;
+    const latestValid = getLatestValidMessage(updatedList);
+    const isNewIncoming = matchIdx === -1 && !isFromMe;
+
+    if (isActivelyViewing) {
+      if (isNewIncoming) shouldMarkRead = true;
+      return {
+        messages: updatedList,
+        messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+        lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId, true, true),
+        ...(isFromMe
+          ? {}
+          : {
+              isTyping: false,
+              typingActivity: null,
+              typingUsers: { ...state.typingUsers, [peerId]: false },
+              typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
+            }),
+      };
+    }
+
+    if (isNewIncoming) {
+      const nextUnread = {
+        ...state.unreadCounts,
+        [peerId]: (state.unreadCounts[peerId] || 0) + 1,
+      };
+      if (myId) setCachedUnreadCounts(myId, nextUnread, true);
+      return {
+        ...(isViewingPeer ? { messages: updatedList } : {}),
+        messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+        lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId, true, true),
+        unreadCounts: nextUnread,
+        typingUsers: { ...state.typingUsers, [peerId]: false },
+        typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
+      };
+    }
+
+    return {
       ...(isViewingPeer ? { messages: updatedList } : {}),
       messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
       lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId, true, true),
-      unreadCounts: nextUnread,
-      typingUsers: { ...state.typingUsers, [peerId]: false },
-      typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
-    }));
-  } else {
-    set((state) => ({
-      messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
-      lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latestValid, myId, true, true),
-    }));
+    };
+  });
+
+  if (myId && updatedListToCache) {
+    setCachedMessages(myId, peerId, updatedListToCache, true);
+  }
+  if (shouldMarkRead) {
+    get().markMessageAsRead(peerId, [params.messageId]);
   }
 }
 
@@ -1147,28 +1176,34 @@ async function patchPeerMessages(
   set: (fn: (state: ChatState) => Partial<ChatState>) => void
 ) {
   const myId = useAuthStore.getState().authUser?._id;
-  let existing = get().messagesByUser[peerId];
-  if ((!existing || existing.length === 0) && myId) {
-    existing = (await getCachedMessages<Message>(myId, peerId)) || [];
+  let diskSeed: Message[] | null = null;
+  if ((!get().messagesByUser[peerId] || get().messagesByUser[peerId].length === 0) && myId) {
+    diskSeed = (await getCachedMessages<Message>(myId, peerId)) || [];
   }
-  if (!existing || existing.length === 0) return;
 
-  let changed = false;
-  const next = existing.map((m) => {
-    if (!predicate(m)) return m;
-    changed = true;
-    return updater(m);
-  });
-  if (!changed) return;
-
-  if (myId) {
-    setCachedMessages(myId, peerId, next);
-  }
+  let nextToCache: Message[] | null = null;
   set((state) => {
+    const existing = state.messagesByUser[peerId]?.length
+      ? state.messagesByUser[peerId]
+      : diskSeed || [];
+    if (existing.length === 0) return state;
+
+    let changed = false;
+    const next = existing.map((m) => {
+      if (!predicate(m)) return m;
+      changed = true;
+      return updater(m);
+    });
+    if (!changed) return state;
+
+    nextToCache = next;
     const latest = getLatestValidMessage(next);
     const currentLast = state.lastMessageByUser[peerId];
     const shouldSyncLast =
-      Boolean(latest) && (!currentLast || currentLast._id === latest?._id || getMessageTimeMs(latest) >= getMessageTimeMs(currentLast));
+      Boolean(latest) &&
+      (!currentLast ||
+        currentLast._id === latest?._id ||
+        getMessageTimeMs(latest) >= getMessageTimeMs(currentLast));
 
     return {
       messagesByUser: { ...state.messagesByUser, [peerId]: next },
@@ -1180,6 +1215,10 @@ async function patchPeerMessages(
         : {}),
     };
   });
+
+  if (myId && nextToCache) {
+    setCachedMessages(myId, peerId, nextToCache);
+  }
 }
 
 function nativeBackgroundPayloadToMessage(
@@ -1204,7 +1243,8 @@ function nativeBackgroundPayloadToMessage(
     _id: messageId,
     senderId,
     receiverId: myId,
-    // Omit seq if text was truncated for FCM size limit so delta sync fetches the full text cleanly
+    // Mark as background-push message so getMaxSeqCursor never jumps past undelivered gaps
+    fromBgPush: true,
     ...(!payload.truncated && typeof payload.seq === 'number' && payload.seq > 0
       ? { seq: payload.seq }
       : {}),
@@ -1571,6 +1611,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((state) => {
         const nextMessagesByUser: Record<string, Message[]> = { ...state.messagesByUser };
         const nextLastMessages: Record<string, Message> = { ...state.lastMessageByUser };
+        const nextHasMoreOlder: Record<string, boolean> = { ...state.hasMoreOlderByUser };
         let changed = false;
 
         for (const [peerId, diskList] of Object.entries(diskCleanByPeer)) {
@@ -1579,6 +1620,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           if (merged.length !== currentMem.length || currentMem.length === 0) {
             nextMessagesByUser[peerId] = merged;
             changed = true;
+          }
+          if (nextHasMoreOlder[peerId] === undefined) {
+            nextHasMoreOlder[peerId] = merged.length >= INITIAL_PAGE_LIMIT;
           }
           const latest = getLatestValidMessage(merged);
           const prevLast = nextLastMessages[peerId];
@@ -1595,6 +1639,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return {
           messagesByUser: nextMessagesByUser,
           lastMessageByUser: nextLastMessages,
+          hasMoreOlderByUser: nextHasMoreOlder,
           ...(openId && nextMessagesByUser[openId] ? { messages: nextMessagesByUser[openId] } : {}),
         };
       });
@@ -1731,7 +1776,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     try {
       if (hasCachedData && cached) {
-        const maxSeq = getMaxSeqCursor(cached);
+        let cursorSeq = contiguousSeqByPeer.get(peerId) ?? getMaxSeqCursor(cached);
         const cursor = getDeltaCursor(cached, myId);
         let effectiveUpdatedAfter = lastSyncAtByPeer.get(peerId);
         if (!effectiveUpdatedAfter && myId) {
@@ -1751,88 +1796,126 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
           }
         }
-        const res = await axiosInstance.get(`/messages/${peerId}`, {
-          params: {
-            ...(maxSeq > 0
-              ? { afterSeq: String(maxSeq) }
-              : cursor
-              ? { after: cursor }
-              : { limit: INITIAL_PAGE_LIMIT }),
-            ...(effectiveUpdatedAfter ? { updatedAfter: effectiveUpdatedAfter } : {}),
-            syncMeta: '1',
-          },
-        });
-        const payload = res.data as
-          | Message[]
-          | {
-              messages: Message[];
-              updatedMessages?: Message[];
-              deletedIds?: string[];
-              lastSeq?: number;
-              clearedAt?: string | null;
-              serverCount?: number;
-              serverNow?: string;
-              disappearAfterMs?: number;
-              peerScreenshotPrivacy?: boolean;
-            };
-        const delta = Array.isArray(payload) ? payload : payload.messages || [];
-        const updatedMessages = Array.isArray(payload) ? [] : payload.updatedMessages || [];
-        const deletedIds = Array.isArray(payload) ? [] : payload.deletedIds || [];
-        const clearedAt = Array.isArray(payload) ? null : payload.clearedAt || null;
-        const serverCount = Array.isArray(payload) ? undefined : payload.serverCount;
-        const serverNow = Array.isArray(payload) ? null : payload.serverNow || null;
+
+        type SyncPayload = {
+          messages: Message[];
+          updatedMessages?: Message[];
+          deletedIds?: string[];
+          lastSeq?: number;
+          hasMore?: boolean;
+          nextAfterSeq?: number | null;
+          clearedAt?: string | null;
+          serverCount?: number;
+          serverNow?: string;
+          disappearAfterMs?: number;
+          peerScreenshotPrivacy?: boolean;
+        };
+
+        const delta: Message[] = [];
+        const updatedMessages: Message[] = [];
+        const deletedIds: string[] = [];
+        let clearedAt: string | null = null;
+        let serverCount: number | undefined;
+        let serverNow: string | null = null;
+        let lastSeqFromServer: number | undefined;
+        let disappearMs: number | undefined;
+        let peerScreenshotPrivacy: boolean | undefined;
+
+        const MAX_DELTA_PAGES = 5;
+        for (let page = 0; page < MAX_DELTA_PAGES; page++) {
+          const res = await axiosInstance.get(`/messages/${peerId}`, {
+            params: {
+              ...(cursorSeq > 0
+                ? { afterSeq: String(cursorSeq) }
+                : page === 0 && cursor
+                ? { after: cursor }
+                : { limit: INITIAL_PAGE_LIMIT }),
+              ...(page === 0 && effectiveUpdatedAfter ? { updatedAfter: effectiveUpdatedAfter } : {}),
+              syncMeta: '1',
+            },
+          });
+          const payload = res.data as Message[] | SyncPayload;
+          const pageDelta = Array.isArray(payload) ? payload : payload.messages || [];
+          delta.push(...pageDelta.map((m) => ({ ...m, fromBgPush: undefined })));
+
+          if (!Array.isArray(payload)) {
+            if (payload.updatedMessages?.length) {
+              updatedMessages.push(...payload.updatedMessages.map((m) => ({ ...m, fromBgPush: undefined })));
+            }
+            if (payload.deletedIds?.length) deletedIds.push(...payload.deletedIds);
+            if (page === 0) {
+              clearedAt = payload.clearedAt || null;
+              serverCount = payload.serverCount;
+              serverNow = payload.serverNow || null;
+              if (typeof payload.disappearAfterMs === 'number') disappearMs = payload.disappearAfterMs;
+              if (typeof payload.peerScreenshotPrivacy === 'boolean') {
+                peerScreenshotPrivacy = payload.peerScreenshotPrivacy;
+              }
+            }
+            if (typeof payload.lastSeq === 'number' && payload.lastSeq > 0) {
+              lastSeqFromServer = payload.lastSeq;
+            }
+            if (payload.hasMore && typeof payload.nextAfterSeq === 'number' && payload.nextAfterSeq > cursorSeq) {
+              cursorSeq = payload.nextAfterSeq;
+              continue;
+            }
+          }
+          break;
+        }
+
         syncServerClock(serverNow);
         if (serverNow) {
           lastSyncAtByPeer.set(peerId, serverNow);
         }
-        if (!Array.isArray(payload) && typeof payload.peerScreenshotPrivacy === 'boolean') {
+        if (typeof lastSeqFromServer === 'number' && lastSeqFromServer > 0) {
+          contiguousSeqByPeer.set(peerId, lastSeqFromServer);
+        }
+        if (typeof peerScreenshotPrivacy === 'boolean') {
           try {
             const { usePrivacyStore } = require('./usePrivacyStore');
-            usePrivacyStore.getState().setPeerScreenshotPrivacy(peerId, payload.peerScreenshotPrivacy);
+            usePrivacyStore.getState().setPeerScreenshotPrivacy(peerId, peerScreenshotPrivacy);
           } catch {
             // ignore
           }
         }
-        const disappearMs =
-          !Array.isArray(payload) && typeof payload.disappearAfterMs === 'number'
-            ? payload.disappearAfterMs
-            : undefined;
         if (disappearMs !== undefined && get().disappearAfterMsByUser[peerId] !== disappearMs) {
           set((state) => ({
             disappearAfterMsByUser: { ...state.disappearAfterMsByUser, [peerId]: disappearMs },
           }));
         }
 
-        const currentBase = get().messagesByUser[peerId] || cached;
-        const latestList = filterExpiredMessages(currentBase);
-        let prunedBase = latestList;
-        if (clearedAt) {
-          const localCutoff = toLocalCutoffIso(clearedAt, serverNow) || clearedAt;
-          prunedBase = pruneMessagesBefore(latestList, localCutoff, false);
-        } else if (serverCount === 0) {
-          prunedBase = pruneMessagesBefore(latestList, null, true);
-        }
-
-        let wasSoftDeleted = false;
-        if (deletedIds.length > 0) {
-          const deletedSet = new Set(deletedIds.map((d) => d.toString()));
-          prunedBase = prunedBase.map((m) => {
-            if (!deletedSet.has(m._id) || m.isDeleted) return m;
-            wasSoftDeleted = true;
-            if (m.isVoice) {
-              deleteLocalVoiceFile(m.voiceUri || m._id);
-            }
-            return markMessageAsDeleted(m);
-          });
-        }
-
         const incomingAll = [...delta, ...updatedMessages];
-        const wasPruned = prunedBase.length !== currentBase.length || wasSoftDeleted;
+        const deletedSet = deletedIds.length > 0 ? new Set(deletedIds.map((d) => d.toString())) : null;
+        let mergedToCache: Message[] | null = null;
+        const voicesToDelete: string[] = [];
 
-        if (hadExpiredCached || wasPruned || incomingAll.length > 0) {
-          const merged = filterExpiredMessages(mergeMessagesById(prunedBase, incomingAll));
+        set((state) => {
+          const currentBase = state.messagesByUser[peerId] || cached;
+          const latestList = filterExpiredMessages(currentBase);
+          let prunedBase = latestList;
+          if (clearedAt) {
+            const localCutoff = toLocalCutoffIso(clearedAt, serverNow) || clearedAt;
+            prunedBase = pruneMessagesBefore(latestList, localCutoff, false);
+          } else if (serverCount === 0) {
+            prunedBase = pruneMessagesBefore(latestList, null, true);
+          }
 
-          set((state) => {
+          let wasSoftDeleted = false;
+          if (deletedSet) {
+            prunedBase = prunedBase.map((m) => {
+              if (!deletedSet.has(m._id) || m.isDeleted) return m;
+              wasSoftDeleted = true;
+              if (m.isVoice) {
+                voicesToDelete.push(m.voiceUri || m._id);
+              }
+              return markMessageAsDeleted(m);
+            });
+          }
+
+          const wasPruned = prunedBase.length !== currentBase.length || wasSoftDeleted;
+          if (hadExpiredCached || wasPruned || incomingAll.length > 0) {
+            const merged = filterExpiredMessages(mergeMessagesById(prunedBase, incomingAll));
+            mergedToCache = merged;
             const nextUnread =
               serverCount === 0 && (state.unreadCounts[peerId] || 0) > 0
                 ? { ...state.unreadCounts, [peerId]: 0 }
@@ -1857,28 +1940,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
                     ? false
                     : wasPruned
                     ? merged.length >= INITIAL_PAGE_LIMIT
-                    : state.hasMoreOlderByUser[peerId],
+                    : state.hasMoreOlderByUser[peerId] ?? merged.length >= INITIAL_PAGE_LIMIT,
               },
               unreadCounts: nextUnread,
             };
-          });
-
-          if (myId) setCachedMessages(myId, peerId, merged);
-          if (incomingAll.length > 0) {
-            prefetchImageUrls(incomingAll.map((m) => m.image));
           }
 
-          if (get().selectedUser?._id === peerId && delta.length > 0 && isChatterForegroundVisible()) {
-            const unreadIncoming = delta
-              .filter((m) => m.senderId === peerId && !m.read)
-              .map((m) => m._id);
-            if (unreadIncoming.length > 0) {
-              get().markMessageAsRead(peerId, unreadIncoming);
-            }
-          }
-        } else {
           const latestLocal = getLatestValidMessage(prunedBase);
-          const curLast = get().lastMessageByUser[peerId];
+          const curLast = state.lastMessageByUser[peerId];
           if (
             latestLocal &&
             (!curLast ||
@@ -1886,14 +1955,34 @@ export const useChatStore = create<ChatState>((set, get) => ({
               Boolean(curLast.delivered) !== Boolean(latestLocal.delivered) ||
               Boolean(curLast.read) !== Boolean(latestLocal.read))
           ) {
-            set((state) => ({
+            return {
               lastMessageByUser: withUpdatedLastMessage(
                 state.lastMessageByUser,
                 peerId,
                 latestLocal,
                 myId
               ),
-            }));
+            };
+          }
+          return state;
+        });
+
+        for (const uri of voicesToDelete) {
+          deleteLocalVoiceFile(uri);
+        }
+        if (mergedToCache && myId) {
+          setCachedMessages(myId, peerId, mergedToCache);
+        }
+        if (incomingAll.length > 0) {
+          prefetchImageUrls(incomingAll.map((m) => m.image));
+        }
+
+        if (get().selectedUser?._id === peerId && delta.length > 0 && isChatterForegroundVisible()) {
+          const unreadIncoming = delta
+            .filter((m) => m.senderId === peerId && !m.read)
+            .map((m) => m._id);
+          if (unreadIncoming.length > 0) {
+            get().markMessageAsRead(peerId, unreadIncoming);
           }
         }
       } else {
@@ -1904,6 +1993,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           | Message[]
           | {
               messages: Message[];
+              lastSeq?: number;
               clearedAt?: string | null;
               disappearAfterMs?: number;
               peerScreenshotPrivacy?: boolean;
@@ -1913,8 +2003,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
           syncServerClock(payload.serverNow);
           lastSyncAtByPeer.set(peerId, payload.serverNow);
         }
-        const fetchedRaw = Array.isArray(payload) ? payload : payload.messages || [];
+        const fetchedRaw = (Array.isArray(payload) ? payload : payload.messages || []).map((m) => ({
+          ...m,
+          fromBgPush: undefined,
+        }));
         const fetched = filterExpiredMessages(fetchedRaw);
+        const serverLastSeq = !Array.isArray(payload) ? payload.lastSeq : undefined;
+        const maxFetchedSeq = Math.max(serverLastSeq || 0, getMaxSeqCursor(fetched));
+        if (maxFetchedSeq > 0) {
+          contiguousSeqByPeer.set(peerId, maxFetchedSeq);
+        }
         if (!Array.isArray(payload) && typeof payload.peerScreenshotPrivacy === 'boolean') {
           try {
             const { usePrivacyStore } = require('./usePrivacyStore');
@@ -1928,39 +2026,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ? payload.disappearAfterMs
             : undefined;
 
-        const inFlightLocal = (get().messagesByUser[peerId] || []).filter(
-          (m) => m._id.startsWith('temp_') || m.localOnly
-        );
-        const mergedInitial =
-          inFlightLocal.length > 0 ? mergeMessagesById(fetched, inFlightLocal) : fetched;
+        let initialToCache: Message[] = fetched;
+        set((state) => {
+          const liveMem = state.messagesByUser[peerId] || [];
+          const mergedInitial = liveMem.length > 0 ? mergeMessagesById(fetched, liveMem) : fetched;
+          initialToCache = mergedInitial;
+          return {
+            messagesByUser: { ...state.messagesByUser, [peerId]: mergedInitial },
+            lastMessageByUser: withUpdatedLastMessage(
+              state.lastMessageByUser,
+              peerId,
+              getLatestValidMessage(mergedInitial),
+              myId
+            ),
+            hasMoreOlderByUser: {
+              ...state.hasMoreOlderByUser,
+              [peerId]: fetched.length >= INITIAL_PAGE_LIMIT,
+            },
+            ...(disappearMs !== undefined
+              ? {
+                  disappearAfterMsByUser: {
+                    ...state.disappearAfterMsByUser,
+                    [peerId]: disappearMs,
+                  },
+                }
+              : {}),
+            messages:
+              state.selectedUser?._id === peerId || !state.selectedUser
+                ? mergedInitial
+                : state.messages,
+          };
+        });
 
-        set((state) => ({
-          messagesByUser: { ...state.messagesByUser, [peerId]: mergedInitial },
-          lastMessageByUser: withUpdatedLastMessage(
-            state.lastMessageByUser,
-            peerId,
-            getLatestValidMessage(mergedInitial),
-            myId
-          ),
-          hasMoreOlderByUser: {
-            ...state.hasMoreOlderByUser,
-            [peerId]: fetched.length >= INITIAL_PAGE_LIMIT,
-          },
-          ...(disappearMs !== undefined
-            ? {
-                disappearAfterMsByUser: {
-                  ...state.disappearAfterMsByUser,
-                  [peerId]: disappearMs,
-                },
-              }
-            : {}),
-          messages:
-            state.selectedUser?._id === peerId || !state.selectedUser
-              ? mergedInitial
-              : state.messages,
-        }));
-
-        if (myId) setCachedMessages(myId, peerId, mergedInitial);
+        if (myId) setCachedMessages(myId, peerId, initialToCache);
         prefetchImageUrls(fetched.map((m) => m.image));
 
         if (get().selectedUser?._id === peerId && isChatterForegroundVisible()) {
@@ -2081,7 +2179,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     bumpPeerMutationEpoch(peerId);
 
     set((state) => {
-      const currentList = state.messagesByUser[peerId] || state.messages;
+      const currentList = state.messagesByUser[peerId] || [];
       const baseList = hadUnread
         ? currentList.map((m) =>
             m.senderId === peerId && !m.read
@@ -2350,7 +2448,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
 
         set((state) => {
-          const cur = state.messagesByUser[peerId] || state.messages;
+          const cur = state.messagesByUser[peerId] || [];
           const hasTarget = cur.some(
             (m) => m._id === tempId || m.localId === tempId || m._id === confirmedNormalized._id
           );
@@ -2455,7 +2553,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
 
         set((state) => {
-          const cur = state.messagesByUser[peerId] || state.messages;
+          const cur = state.messagesByUser[peerId] || [];
           const patched = cur.map((m) =>
             m._id === tempId || m.localId === tempId
               ? {
@@ -2856,7 +2954,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     bumpPeerMutationEpoch(peerId);
 
     set((state) => {
-      const currentList = state.messagesByUser[peerId] || state.messages;
+      const currentList = state.messagesByUser[peerId] || [];
       updatedMessages = [...currentList, localStickerMsg];
       nextUnreadSnapshot = { ...state.unreadCounts, [peerId]: 0 };
 
@@ -2901,6 +2999,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     let outcome: { success: boolean; message?: string } = { success: true };
 
     await enqueuePeerSend(peerId, async () => {
+      if (inFlightStickerIds.has(messageId)) return;
+      inFlightStickerIds.add(messageId);
+      try {
       const dataBase64 = peerAlreadyHasHash ? null : await preReadBase64Promise;
 
       if (!peerAlreadyHasHash && !dataBase64) {
@@ -2982,6 +3083,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       );
       scheduleStickerOutboxRetry(2500, () => get().flushPendingStickers());
       outcome = { success: true };
+      } finally {
+        inFlightStickerIds.delete(messageId);
+      }
     });
 
     return outcome;
@@ -3046,6 +3150,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       let maxAttempts = 1;
 
       for (const item of queuedItems) {
+        if (inFlightStickerIds.has(item.messageId)) continue;
+        inFlightStickerIds.add(item.messageId);
+        try {
         const peerAlreadyHasHash = sentStickerHashesByPeer.get(item.peerId)?.has(item.stickerHash);
         const dataBase64 = peerAlreadyHasHash
           ? null
@@ -3122,6 +3229,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
             set
           );
         }
+        } finally {
+          inFlightStickerIds.delete(item.messageId);
+        }
       }
 
       if (anyRetryableFailed && maxAttempts <= 5) {
@@ -3185,7 +3295,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
 
     set((state) => {
-      const cur = state.messagesByUser[peerId] || state.messages;
+      const cur = state.messagesByUser[peerId] || [];
       const nextList = [...cur, optimisticMsg];
       setCachedMessages(myId, peerId, nextList);
       return {
@@ -3198,6 +3308,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // Fire durable outbox persist concurrently (0ms latency; cache.ts serializes upsert -> remove)
     queueVoiceOutboxItem(myId, outboxItem).catch(() => {});
 
+    if (inFlightVoiceIds.has(messageId)) {
+      return { success: true };
+    }
+    inFlightVoiceIds.add(messageId);
+    try {
     const dataBase64 = readVoiceAsBase64(uri);
     if (!dataBase64) {
       await removeVoiceOutboxItem(myId, messageId);
@@ -3273,6 +3388,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     );
     scheduleVoiceOutboxRetry(2500, () => get().flushPendingVoices());
     return { success: true };
+    } finally {
+      inFlightVoiceIds.delete(messageId);
+    }
   },
 
   retryVoiceMessage: async (messageId: string, peerId: string) => {
@@ -3300,6 +3418,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return { success: false, message: 'Failed to read audio' };
     }
 
+    if (inFlightVoiceIds.has(messageId)) {
+      return { success: true };
+    }
+    inFlightVoiceIds.add(messageId);
+    try {
     await patchPeerMessages(
       peerId,
       (m) => m._id === messageId,
@@ -3372,6 +3495,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     scheduleVoiceOutboxRetry(2500, () => get().flushPendingVoices());
     useToastStore.getState().showToast('Queued to retry when online', 'info');
     return { success: true };
+    } finally {
+      inFlightVoiceIds.delete(messageId);
+    }
   },
 
   deleteVoiceMessage: async (messageId: string, peerId: string) => {
@@ -3394,21 +3520,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
     deleteLocalVoiceFile(target?.voiceUri || messageId);
 
     const isLocalDraft = messageId.startsWith('temp_');
-    const nextList = isLocalDraft
-      ? base.filter((m) => m._id !== messageId)
-      : base.map((m) => (m._id === messageId ? markMessageAsDeleted(m) : m));
+    let nextToCache: Message[] | null = null;
+    set((state) => {
+      const curBase = state.messagesByUser[peerId]?.length
+        ? state.messagesByUser[peerId]
+        : base;
+      const nextList = isLocalDraft
+        ? curBase.filter((m) => m._id !== messageId)
+        : curBase.map((m) => (m._id === messageId ? markMessageAsDeleted(m) : m));
+      nextToCache = nextList;
+      const latest = getLatestValidMessage(nextList);
+      return {
+        messagesByUser: { ...state.messagesByUser, [peerId]: nextList },
+        messages: state.selectedUser?._id === peerId ? nextList : state.messages,
+        lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latest, myId),
+      };
+    });
 
     if (myId) {
-      setCachedMessages(myId, peerId, nextList);
+      if (nextToCache) setCachedMessages(myId, peerId, nextToCache);
       await removeVoiceOutboxItem(myId, messageId);
     }
-
-    const latest = getLatestValidMessage(nextList);
-    set((state) => ({
-      messagesByUser: { ...state.messagesByUser, [peerId]: nextList },
-      messages: state.selectedUser?._id === peerId ? nextList : state.messages,
-      lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latest, myId),
-    }));
 
     if (isLocalDraft) return;
 
@@ -3440,6 +3572,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       let maxAttempts = 1;
 
       for (const item of queuedItems) {
+        if (inFlightVoiceIds.has(item.messageId)) continue;
+        inFlightVoiceIds.add(item.messageId);
+        try {
         if (!hasLocalVoiceFile(item.voiceUri || item.messageId)) {
           await removeVoiceOutboxItem(myId, item.messageId);
           continue;
@@ -3514,6 +3649,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
             get,
             set
           );
+        }
+        } finally {
+          inFlightVoiceIds.delete(item.messageId);
         }
       }
 
@@ -3810,35 +3948,42 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
     if (target?.isDeleted) return;
-
-    bumpPeerMutationEpoch(peerId);
     if (target?.isVoice) {
-      deleteLocalVoiceFile(target.voiceUri || messageId);
+      await get().deleteVoiceMessage(messageId, peerId);
+      return;
     }
 
+    bumpPeerMutationEpoch(peerId);
+
     const isLocalDraft = messageId.startsWith('temp_');
-    const nextList = isLocalDraft
-      ? base.filter((m) => m._id !== messageId && m.localId !== messageId)
-      : base.map((m) =>
-          m._id === messageId || m.localId === messageId ? markMessageAsDeleted(m) : m
-        );
+    let nextToCache: Message[] | null = null;
+    set((state) => {
+      const curBase = state.messagesByUser[peerId]?.length
+        ? state.messagesByUser[peerId]
+        : base;
+      const nextList = isLocalDraft
+        ? curBase.filter((m) => m._id !== messageId && m.localId !== messageId)
+        : curBase.map((m) =>
+            m._id === messageId || m.localId === messageId ? markMessageAsDeleted(m) : m
+          );
+      nextToCache = nextList;
+      const latest = getLatestValidMessage(nextList);
+      return {
+        messagesByUser: { ...state.messagesByUser, [peerId]: nextList },
+        messages: state.selectedUser?._id === peerId ? nextList : state.messages,
+        lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latest, myId),
+        editingMessage: state.editingMessage?._id === messageId ? null : state.editingMessage,
+        replyingToMessage:
+          state.replyingToMessage?._id === messageId ? null : state.replyingToMessage,
+      };
+    });
 
     if (myId) {
-      setCachedMessages(myId, peerId, nextList);
+      if (nextToCache) setCachedMessages(myId, peerId, nextToCache);
       await removePendingMessageOutboxItem(myId, target?.localId || messageId);
       await removeVoiceOutboxItem(myId, messageId);
       await removeStickerOutboxItem(myId, messageId);
     }
-
-    const latest = getLatestValidMessage(nextList);
-    set((state) => ({
-      messagesByUser: { ...state.messagesByUser, [peerId]: nextList },
-      messages: state.selectedUser?._id === peerId ? nextList : state.messages,
-      lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, peerId, latest, myId),
-      editingMessage: state.editingMessage?._id === messageId ? null : state.editingMessage,
-      replyingToMessage:
-        state.replyingToMessage?._id === messageId ? null : state.replyingToMessage,
-    }));
 
     if (isLocalDraft) return;
 
@@ -4041,45 +4186,58 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const readSet = new Set(collectedIds);
 
         const myId = useAuthStore.getState().authUser?._id;
-        const { messagesByUser, selectedUser } = get();
-
-        let peerMessages = messagesByUser[rId];
-        if ((!peerMessages || peerMessages.length === 0) && myId) {
-          peerMessages = (await getCachedMessages<Message>(myId, rId)) || [];
+        let diskSeed: Message[] | null = null;
+        if ((!get().messagesByUser[rId] || get().messagesByUser[rId].length === 0) && myId) {
+          diskSeed = (await getCachedMessages<Message>(myId, rId)) || [];
         }
 
-        if (peerMessages && peerMessages.length > 0) {
-          const updated = peerMessages.map((msg) =>
-            readSet.has(msg._id?.toString()) ? { ...msg, read: true } : msg
-          );
-
-          if (myId) setCachedMessages(myId, rId, updated);
-          set((state) => {
+        let updatedToCache: Message[] | null = null;
+        set((state) => {
+          const peerMessages = state.messagesByUser[rId]?.length
+            ? state.messagesByUser[rId]
+            : diskSeed || [];
+          if (peerMessages.length > 0) {
+            let changed = false;
+            const updated = peerMessages.map((msg) => {
+              if (readSet.has(msg._id?.toString()) && (!msg.read || !msg.delivered)) {
+                changed = true;
+                return { ...msg, read: true, delivered: true, status: 'read' as const };
+              }
+              return msg;
+            });
+            if (!changed) return state;
+            updatedToCache = updated;
             const latest = getLatestValidMessage(updated);
             const curLast = state.lastMessageByUser[rId];
             const patchedLast =
               latest ||
-              (curLast && readSet.has(curLast._id?.toString()) ? { ...curLast, read: true } : curLast);
+              (curLast && readSet.has(curLast._id?.toString())
+                ? { ...curLast, read: true, delivered: true, status: 'read' as const }
+                : curLast);
             return {
               messagesByUser: { ...state.messagesByUser, [rId]: updated },
-              messages: selectedUser?._id?.toString() === rId ? updated : state.messages,
+              messages: state.selectedUser?._id?.toString() === rId ? updated : state.messages,
               ...(patchedLast
                 ? { lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, rId, patchedLast, myId) }
                 : {}),
             };
-          });
-        } else {
-          const curLast = get().lastMessageByUser[rId];
+          }
+
+          const curLast = state.lastMessageByUser[rId];
           if (curLast && readSet.has(curLast._id?.toString()) && !curLast.read) {
-            set((state) => ({
+            return {
               lastMessageByUser: withUpdatedLastMessage(
                 state.lastMessageByUser,
                 rId,
-                { ...curLast, read: true },
+                { ...curLast, read: true, delivered: true, status: 'read' as const },
                 myId
               ),
-            }));
+            };
           }
+          return state;
+        });
+        if (myId && updatedToCache) {
+          setCachedMessages(myId, rId, updatedToCache);
         }
       }
     );
@@ -4150,53 +4308,71 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rememberDeliveredIds(cleanIds);
 
       const myId = useAuthStore.getState().authUser?._id;
-      const { messagesByUser, lastMessageByUser, selectedUser } = get();
-      const nextByUser: Record<string, Message[]> = {};
-      let nextLastByUser = lastMessageByUser;
-      let anyChanged = false;
-      let lastMapChanged = false;
+      const toCachePeers: Array<[string, Message[]]> = [];
+      let lastMapToCache: Record<string, Message> | null = null;
 
-      for (const [peerId, list] of Object.entries(messagesByUser)) {
-        if (!Array.isArray(list)) continue;
-        let peerChanged = false;
-        const updated = list.map((m) => {
-          if (idSet.has(m._id?.toString()) && !m.delivered) {
-            peerChanged = true;
-            return { ...m, delivered: true };
+      set((state) => {
+        const nextByUser: Record<string, Message[]> = {};
+        let nextLastByUser = state.lastMessageByUser;
+        let anyChanged = false;
+        let lastMapChanged = false;
+
+        for (const [peerId, list] of Object.entries(state.messagesByUser)) {
+          if (!Array.isArray(list)) continue;
+          let peerChanged = false;
+          const updated = list.map((m) => {
+            if (idSet.has(m._id?.toString()) && !m.delivered) {
+              peerChanged = true;
+              return { ...m, delivered: true, status: m.read ? ('read' as const) : ('delivered' as const) };
+            }
+            return m;
+          });
+          nextByUser[peerId] = updated;
+          if (peerChanged) {
+            anyChanged = true;
+            toCachePeers.push([peerId, updated]);
           }
-          return m;
-        });
-        nextByUser[peerId] = updated;
-        if (peerChanged) {
-          anyChanged = true;
-          if (myId) setCachedMessages(myId, peerId, updated);
+        }
+
+        for (const [peerId, lastMsg] of Object.entries(state.lastMessageByUser)) {
+          if (lastMsg && idSet.has(lastMsg._id?.toString()) && !lastMsg.delivered) {
+            if (!lastMapChanged) {
+              nextLastByUser = { ...state.lastMessageByUser };
+              lastMapChanged = true;
+            }
+            nextLastByUser[peerId] = {
+              ...lastMsg,
+              delivered: true,
+              status: lastMsg.read ? 'read' : 'delivered',
+            };
+          }
+        }
+
+        if (!anyChanged && !lastMapChanged) return state;
+        if (lastMapChanged) lastMapToCache = nextLastByUser;
+        const activeId = state.selectedUser?._id;
+        return {
+          messagesByUser: anyChanged ? nextByUser : state.messagesByUser,
+          lastMessageByUser: lastMapChanged ? nextLastByUser : state.lastMessageByUser,
+          messages:
+            anyChanged && activeId && nextByUser[activeId]
+              ? nextByUser[activeId]
+              : state.messages.map((m) =>
+                  idSet.has(m._id?.toString()) && !m.delivered
+                    ? { ...m, delivered: true, status: m.read ? ('read' as const) : ('delivered' as const) }
+                    : m
+                ),
+        };
+      });
+
+      if (myId) {
+        for (const [pid, list] of toCachePeers) {
+          setCachedMessages(myId, pid, list);
+        }
+        if (lastMapToCache) {
+          setCachedLastMessages(myId, lastMapToCache);
         }
       }
-
-      for (const [peerId, lastMsg] of Object.entries(lastMessageByUser)) {
-        if (lastMsg && idSet.has(lastMsg._id?.toString()) && !lastMsg.delivered) {
-          if (!lastMapChanged) {
-            nextLastByUser = { ...lastMessageByUser };
-            lastMapChanged = true;
-          }
-          nextLastByUser[peerId] = { ...lastMsg, delivered: true };
-        }
-      }
-
-      if (!anyChanged && !lastMapChanged) return;
-      if (lastMapChanged && myId) {
-        setCachedLastMessages(myId, nextLastByUser);
-      }
-      set((state) => ({
-        messagesByUser: anyChanged ? nextByUser : state.messagesByUser,
-        lastMessageByUser: lastMapChanged ? nextLastByUser : state.lastMessageByUser,
-        messages:
-          anyChanged && selectedUser && nextByUser[selectedUser._id]
-            ? nextByUser[selectedUser._id]
-            : state.messages.map((m) =>
-                idSet.has(m._id?.toString()) ? { ...m, delivered: true } : m
-              ),
-      }));
     });
 
     socket.on(
@@ -4243,17 +4419,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ).toISOString();
 
         const myId = useAuthStore.getState().authUser?._id;
+        contiguousSeqByPeer.delete(pId);
         if (myId) {
-          const outbox = await getPendingStickerOutbox(myId);
-          const filtered = outbox.filter((x) => x.peerId.toString() !== pId);
-          if (filtered.length !== outbox.length) {
-            await setPendingStickerOutbox(myId, filtered);
-          }
-          const voiceOutbox = await getPendingVoiceOutbox(myId);
-          const filteredVoice = voiceOutbox.filter((x) => x.peerId.toString() !== pId);
-          if (filteredVoice.length !== voiceOutbox.length) {
-            await setPendingVoiceOutbox(myId, filteredVoice);
-          }
+          await removePendingOutboxItemsForPeer(myId, pId);
         }
         await applyConversationClear(pId, effectiveCutoffIso, get, set, true);
       }
@@ -4287,11 +4455,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : null;
         const previewUri = existingLocalUri || instantDataUri || undefined;
 
-        let existingList = get().messagesByUser[peerId];
-        if ((!existingList || existingList.length === 0) && myId) {
-          existingList = (await getCachedMessages<Message>(myId, peerId)) || [];
+        let diskSeed: Message[] | null = null;
+        if ((!get().messagesByUser[peerId] || get().messagesByUser[peerId].length === 0) && myId) {
+          diskSeed = (await getCachedMessages<Message>(myId, peerId)) || [];
         }
-        const baseList = existingList || [];
 
         const initialMsg: Message = {
           ...rest,
@@ -4304,34 +4471,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
           expiresAt: incoming.expiresAt || null,
           clientCreatedAt: receivedAt,
         };
-
-        let updatedList: Message[];
-        const waitingMatchIdx = isRetryPayload
-          ? baseList.findIndex(
-              (m) => m.stickerHash === incoming.stickerHash && !m.stickerUri
-            )
-          : baseList.findIndex((m) => m._id === incoming._id);
-
-        if (waitingMatchIdx !== -1) {
-          updatedList = baseList.map((m, idx) =>
-            idx === waitingMatchIdx
-              ? {
-                  ...m,
-                  ...initialMsg,
-                  _id: m._id,
-                  stickerUri: previewUri || m.stickerUri,
-                  localId: m.localId,
-                  clientCreatedAt: m.clientCreatedAt,
-                }
-              : m
-          );
-        } else {
-          updatedList = [...baseList, initialMsg];
-        }
-
-        const { selectedUser, unreadCounts } = get();
-        const isViewing = Boolean(selectedUser && selectedUser._id.toString() === peerId);
-        const isActivelyViewing = Boolean(isViewing && isChatterForegroundVisible());
 
         const ackStickerReceipt = () => {
           if (isFromMe) return;
@@ -4346,14 +4485,84 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         };
 
-        const latestValidSticker = getLatestValidMessage(updatedList);
         if (!isFromMe) {
           clearTypingTimeout(peerId);
         }
 
-        if (isActivelyViewing) {
-          set((state) => ({
-            messages: updatedList,
+        let updatedListSnapshot: Message[] = [];
+        set((state) => {
+          const baseList = state.messagesByUser[peerId]?.length
+            ? state.messagesByUser[peerId]
+            : diskSeed || [];
+          const waitingMatchIdx = isRetryPayload
+            ? baseList.findIndex(
+                (m) => m.stickerHash === incoming.stickerHash && !m.stickerUri
+              )
+            : baseList.findIndex((m) => m._id === incoming._id);
+
+          const updatedList =
+            waitingMatchIdx !== -1
+              ? baseList.map((m, idx) =>
+                  idx === waitingMatchIdx
+                    ? {
+                        ...m,
+                        ...initialMsg,
+                        _id: m._id,
+                        stickerUri: previewUri || m.stickerUri,
+                        localId: m.localId,
+                        clientCreatedAt: m.clientCreatedAt,
+                      }
+                    : m
+                )
+              : mergeMessagesById(baseList, [initialMsg]);
+
+          updatedListSnapshot = updatedList;
+          const isViewing = Boolean(state.selectedUser && state.selectedUser._id.toString() === peerId);
+          const isActivelyViewing = Boolean(isViewing && isChatterForegroundVisible());
+          const latestValidSticker = getLatestValidMessage(updatedList);
+
+          if (isActivelyViewing) {
+            return {
+              messages: updatedList,
+              messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                peerId,
+                latestValidSticker,
+                myId
+              ),
+              ...(isFromMe
+                ? {}
+                : {
+                    isTyping: false,
+                    typingActivity: null,
+                    typingUsers: { ...state.typingUsers, [peerId]: false },
+                    typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
+                  }),
+            };
+          }
+          if (!isFromMe && waitingMatchIdx === -1) {
+            const nextUnread = {
+              ...state.unreadCounts,
+              [peerId]: (state.unreadCounts[peerId] || 0) + 1,
+            };
+            if (myId) setCachedUnreadCounts(myId, nextUnread);
+            return {
+              ...(isViewing ? { messages: updatedList } : {}),
+              messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
+              lastMessageByUser: withUpdatedLastMessage(
+                state.lastMessageByUser,
+                peerId,
+                latestValidSticker,
+                myId
+              ),
+              unreadCounts: nextUnread,
+              typingUsers: { ...state.typingUsers, [peerId]: false },
+              typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
+            };
+          }
+          return {
+            ...(isViewing ? { messages: updatedList } : {}),
             messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
             lastMessageByUser: withUpdatedLastMessage(
               state.lastMessageByUser,
@@ -4361,46 +4570,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
               latestValidSticker,
               myId
             ),
-            ...(isFromMe
-              ? {}
-              : {
-                  isTyping: false,
-                  typingActivity: null,
-                  typingUsers: { ...state.typingUsers, [peerId]: false },
-                  typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
-                }),
-          }));
-        } else if (!isFromMe) {
-          const nextUnread = {
-            ...unreadCounts,
-            [peerId]: (unreadCounts[peerId] || 0) + 1,
           };
-          if (myId) setCachedUnreadCounts(myId, nextUnread);
-          set((state) => ({
-            ...(isViewing ? { messages: updatedList } : {}),
-            messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
-            lastMessageByUser: withUpdatedLastMessage(
-              state.lastMessageByUser,
-              peerId,
-              latestValidSticker,
-              myId
-            ),
-            unreadCounts: nextUnread,
-            typingUsers: { ...state.typingUsers, [peerId]: false },
-            typingActivityByUser: { ...state.typingActivityByUser, [peerId]: false },
-          }));
-        } else {
-          set((state) => ({
-            ...(isViewing ? { messages: updatedList } : {}),
-            messagesByUser: { ...state.messagesByUser, [peerId]: updatedList },
-            lastMessageByUser: withUpdatedLastMessage(
-              state.lastMessageByUser,
-              peerId,
-              latestValidSticker,
-              myId
-            ),
-          }));
-        }
+        });
+
+        const updatedList = updatedListSnapshot;
 
         try {
           const { useFriendsStore } = require('./useFriendsStore');
@@ -4612,28 +4785,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const myId = useAuthStore.getState().authUser?._id;
         bumpPeerMutationEpoch(pId);
 
-        let list = get().messagesByUser[pId];
-        if ((!list || list.length === 0) && myId) {
-          list = (await getCachedMessages<Message>(myId, pId)) || [];
+        let diskSeed: Message[] | null = null;
+        if ((!get().messagesByUser[pId] || get().messagesByUser[pId].length === 0) && myId) {
+          diskSeed = (await getCachedMessages<Message>(myId, pId)) || [];
         }
-        const base = list || [];
-        const target = base.find((m) => m._id === messageId);
-        deleteLocalVoiceFile(target?.voiceUri || messageId);
 
-        const nextList = base.map((m) =>
-          m._id === messageId ? markMessageAsDeleted(m, deletedAt) : m
-        );
+        let voiceUriToDelete: string = messageId;
+        let nextToCache: Message[] | null = null;
+        set((state) => {
+          const base = state.messagesByUser[pId]?.length ? state.messagesByUser[pId] : diskSeed || [];
+          const target = base.find((m) => m._id === messageId);
+          if (target?.voiceUri) voiceUriToDelete = target.voiceUri;
+          const nextList = base.map((m) =>
+            m._id === messageId ? markMessageAsDeleted(m, deletedAt) : m
+          );
+          nextToCache = nextList;
+          const latest = getLatestValidMessage(nextList);
+          return {
+            messagesByUser: { ...state.messagesByUser, [pId]: nextList },
+            messages: state.selectedUser?._id === pId ? nextList : state.messages,
+            lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, pId, latest, myId),
+          };
+        });
+        deleteLocalVoiceFile(voiceUriToDelete);
         if (myId) {
-          setCachedMessages(myId, pId, nextList);
+          if (nextToCache) setCachedMessages(myId, pId, nextToCache);
           await removeVoiceOutboxItem(myId, messageId);
         }
-
-        const latest = getLatestValidMessage(nextList);
-        set((state) => ({
-          messagesByUser: { ...state.messagesByUser, [pId]: nextList },
-          messages: state.selectedUser?._id === pId ? nextList : state.messages,
-          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, pId, latest, myId),
-        }));
       }
     );
 
@@ -4674,36 +4852,43 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const myId = useAuthStore.getState().authUser?._id;
         bumpPeerMutationEpoch(pId);
 
-        let list = get().messagesByUser[pId];
-        if ((!list || list.length === 0) && myId) {
-          list = (await getCachedMessages<Message>(myId, pId)) || [];
-        }
-        const base = list || [];
-        const target = base.find((m) => m._id === messageId || m.localId === messageId);
-        if (target?.isVoice) {
-          deleteLocalVoiceFile(target.voiceUri || messageId);
+        let diskSeed: Message[] | null = null;
+        if ((!get().messagesByUser[pId] || get().messagesByUser[pId].length === 0) && myId) {
+          diskSeed = (await getCachedMessages<Message>(myId, pId)) || [];
         }
 
-        const nextList = base.map((m) =>
-          m._id === messageId || m.localId === messageId
-            ? markMessageAsDeleted(m, deletedAt)
-            : m
-        );
+        let voiceUriToDelete: string | null = null;
+        let nextToCache: Message[] | null = null;
+        set((state) => {
+          const base = state.messagesByUser[pId]?.length ? state.messagesByUser[pId] : diskSeed || [];
+          const target = base.find((m) => m._id === messageId || m.localId === messageId);
+          if (target?.isVoice) {
+            voiceUriToDelete = target.voiceUri || messageId;
+          }
+          const nextList = base.map((m) =>
+            m._id === messageId || m.localId === messageId
+              ? markMessageAsDeleted(m, deletedAt)
+              : m
+          );
+          nextToCache = nextList;
+          const latest = getLatestValidMessage(nextList);
+          return {
+            messagesByUser: { ...state.messagesByUser, [pId]: nextList },
+            messages: state.selectedUser?._id === pId ? nextList : state.messages,
+            lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, pId, latest, myId),
+            editingMessage: state.editingMessage?._id === messageId ? null : state.editingMessage,
+            replyingToMessage:
+              state.replyingToMessage?._id === messageId ? null : state.replyingToMessage,
+          };
+        });
+        if (voiceUriToDelete) {
+          deleteLocalVoiceFile(voiceUriToDelete);
+        }
         if (myId) {
-          setCachedMessages(myId, pId, nextList);
+          if (nextToCache) setCachedMessages(myId, pId, nextToCache);
           await removeVoiceOutboxItem(myId, messageId);
           await removeStickerOutboxItem(myId, messageId);
         }
-
-        const latest = getLatestValidMessage(nextList);
-        set((state) => ({
-          messagesByUser: { ...state.messagesByUser, [pId]: nextList },
-          messages: state.selectedUser?._id === pId ? nextList : state.messages,
-          lastMessageByUser: withUpdatedLastMessage(state.lastMessageByUser, pId, latest, myId),
-          editingMessage: state.editingMessage?._id === messageId ? null : state.editingMessage,
-          replyingToMessage:
-            state.replyingToMessage?._id === messageId ? null : state.replyingToMessage,
-        }));
       }
     );
 
@@ -4820,18 +5005,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         unreadCounts: nextUnread,
       };
     });
+    contiguousSeqByPeer.delete(userId);
     if (myId) {
       setCachedMessages(myId, userId, []);
-      const outbox = await getPendingStickerOutbox(myId);
-      const filtered = outbox.filter((x) => x.peerId.toString() !== userId.toString());
-      if (filtered.length !== outbox.length) {
-        await setPendingStickerOutbox(myId, filtered);
-      }
-      const voiceOutbox = await getPendingVoiceOutbox(myId);
-      const filteredVoice = voiceOutbox.filter((x) => x.peerId.toString() !== userId.toString());
-      if (filteredVoice.length !== voiceOutbox.length) {
-        await setPendingVoiceOutbox(myId, filteredVoice);
-      }
+      await removePendingOutboxItemsForPeer(myId, userId);
     }
 
     try {
@@ -5117,6 +5294,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!hadUnreadCount && mergedIds.length === 0) {
       return;
     }
+    bumpPeerMutationEpoch(userId);
     lastMarkReadAtByPeer.set(userId, Date.now());
 
     set((state) => {
@@ -5436,8 +5614,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     recentReadIds.clear();
     recentDeliveredIds.clear();
     lastSyncAtByPeer.clear();
+    contiguousSeqByPeer.clear();
     peerSendChains.clear();
     inFlightOutboxLocalIds.clear();
+    inFlightStickerIds.clear();
+    inFlightVoiceIds.clear();
     unreadFetchInFlight = null;
     lastUnreadFetchedAtMs = 0;
     getMessagesInFlightByPeer.clear();

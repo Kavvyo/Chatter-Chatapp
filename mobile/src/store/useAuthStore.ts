@@ -7,9 +7,14 @@ import {
   getCachedJwtTokenSync,
   getStoredAuthCookie,
   hasStoredAuthCookie,
+  setUnauthorizedHandler,
 } from '../lib/axios';
 import { API_URL, BASE_URL } from '../lib/config';
-import { consumePendingAutoClearBefore, syncNativeSessionConfig } from '../lib/callPush';
+import {
+  consumePendingAutoClearBefore,
+  prewarmNativeLiveKitRegion,
+  syncNativeSessionConfig,
+} from '../lib/callPush';
 import { clearSyncedPushToken, registerAndSyncPushToken } from '../lib/notifications';
 import {
   clearAllChatDataCaches,
@@ -84,6 +89,7 @@ let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 let consecutiveHeartbeatFailures = 0;
 let lastPrewarmedLiveKitHost = '';
 let lastRegionPrewarmFetchAt = 0;
+let authSessionEpoch = 0;
 
 function prewarmLiveKitRegionFromBackend(force = false) {
   const now = Date.now();
@@ -95,10 +101,7 @@ function prewarmLiveKitRegionFromBackend(force = false) {
       const url = res?.data?.url;
       const token = res?.data?.token;
       if (url && typeof url === 'string') {
-        const { callEngine } = require('../lib/callEngine');
-        const { prewarmNativeLiveKitRegion } = require('../lib/callPush');
         prewarmNativeLiveKitRegion(url, token || null);
-        callEngine.prewarmLiveKitRegion(url, token || null);
       }
     })
     .catch(() => {
@@ -123,20 +126,10 @@ function prewarmLiveKitDnsOnce(livekitUrl?: string, prewarmToken?: string | null
     });
   }
   try {
-    const { callEngine } = require('../lib/callEngine');
-    callEngine.setRegionPrewarmHandler(() => {
-      if (useAuthStore.getState().authUser) {
-        prewarmLiveKitRegionFromBackend(true);
-      }
-    });
     if (prewarmToken) {
-      const { prewarmNativeLiveKitRegion } = require('../lib/callPush');
       prewarmNativeLiveKitRegion(trimmed, prewarmToken);
-      callEngine.prewarmLiveKitRegion(trimmed, prewarmToken);
     } else if (hostChanged) {
-      const { prewarmNativeLiveKitRegion } = require('../lib/callPush');
       prewarmNativeLiveKitRegion(trimmed, null);
-      callEngine.prewarmLiveKitRegion(trimmed);
       prewarmLiveKitRegionFromBackend(false);
     }
   } catch {
@@ -254,6 +247,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   checkAuth: async () => {
+    const checkEpoch = ++authSessionEpoch;
     let hydratedFromCache = false;
     let pendingAutoClearBefore = '';
 
@@ -264,19 +258,28 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         getCachedAuthUser<AuthUser>(),
       ]);
 
+      if (checkEpoch !== authSessionEpoch) return;
+
       if (hasCookie && cachedUser?._id) {
         if (pendingAutoClearBefore) {
           await clearAllChatDataCaches(cachedUser._id, pendingAutoClearBefore);
         }
+        if (checkEpoch !== authSessionEpoch) return;
         getStoredAuthCookie()
           .then((cookie) => {
-            if (cookie) {
+            if (cookie && checkEpoch === authSessionEpoch) {
               syncNativeSessionConfig({ apiUrl: API_URL, authCookie: cookie });
             }
           })
           .catch(() => {});
         hydratedFromCache = true;
         set({ authUser: cachedUser, isCheckingAuth: false });
+        try {
+          const { usePrivacyStore } = require('./usePrivacyStore');
+          usePrivacyStore.getState().loadPrivacy(cachedUser._id).catch(() => {});
+        } catch {
+          // ignore
+        }
         hydrateDataStores(cachedUser._id);
         get().connectSocket();
         registerAndSyncPushToken().catch(() => {});
@@ -287,6 +290,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     try {
       const res = await axiosInstance.get('/auth/check');
+      if (checkEpoch !== authSessionEpoch) return;
       const freshUser = res.data as AuthUser;
       if (pendingAutoClearBefore && freshUser?._id) {
         await clearAllChatDataCaches(freshUser._id, pendingAutoClearBefore);
@@ -300,6 +304,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           // ignore
         }
       }
+      if (checkEpoch !== authSessionEpoch) return;
       set({ authUser: freshUser, isCheckingAuth: false });
       if (Array.isArray(freshUser?.blockedPeerIds)) {
         get().syncBlockedPeerIds(freshUser.blockedPeerIds);
@@ -308,21 +313,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       try {
         const { usePrivacyStore } = require('./usePrivacyStore');
         const privStore = usePrivacyStore.getState();
+        await privStore.loadPrivacy(freshUser._id);
         privStore.syncFromAuthUser(freshUser);
         const cookie = await getStoredAuthCookie();
-        syncNativeSessionConfig({
-          apiUrl: API_URL,
-          authCookie: cookie || '',
-          autoClearOnClose: usePrivacyStore.getState().autoClearChatsOnClose,
-          muteAllNotifications: usePrivacyStore.getState().muteAllNotifications,
-          appPreset: usePrivacyStore.getState().appPreset,
-          disguiseNotificationsAsNotes: usePrivacyStore.getState().disguiseNotificationsAsNotes,
-          disguiseCallsAsNotes: usePrivacyStore.getState().disguiseCallsAsNotes,
-        });
+        if (checkEpoch === authSessionEpoch) {
+          syncNativeSessionConfig({
+            apiUrl: API_URL,
+            authCookie: cookie || '',
+            autoClearOnClose: usePrivacyStore.getState().autoClearChatsOnClose,
+            muteAllNotifications: usePrivacyStore.getState().muteAllNotifications,
+            appPreset: usePrivacyStore.getState().appPreset,
+            disguiseNotificationsAsNotes: usePrivacyStore.getState().disguiseNotificationsAsNotes,
+            disguiseCallsAsNotes: usePrivacyStore.getState().disguiseCallsAsNotes,
+          });
+        }
       } catch {
         // ignore
       }
 
+      if (checkEpoch !== authSessionEpoch) return;
       if (!hydratedFromCache && freshUser?._id) {
         hydrateDataStores(freshUser._id);
       }
@@ -330,6 +339,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       get().connectSocket();
       registerAndSyncPushToken().catch(() => {});
     } catch (error: any) {
+      if (checkEpoch !== authSessionEpoch) return;
       const status = error?.response?.status;
       if (status === 401 || status === 403 || !hydratedFromCache) {
         if (status === 401 || status === 403) {
@@ -376,11 +386,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logOut: async () => {
+    authSessionEpoch += 1;
     const userId = get().authUser?._id;
     try {
-      await clearSyncedPushToken();
-      await axiosInstance.post('/auth/logout');
-    } catch (error) {
+      await Promise.allSettled([
+        clearSyncedPushToken(),
+        axiosInstance.post('/auth/logout', undefined, { timeout: 3500 }),
+      ]);
+    } catch {
       // Continue cleanup anyway
     } finally {
       await clearAuthCookie();
@@ -393,12 +406,24 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         await clearUserDataCaches(userId);
       }
       get().disConnectSocket();
-      set({ authUser: null, blockedPeerIds: [], onlineUsers: [] });
+      set({
+        authUser: null,
+        blockedPeerIds: [],
+        onlineUsers: [],
+        lastSeenMap: {},
+        isSocketConnected: false,
+      });
       try {
         const { useChatStore } = require('./useChatStore');
         const { useFriendsStore } = require('./useFriendsStore');
+        const { useCallStore } = require('./useCallStore');
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        const { stopVoicePlayback } = require('../lib/voiceMessages');
+        stopVoicePlayback().catch(() => {});
+        useCallStore.getState().resetCallState?.();
         useChatStore.getState().reset();
         useFriendsStore.getState().reset();
+        usePrivacyStore.getState().resetForLogout?.();
       } catch {
         // ignore
       }
@@ -685,6 +710,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         // ignore
       }
 
+      try {
+        const { usePrivacyStore } = require('./usePrivacyStore');
+        usePrivacyStore.getState().flushPendingPrivacySync?.();
+      } catch {
+        // ignore
+      }
+
       syncChatStateOnActiveOrConnect();
     });
 
@@ -809,3 +841,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ socket: null, isSocketConnected: false, onlineUsers: [] });
   },
 }));
+
+setUnauthorizedHandler(() => {
+  const st = useAuthStore.getState();
+  if (st.authUser) {
+    st.logOut().catch(() => {});
+  }
+});

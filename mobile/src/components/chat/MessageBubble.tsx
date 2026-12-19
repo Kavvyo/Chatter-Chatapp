@@ -200,7 +200,13 @@ const StickerPreviewModal: React.FC<StickerPreviewModalProps> = ({
   };
 
   return (
-    <Modal visible={visible} transparent statusBarTranslucent animationType="fade">
+    <Modal
+      visible={visible}
+      transparent
+      statusBarTranslucent
+      animationType="fade"
+      onRequestClose={onClose}
+    >
       <TouchableOpacity
         activeOpacity={1}
         onPress={onClose}
@@ -417,11 +423,13 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
 
     // Refs so PanResponder always sees fresh props without being recreated
     const onReplyRef = useRef(onReply);
-    onReplyRef.current = onReply;
     const messageRef = useRef(message);
-    messageRef.current = message;
     const isPendingRef = useRef(isPending);
-    isPendingRef.current = isPending;
+    useEffect(() => {
+      onReplyRef.current = onReply;
+      messageRef.current = message;
+      isPendingRef.current = isPending;
+    }, [onReply, message, isPending]);
 
     const triggerLongPress = () => {
       if (!onLongPress || message.isDeleted) return;
@@ -1506,6 +1514,8 @@ export const MessageBubble = React.memo<MessageBubbleProps>(
     prev.message.callLog?.status === next.message.callLog?.status &&
     prev.message.callLog?.durationSec === next.message.callLog?.durationSec &&
     prev.message.callLog?.callType === next.message.callLog?.callType &&
+    prev.theme === next.theme &&
+    prev.formattedTime === next.formattedTime &&
     prev.isSender === next.isSender &&
     prev.senderAvatar === next.senderAvatar &&
     prev.peerName === next.peerName &&

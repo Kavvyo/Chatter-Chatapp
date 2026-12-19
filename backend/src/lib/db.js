@@ -21,7 +21,9 @@ export const connectDB = async () => {
             family: 4,
         });
         console.log(`MongoDB connected: ${conn.connection.host}`);
+        return conn;
     } catch (error) {
-        console.log(`MongoDB Connection Error: ${error}`);
+        console.error(`MongoDB Connection Error: ${error?.message || error}`);
+        throw error;
     }
 };

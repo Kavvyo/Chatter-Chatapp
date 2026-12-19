@@ -22,8 +22,8 @@ const NATIVE_KOTLIN_FILES = [
   'CallPushPackage.kt',
   'AppUpdaterModule.kt',
   'AppCloseCleanupService.kt',
-  'LowLatencyWebRtcConfig.kt',
-  'ChatterTextureVideoView.kt',
+  'CallDiagnosticsLog.kt',
+  'ClientLogUploadWorker.kt',
 ];
 
 const FILE_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
@@ -255,64 +255,6 @@ function findClosingBrace(source, openIdx) {
   return -1;
 }
 
-/**
- * Avoids an R8 duplicate-class collision when both `io.livekit:livekit-android` (pure native engine)
- * and `@livekit/react-native-webrtc` are in the same Android build. Both ship their own
- * `livekit.org.webrtc.Camera1Helper` and `livekit.org.webrtc.Camera2Helper` package-private bridges
- * (with different bytecode: Kotlin companion object vs Java static methods). Renaming the two helper
- * classes inside `@livekit/react-native-webrtc` keeps both SDKs 100% functional with zero R8 conflict.
- */
-function patchLiveKitRnWebRtcCameraHelpers(projectRoot) {
-  let pkgDir;
-  try {
-    pkgDir = path.dirname(
-      require.resolve('@livekit/react-native-webrtc/package.json', {
-        paths: [projectRoot, __dirname],
-      })
-    );
-  } catch {
-    pkgDir = path.join(projectRoot, 'node_modules', '@livekit', 'react-native-webrtc');
-  }
-
-  const javaRoot = path.join(pkgDir, 'android', 'src', 'main', 'java');
-  const webrtcPkgDir = path.join(javaRoot, 'livekit', 'org', 'webrtc');
-  const controllerPath = path.join(
-    javaRoot,
-    'io',
-    'livekit',
-    'reactnative',
-    'webrtc',
-    'CameraCaptureController.java'
-  );
-
-  const renames = [
-    ['Camera1Helper', 'RnCamera1Helper'],
-    ['Camera2Helper', 'RnCamera2Helper'],
-  ];
-
-  for (const [oldName, newName] of renames) {
-    const oldFile = path.join(webrtcPkgDir, `${oldName}.java`);
-    const newFile = path.join(webrtcPkgDir, `${newName}.java`);
-    if (fs.existsSync(oldFile)) {
-      const updated = fs
-        .readFileSync(oldFile, 'utf8')
-        .replace(new RegExp(`\\b${oldName}\\b`, 'g'), newName);
-      fs.writeFileSync(newFile, updated, 'utf8');
-      fs.unlinkSync(oldFile);
-    }
-  }
-
-  if (fs.existsSync(controllerPath)) {
-    const original = fs.readFileSync(controllerPath, 'utf8');
-    const updated = original
-      .replace(/\bCamera1Helper\b/g, 'RnCamera1Helper')
-      .replace(/\bCamera2Helper\b/g, 'RnCamera2Helper');
-    if (updated !== original) {
-      fs.writeFileSync(controllerPath, updated, 'utf8');
-    }
-  }
-}
-
 module.exports = function withCallSupport(config) {
   config = AndroidConfig.Permissions.withPermissions(config, REQUIRED_PERMISSIONS);
 
@@ -325,12 +267,14 @@ module.exports = function withCallSupport(config) {
     const application = manifest.application?.[0];
     if (!application) return cfg;
 
+    application.$ = application.$ || {};
+    application.$['android:allowBackup'] = 'false';
+
     const mainActivity = (application.activity || []).find(
       (item) => item?.$?.['android:name'] === '.MainActivity'
     );
     if (mainActivity) {
-      mainActivity.$['android:supportsPictureInPicture'] = 'true';
-      mainActivity.$['android:resizeableActivity'] = 'true';
+      delete mainActivity.$['android:supportsPictureInPicture'];
       const currentChanges = mainActivity.$['android:configChanges'] || '';
       if (!currentChanges.includes('assetsPaths')) {
         mainActivity.$['android:configChanges'] = currentChanges
@@ -346,6 +290,7 @@ module.exports = function withCallSupport(config) {
       'android:showWhenLocked': 'true',
       'android:turnScreenOn': 'true',
       'android:screenOrientation': 'portrait',
+      'android:configChanges': 'keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode',
       'android:taskAffinity': '',
       'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
     });
@@ -358,6 +303,7 @@ module.exports = function withCallSupport(config) {
       'android:supportsPictureInPicture': 'true',
       'android:resizeableActivity': 'true',
       'android:screenOrientation': 'portrait',
+      'android:taskAffinity': 'com.kavindu.chatter.call',
       'android:configChanges': 'keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode',
       'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
     });
@@ -430,6 +376,19 @@ module.exports = function withCallSupport(config) {
         contents = `${prefix}${sep}\n${paletteBlock}\n${contents.slice(closeIdx3)}`;
       }
     }
+    if (!contents.includes('androidx.work:work-runtime-ktx')) {
+      const workBlock = [
+        '    implementation("androidx.work:work-runtime-ktx:2.10.0")',
+      ].join('\n');
+      const depsMatch4 = /^dependencies\s*\{/m.exec(contents);
+      const openIdx4 = depsMatch4 ? contents.indexOf('{', depsMatch4.index) : -1;
+      const closeIdx4 = openIdx4 !== -1 ? findClosingBrace(contents, openIdx4) : -1;
+      if (closeIdx4 !== -1) {
+        const prefix = contents.slice(0, closeIdx4).replace(/[ \t]*$/, '');
+        const sep = prefix.endsWith('\n') ? '' : '\n';
+        contents = `${prefix}${sep}\n${workBlock}\n${contents.slice(closeIdx4)}`;
+      }
+    }
     if (!contents.includes('039a35aefab7747c557242fa216c9ea11743b604')) {
       const resolutionBlock = [
         '',
@@ -494,7 +453,6 @@ module.exports = function withCallSupport(config) {
       fs.mkdirSync(path.dirname(filePathsDest), { recursive: true });
       fs.writeFileSync(filePathsDest, FILE_PATHS_XML, 'utf8');
 
-      patchLiveKitRnWebRtcCameraHelpers(cfg.modRequest.projectRoot);
       return cfg;
     },
   ]);
@@ -519,15 +477,16 @@ module.exports = function withCallSupport(config) {
         );
       }
     }
-    if (!contents.includes('LowLatencyWebRtcConfig.apply(this)')) {
+    contents = contents.replace(/\s*LowLatencyWebRtcConfig\.apply\(this\)\r?\n?/g, '\n');
+    if (!contents.includes('NativeLiveKitEngine.warmUpWebRtc(this)')) {
       contents = contents.replace(
         'ApplicationLifecycleDispatcher.onApplicationCreate(this)',
-        'ApplicationLifecycleDispatcher.onApplicationCreate(this)\n    LowLatencyWebRtcConfig.apply(this)\n    NativeLiveKitEngine.warmUpWebRtc(this)'
+        'ApplicationLifecycleDispatcher.onApplicationCreate(this)\n    CallDiagnosticsLog.init(this)\n    ClientLogUploadWorker.scheduleDailyUpload(this)\n    NativeLiveKitEngine.warmUpWebRtc(this)'
       );
-    } else if (!contents.includes('NativeLiveKitEngine.warmUpWebRtc(this)')) {
+    } else if (!contents.includes('ClientLogUploadWorker.scheduleDailyUpload(this)')) {
       contents = contents.replace(
-        'LowLatencyWebRtcConfig.apply(this)',
-        'LowLatencyWebRtcConfig.apply(this)\n    NativeLiveKitEngine.warmUpWebRtc(this)'
+        'NativeLiveKitEngine.warmUpWebRtc(this)',
+        'CallDiagnosticsLog.init(this)\n    ClientLogUploadWorker.scheduleDailyUpload(this)\n    NativeLiveKitEngine.warmUpWebRtc(this)'
       );
     }
     cfg.modResults.contents = contents;
@@ -540,12 +499,6 @@ module.exports = function withCallSupport(config) {
       contents = contents.replace(
         'import android.os.Build',
         'import android.content.Intent\nimport android.os.Build'
-      );
-    }
-    if (!contents.includes('import android.content.res.Configuration')) {
-      contents = contents.replace(
-        'import android.os.Build',
-        'import android.content.res.Configuration\nimport android.os.Build'
       );
     }
     if (!contents.includes('import android.view.WindowManager')) {
@@ -583,10 +536,10 @@ module.exports = function withCallSupport(config) {
         'super.onCreate(null)\n    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)\n    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n      setRecentsScreenshotEnabled(false)\n    }'
       );
     }
-    if (!contents.includes('onPictureInPictureModeChanged')) {
+    if (!contents.includes('override fun onResume()')) {
       contents = contents.replace(
         'override fun getMainComponentName(): String = "main"',
-        'override fun onResume() {\n    super.onResume()\n    CallPushBridge.attachMainActivity(this)\n    CallPushBridge.refreshMainActivityPipParams(this)\n  }\n\n  override fun onUserLeaveHint() {\n    super.onUserLeaveHint()\n    CallPushBridge.onMainActivityUserLeaveHint(this)\n  }\n\n  override fun onPictureInPictureModeChanged(\n    isInPictureInPictureMode: Boolean,\n    newConfig: Configuration\n  ) {\n    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)\n    CallPushBridge.onPictureInPictureModeChanged(this, isInPictureInPictureMode)\n  }\n\n  override fun getMainComponentName(): String = "main"'
+        'override fun onResume() {\n    super.onResume()\n    CallPushBridge.attachMainActivity(this)\n  }\n\n  override fun getMainComponentName(): String = "main"'
       );
     }
     if (!contents.includes('CallPushBridge.handleAppCloseCleanup(')) {

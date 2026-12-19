@@ -78,6 +78,9 @@ const userSchema = new mongoose.Schema(
     { timestamps: true }
 );
 
+userSchema.index({ fcmToken: 1 }, { sparse: true });
+userSchema.index({ expoPushToken: 1 }, { sparse: true });
+
 const User = mongoose.model("User", userSchema);
 
 export default User;

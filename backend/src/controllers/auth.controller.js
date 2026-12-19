@@ -1,74 +1,115 @@
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 import User from '../models/user.model.js';
-import cloudinary from '../lib/cloudinary.js'
-import { genrateToken } from '../lib/utils.js';
-import { sendEmail } from '../lib/sendEmail.js'
+import cloudinary, { isValidImageDataUri } from '../lib/cloudinary.js';
+import { genrateToken, getJwtCookieOptions } from '../lib/utils.js';
+import { sendEmail } from '../lib/sendEmail.js';
 import { cacheUserPrivacy, sanitizeUserForPeer } from '../lib/privacy.js';
 import { getBlockedPeerIdsForUser } from '../lib/block.helper.js';
 import { io, broadcastOnlineUsers, invalidateCallTargetCache } from '../lib/socket.js';
-import { invalidateAuthUserCache } from '../middleware/auth.middleware.js';
+import { extractJwtFromRequest, invalidateAuthUserCache } from '../middleware/auth.middleware.js';
+
+const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes for reliable mobile email delivery
+
+function normalizeEmail(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw.trim().toLowerCase();
+}
+
+function generateNumericOtp() {
+    return crypto.randomInt(100000, 1000000).toString();
+}
 
 export const signup = async (req, res) => {
-    const {fullName, email, password} = req.body;
+    const rawFullName = req.body?.fullName;
+    const rawEmail = req.body?.email;
+    const rawPassword = req.body?.password;
     try {
-        if(!fullName || !email ||!password){
-            return res.status(400).json({message: "All fileds are required"});
+        if (
+            typeof rawFullName !== 'string' ||
+            typeof rawEmail !== 'string' ||
+            typeof rawPassword !== 'string'
+        ) {
+            return res.status(400).json({ message: "All fields are required" });
+        }
+        const fullName = rawFullName.trim();
+        const email = normalizeEmail(rawEmail);
+        const password = rawPassword;
+
+        if (!fullName || !email || !password) {
+            return res.status(400).json({ message: "All fields are required" });
+        }
+        if (fullName.length > 80) {
+            return res.status(400).json({ message: "Full name is too long" });
+        }
+        if (password.length < 6) {
+            return res.status(400).json({ message: "Password must be at least 6 characters" });
         }
 
-        if(password.length < 6){
-            return res.status(400).json({message: "Password must be at least 6 characters"});
-        }
-
-        const user = await User.findOne({email})
-        if(user) return res.status(400).json({message: "Email already exists"});
+        const existing = await User.findOne({ email }).select('_id').lean();
+        if (existing) return res.status(400).json({ message: "Email already exists" });
 
         const salt = await bcrypt.genSalt(10);
         const hashPassword = await bcrypt.hash(password, salt);
 
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        const otp = generateNumericOtp();
         const hashedOtp = await bcrypt.hash(otp, 10);
 
-        const newUser= new User({
+        const newUser = new User({
             fullName,
             email,
             password: hashPassword,
             otp: hashedOtp,
-            otpExpires: new Date(Date.now() + 1 * 60 * 1000),
-            isVerified: false
+            otpExpires: new Date(Date.now() + OTP_TTL_MS),
+            isVerified: false,
         });
 
-        if(newUser){
+        // Persist user BEFORE sending email or issuing token (prevents orphan tokens on E11000)
+        await newUser.save();
+        try {
             await sendEmail(email, otp);
-            genrateToken(newUser._id, res);
-            await newUser.save();
+        } catch (emailErr) {
+            console.warn('Signup OTP email failed:', emailErr?.message || emailErr);
+        }
+        const token = genrateToken(newUser._id, res);
 
-            res.status(201).json({
-                _id: newUser._id,
-                fullName: newUser.fullName,
-                email: newUser.email,
-                profilePic: newUser.profilePic,
-            })
-        }
-        else{
-            res.status(400).json({message: "Invalid user data"})
-        }
-        
+        res.status(201).json({
+            _id: newUser._id,
+            fullName: newUser.fullName,
+            email: newUser.email,
+            profilePic: newUser.profilePic,
+            isVerified: false,
+            token,
+        });
     } catch (error) {
+        if (error?.code === 11000) {
+            return res.status(400).json({ message: "Email already exists" });
+        }
         console.log('Error signup controller', error.message);
-        res.status(500).json({message: 'Internal Server Error'});
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 
 export const login = async (req, res) => {
-    const {email, password} = req.body;
+    const rawEmail = req.body?.email;
+    const rawPassword = req.body?.password;
     try {
-        const user = await User.findOne({email});
-        if (!user) return res.status(400).json({message: "Invalid credentials"});     
+        if (typeof rawEmail !== 'string' || typeof rawPassword !== 'string') {
+            return res.status(400).json({ message: "Invalid credentials" });
+        }
+        const email = normalizeEmail(rawEmail);
+        if (!email || !rawPassword) {
+            return res.status(400).json({ message: "Invalid credentials" });
+        }
 
-        const isPasswordCorrect = await bcrypt.compare(password, user.password);
-        if(!isPasswordCorrect) return res.status(400).json({message: "Invalid credentials"});
+        const user = await User.findOne({ email });
+        if (!user) return res.status(400).json({ message: "Invalid credentials" });
 
-        genrateToken(user._id, res);
+        const isPasswordCorrect = await bcrypt.compare(rawPassword, user.password);
+        if (!isPasswordCorrect) return res.status(400).json({ message: "Invalid credentials" });
+
+        const token = genrateToken(user._id, res);
         const blockedPeerIds = Array.from(await getBlockedPeerIdsForUser(user._id));
 
         res.status(200).json({
@@ -84,85 +125,142 @@ export const login = async (req, res) => {
             hideEmail: Boolean(user.hideEmail),
             muteAllNotifications: Boolean(user.muteAllNotifications),
             blockedPeerIds,
-        })
+            token,
+        });
     } catch (error) {
         console.log('Error login controller', error.message);
-        res.status(500).json({message: 'Internal Server Error'})
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 
-export const logout = (req, res) => {
+export const logout = async (req, res) => {
     try {
-        res.cookie("jwt", "", {maxAge:0});
-        res.status(200).json({message: "Logged out successfully!"})
+        const token = extractJwtFromRequest(req);
+        if (token) {
+            try {
+                const decoded = jwt.verify(token, process.env.JWT_SECRET);
+                const uid = decoded?.userId?.toString();
+                if (uid) {
+                    await User.updateOne(
+                        { _id: uid },
+                        { $set: { fcmToken: "", expoPushToken: "" } }
+                    ).catch(() => {});
+                    invalidateCallTargetCache(uid);
+                    invalidateAuthUserCache(uid);
+                    try {
+                        io.in(uid).disconnectSockets(true);
+                    } catch {
+                        // ignore
+                    }
+                }
+            } catch {
+                // Expired/invalid token during logout is fine — still clear cookie
+            }
+        }
 
+        res.cookie("jwt", "", { ...getJwtCookieOptions(), maxAge: 0 });
+        res.status(200).json({ message: "Logged out successfully!" });
     } catch (error) {
         console.log('Error logout controller', error.message);
-        res.status(500).json({message: 'Internal Server Error'})
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 
-export const updateProfile = async(req, res) => {
+export const updateProfile = async (req, res) => {
     try {
-        const {profilePic} = req.body;
+        const { profilePic } = req.body || {};
 
         const userId = req.user._id;
-        if(!profilePic) return res.status(400).json({message: "Profile picture is required"});
+        if (!profilePic || !isValidImageDataUri(profilePic)) {
+            return res.status(400).json({ message: "Valid image data URI is required" });
+        }
 
-        const uploadResponse = await cloudinary.uploader.upload(profilePic);
-        const updatedUser = await User.findByIdAndUpdate(userId, {profilePic: uploadResponse.secure_url}, {new: true});
+        const uploadResponse = await cloudinary.uploader.upload(profilePic, {
+            folder: 'chatter/avatars',
+            resource_type: 'image',
+            timeout: 25000,
+        });
+        const updatedUser = await User.findByIdAndUpdate(
+            userId,
+            { profilePic: uploadResponse.secure_url },
+            { new: true }
+        ).select('-password');
         invalidateAuthUserCache(userId);
-        res.status(200).json({updatedUser});
-
+        invalidateCallTargetCache(userId);
+        res.status(200).json({ updatedUser: sanitizeUserForPeer(updatedUser, { isSelf: true }) });
     } catch (error) {
         console.log('Error in update profile', error.message);
-        res.status(500).json({message: 'Internal Server Error'})
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 
 export const checkAuth = async (req, res) => {
     try {
+        // Sliding token refresh keeps active mobile sessions alive seamlessly
+        const token = genrateToken(req.user._id, res);
         const selfPayload = sanitizeUserForPeer(req.user, { isSelf: true });
         selfPayload.blockedPeerIds = Array.from(await getBlockedPeerIdsForUser(req.user._id));
+        selfPayload.token = token;
         res.status(200).json(selfPayload);
     } catch (error) {
         console.log('Error in checkAuth', error.message);
-        res.status(500).json({message: 'Internal Server Error'})
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 
 export const verifyOtp = async (req, res) => {
-    const { email, otp } = req.body;
-  
+    const rawEmail = req.body?.email;
+    const rawOtp = req.body?.otp;
+
     try {
-      const user = await User.findOne({ email });
-      if (!user) return res.status(404).json({ message: 'User not found' });
-  
-      if (user.isVerified) return res.status(400).json({ message: 'User already verified' });
-  
-      const isOtpValid = await bcrypt.compare(otp, user.otp);
-      const isExpired = user.otpExpires < Date.now();
-  
-      if (!isOtpValid || isExpired) {
-        return res.status(400).json({ message: 'Invalid or expired OTP' });
-      }
-  
-      user.isVerified = true;
-      user.otp = undefined;
-      user.otpExpires = undefined;
-      await user.save();
-  
-      res.status(200).json({ message: 'Email verified. You can now log in.' });
+        if (typeof rawEmail !== 'string' || typeof rawOtp !== 'string') {
+            return res.status(400).json({ message: 'Email and OTP are required' });
+        }
+        const email = normalizeEmail(rawEmail);
+        const otp = rawOtp.trim();
+        if (!email || !otp) {
+            return res.status(400).json({ message: 'Email and OTP are required' });
+        }
+
+        const user = await User.findOne({ email });
+        if (!user) return res.status(404).json({ message: 'User not found' });
+
+        if (user.isVerified) return res.status(400).json({ message: 'User already verified' });
+        if (!user.otp || !user.otpExpires) {
+            return res.status(400).json({ message: 'Invalid or expired OTP' });
+        }
+
+        const isExpired = new Date(user.otpExpires).getTime() < Date.now();
+        const isOtpValid = !isExpired && (await bcrypt.compare(otp, user.otp));
+
+        if (!isOtpValid || isExpired) {
+            return res.status(400).json({ message: 'Invalid or expired OTP' });
+        }
+
+        user.isVerified = true;
+        user.otp = undefined;
+        user.otpExpires = undefined;
+        await user.save();
+        invalidateAuthUserCache(user._id);
+
+        res.status(200).json({ message: 'Email verified. You can now log in.' });
     } catch (error) {
-      console.log('Error verifying OTP', error.message);
-      res.status(500).json({ message: 'Internal Server Error' });
+        console.log('Error verifying OTP', error.message);
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 
 export const resendOtp = async (req, res) => {
     try {
-        const { email } = req.body;
-        
+        const rawEmail = req.body?.email;
+        if (typeof rawEmail !== 'string') {
+            return res.status(400).json({ message: "Email is required" });
+        }
+        const email = normalizeEmail(rawEmail);
+        if (!email) {
+            return res.status(400).json({ message: "Email is required" });
+        }
+
         const user = await User.findOne({ email });
         if (!user) {
             return res.status(404).json({ message: "User not found" });
@@ -170,37 +268,43 @@ export const resendOtp = async (req, res) => {
         if (user.isVerified) {
             return res.status(400).json({ message: "User already verified" });
         }
-        const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+        const newOtp = generateNumericOtp();
         const hashedNewOtp = await bcrypt.hash(newOtp, 10);
 
         user.otp = hashedNewOtp;
-        user.otpExpires = new Date(Date.now() + 1 * 60 * 1000); 
+        user.otpExpires = new Date(Date.now() + OTP_TTL_MS);
         await user.save();
 
         await sendEmail(email, newOtp);
 
         res.status(200).json({ message: "A new OTP has been sent to your email." });
-
     } catch (error) {
         console.error('Error in resendOtp:', error);
         res.status(500).json({ message: "Internal Server Error" });
     }
 };
 
-export const updateFullname = async(req, res) => {
+export const updateFullname = async (req, res) => {
     try {
-        const {fullName} = req.body;
+        const rawFullName = req.body?.fullName;
         const userId = req.user._id;
 
-        if(!fullName) return res.status(400).json({message: "Full Name is required"});
+        if (typeof rawFullName !== 'string' || !rawFullName.trim()) {
+            return res.status(400).json({ message: "Full Name is required" });
+        }
+        const fullName = rawFullName.trim().slice(0, 80);
 
-        const updatedUser = await User.findByIdAndUpdate(userId, {fullName: fullName}, {new: true});
+        const updatedUser = await User.findByIdAndUpdate(
+            userId,
+            { fullName },
+            { new: true }
+        ).select('-password');
         invalidateAuthUserCache(userId);
-        res.status(200).json({updatedUser});
-
+        invalidateCallTargetCache(userId);
+        res.status(200).json({ updatedUser: sanitizeUserForPeer(updatedUser, { isSelf: true }) });
     } catch (error) {
         console.log('Error in update full name', error.message);
-        res.status(500).json({message: 'Internal Server Error'})
+        res.status(500).json({ message: 'Internal Server Error' });
     }
 };
 

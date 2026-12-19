@@ -24,6 +24,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -99,8 +100,11 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   private var isSwapped: Boolean = false
   private var controlsVisible: Boolean = true
   private var isInPipMode: Boolean = false
+  private var uiBuilt: Boolean = false
+  private var returningToMainApp: Boolean = false
   private var currentPaletteKey: String = ""
   private var proximityWakeLock: PowerManager.WakeLock? = null
+  private var audioDeviceCallback: AudioDeviceCallback? = null
   private var lastBarsShown: Boolean = true
 
   // Root & backdrop views
@@ -210,6 +214,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
     applyWindowFlags()
     buildUi()
+    uiBuilt = true
     NativeLiveKitEngine.attachActivity(this)
     NativeLiveKitEngine.addListener(this)
     ensureRequiredPermissions()
@@ -222,7 +227,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     snapshot = NativeLiveKitEngine.getSnapshot()
     if (!snapshot.active) {
       finishAndRemoveTaskSafely()
-    } else {
+    } else if (uiBuilt) {
       renderState()
     }
   }
@@ -266,18 +271,29 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
   override fun onResume() {
     super.onResume()
+    returningToMainApp = false
+    if (!uiBuilt) {
+      finishAndRemoveTaskSafely()
+      return
+    }
     NativeLiveKitEngine.attachActivity(this)
     if (!NativeLiveKitEngine.isCallActive()) {
       finishAndRemoveTaskSafely()
       return
     }
-    NativeLiveKitEngine.onActivityResumed(this)
+    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if (km?.isKeyguardLocked == true) {
+      NativeLiveKitEngine.setCameraAutoPaused(true)
+    } else {
+      NativeLiveKitEngine.onActivityResumed(this)
+    }
     window?.decorView?.post {
       CallPushBridge.dismissIncomingActivityOnly()
     }
     CallPushBridge.tryResumeFromExternalHoldOnForeground(this)
     refreshPipParams()
     updateStatusAndTimerText()
+    registerAudioDeviceCallback()
     syncProximityWakeLock()
     if (::ambientBackdrop.isInitialized) {
       ambientBackdrop.setAnimationPaused(primaryRenderer.visibility == View.VISIBLE || isInPipMode)
@@ -288,11 +304,15 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     if (::ambientBackdrop.isInitialized) {
       ambientBackdrop.setAnimationPaused(true)
     }
+    unregisterAudioDeviceCallback()
     releaseProximityWakeLock()
     super.onPause()
   }
 
   override fun onStop() {
+    uiHandler.removeCallbacks(durationTicker)
+    uiHandler.removeCallbacks(autoHideControlsRunnable)
+    uiHandler.removeCallbacks(shrinkPipRunnable)
     if (!isInPipMode && !isChangingConfigurations && snapshot.active) {
       NativeLiveKitEngine.setCameraAutoPaused(true)
     }
@@ -301,6 +321,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
+    if (returningToMainApp) return
+    // On Android 12+ (API 31+), setAutoEnterEnabled(true) already handles system PiP entry cleanly
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
     if (snapshot.active && isVideoCallActive() && !isFinishing && !isDestroyed) {
       enterNativePip()
     }
@@ -316,6 +339,14 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   }
 
   private fun returnToLastAppScreen() {
+    returningToMainApp = true
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // Temporarily disable auto-enter PiP so switching back to chat doesn't pop a System PiP over chat
+      try {
+        buildPipParams(forceAutoEnterDisabled = true)?.let { setPictureInPictureParams(it) }
+      } catch (_: Throwable) {
+      }
+    }
     try {
       val intent = Intent(this, MainActivity::class.java).apply {
         addFlags(
@@ -470,6 +501,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       finishAndRemoveTaskSafely()
       return
     }
+    if (!uiBuilt) return
     renderState()
     refreshPipParams()
   }
@@ -477,7 +509,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
   override fun onTracksChanged(localVideo: VideoTrack?, remoteVideo: VideoTrack?) {
     this.localVideoTrack = localVideo
     this.remoteVideoTrack = remoteVideo
-    if (!snapshot.active || isFinishing || isDestroyed) return
+    if (!uiBuilt || !snapshot.active || isFinishing || isDestroyed) return
     bindVideoRenderers()
     renderState()
   }
@@ -525,6 +557,12 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
     ) {
       needed.add(Manifest.permission.CAMERA)
+    }
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+      ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+    ) {
+      needed.add(Manifest.permission.BLUETOOTH_CONNECT)
     }
     if (needed.isEmpty()) {
       NativeLiveKitEngine.onPermissionsGranted(this)
@@ -1437,6 +1475,37 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     }
   }
 
+  private fun registerAudioDeviceCallback() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || audioDeviceCallback != null) return
+    try {
+      val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      val cb = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+          syncProximityWakeLock()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+          syncProximityWakeLock()
+        }
+      }
+      am.registerAudioDeviceCallback(cb, uiHandler)
+      audioDeviceCallback = cb
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun unregisterAudioDeviceCallback() {
+    val cb = audioDeviceCallback ?: return
+    audioDeviceCallback = null
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      try {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        am?.unregisterAudioDeviceCallback(cb)
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   private fun syncProximityWakeLock() {
     val shouldUseProximity = snapshot.active &&
       snapshot.callType == "voice" &&
@@ -1826,6 +1895,9 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
       if (isInPipMode) return@setOnTouchListener false
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
+          pipSizeAnimator?.cancel()
+          pipSizeAnimator = null
+          v.animate().cancel()
           downRawX = event.rawX
           downRawY = event.rawY
           startX = v.x
@@ -1874,7 +1946,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
     }
   }
 
-  private fun buildPipParams(): PictureInPictureParams? {
+  private fun buildPipParams(forceAutoEnterDisabled: Boolean = false): PictureInPictureParams? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
     val builder = PictureInPictureParams.Builder()
       .setAspectRatio(Rational(9, 16))
@@ -1916,7 +1988,7 @@ class ActiveCallActivity : Activity(), NativeLiveKitEngine.Listener {
 
     builder.setActions(listOf(micAction, endAction))
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      builder.setAutoEnterEnabled(isVideoCallActive())
+      builder.setAutoEnterEnabled(!forceAutoEnterDisabled && isVideoCallActive())
       builder.setSeamlessResizeEnabled(true)
     }
     return builder.build()

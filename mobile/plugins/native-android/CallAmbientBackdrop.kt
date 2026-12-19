@@ -59,6 +59,7 @@ object CallPaletteCache {
   private const val PREFS_NAME = "chatter_call_palettes"
   private const val KEY_PREFIX = "palette_"
   private const val PALETTE_VERSION = 2
+  private const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
 
   data class LookupResult(
     val colors: IntArray,
@@ -72,7 +73,8 @@ object CallPaletteCache {
   )
 
   private val memoryCache = ConcurrentHashMap<String, CachedEntry>()
-  private val inFlightCallbacks = ConcurrentHashMap<String, CopyOnWriteArrayList<(IntArray) -> Unit>>()
+  private val inFlightLock = Any()
+  private val inFlightCallbacks = HashMap<String, MutableList<(IntArray) -> Unit>>()
   private val mainHandler = Handler(Looper.getMainLooper())
   private val workerExecutor = Executors.newFixedThreadPool(2)
 
@@ -249,16 +251,20 @@ object CallPaletteCache {
     }
 
     val flightKey = "$key|$cleanUrl"
-    val newList = CopyOnWriteArrayList<(IntArray) -> Unit>()
-    val existingList = inFlightCallbacks.putIfAbsent(flightKey, newList)
-    val callbacks = existingList ?: newList
-    if (onResolved != null) {
-      callbacks.add(onResolved)
+    val shouldStartWorker: Boolean
+    synchronized(inFlightLock) {
+      val existing = inFlightCallbacks[flightKey]
+      if (existing != null) {
+        if (onResolved != null) existing.add(onResolved)
+        shouldStartWorker = false
+      } else {
+        val list = ArrayList<(IntArray) -> Unit>()
+        if (onResolved != null) list.add(onResolved)
+        inFlightCallbacks[flightKey] = list
+        shouldStartWorker = true
+      }
     }
-    if (existingList != null) {
-      // Extraction already in flight for this exact peer+url; our callback is now queued and will fire on completion.
-      return
-    }
+    if (!shouldStartWorker) return
 
     workerExecutor.execute {
       var extracted: IntArray? = null
@@ -281,7 +287,9 @@ object CallPaletteCache {
       } catch (t: Throwable) {
         Log.w(TAG, "resolvePaletteAsync failed for key=$key: ${t.message}")
       } finally {
-        val pending = inFlightCallbacks.remove(flightKey)
+        val pending = synchronized(inFlightLock) {
+          inFlightCallbacks.remove(flightKey)
+        }
         val resultToDeliver = extracted ?: readStoredEntry(appCtx, key)?.colors ?: fallbackPaletteFor(seed)
         if (pending != null && pending.isNotEmpty()) {
           mainHandler.post {
@@ -352,7 +360,12 @@ object CallPaletteCache {
           val bytes = downloadBytes(fetchUrl) ?: if (fetchUrl != cleanUrl) downloadBytes(cleanUrl) else null
           if (bytes != null && bytes.isNotEmpty()) {
             try {
-              FileOutputStream(cacheFile).use { it.write(bytes) }
+              val tmp = File(dir, "${cacheFile.name}.tmp")
+              FileOutputStream(tmp).use { it.write(bytes) }
+              if (!tmp.renameTo(cacheFile)) {
+                tmp.copyTo(cacheFile, overwrite = true)
+                tmp.delete()
+              }
             } catch (_: Throwable) {
             }
             bmp = decodeAvatarForDisplay(filePath = null, bytes = bytes, targetPx = targetPx)
@@ -444,7 +457,24 @@ object CallPaletteCache {
       conn.connect()
       val code = conn.responseCode
       if (code in 200..299) {
-        conn.inputStream.use { it.readBytes() }
+        val contentLen = conn.contentLength
+        if (contentLen > MAX_IMAGE_BYTES) {
+          Log.w(TAG, "downloadBytes skipped oversized image ($contentLen bytes) for $urlStr")
+          return null
+        }
+        conn.inputStream.use { input ->
+          val out = java.io.ByteArrayOutputStream()
+          val buf = ByteArray(8192)
+          var total = 0
+          while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > MAX_IMAGE_BYTES) return null
+            out.write(buf, 0, n)
+          }
+          out.toByteArray()
+        }
       } else {
         Log.w(TAG, "downloadBytes HTTP $code for $urlStr")
         null
@@ -877,6 +907,7 @@ class AmbientCallBackdropView(context: Context) : View(context) {
   private fun shouldAnimate(): Boolean {
     return isAttachedToWindow &&
       windowVisible &&
+      isShown &&
       visibility == VISIBLE &&
       !externallyPaused &&
       !reduceMotion

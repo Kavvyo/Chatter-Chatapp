@@ -22,6 +22,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.telecom.DisconnectCause
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -101,7 +102,15 @@ class IncomingCallActivity : Activity() {
       extractExtras(intent)
       applyLockScreenFlags()
       buildUi()
+      mainHandler.removeCallbacks(autoDismissRunnable)
+      mainHandler.postDelayed(autoDismissRunnable, 55_000L)
     }
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun onBackPressed() {
+    // Do not dismiss the incoming call UI silently while ringing; silence ringtone instead
+    CallPushBridge.silenceIncomingRinging(applicationContext)
   }
 
   override fun onResume() {
@@ -579,7 +588,10 @@ class IncomingCallActivity : Activity() {
     if (actionHandled) return
     actionHandled = true
 
-    CallPushBridge.cancelNotificationOnly(this, callId.ifEmpty { null })
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ChatterConnectionService.endCall(callId.ifEmpty { null }, DisconnectCause.REJECTED)
+    }
+    CallPushBridge.dismissIncomingCall(this, callId.ifEmpty { null }, markCancelled = true)
     NativeLiveKitEngine.handleRemoteCancelled(applicationContext, callId.ifEmpty { null })
     if (callerId.isNotEmpty()) {
       CallPushBridge.sendNativeCallSignal(

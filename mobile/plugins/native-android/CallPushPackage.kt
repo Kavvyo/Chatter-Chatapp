@@ -539,10 +539,62 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   @DoNotStrip
-  fun addListener(eventName: String) {
-    if (eventName == "onNativeCallAction") {
-      CallPushBridge.onJsListenerAdded()
+  fun getNativeCallState(promise: Promise) {
+    try {
+      promise.resolve(NativeLiveKitEngine.getSnapshotMap())
+    } catch (t: Throwable) {
+      promise.reject("CALL_STATE_ERR", t.message, t)
     }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun getCallDiagnostics(promise: Promise) {
+    try {
+      val arr = Arguments.createArray()
+      for (line in CallDiagnosticsLog.snapshot()) {
+        arr.pushString(line)
+      }
+      promise.resolve(arr)
+    } catch (_: Throwable) {
+      promise.resolve(Arguments.createArray())
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun recordDiagnostic(tag: String?, message: String?, level: String?) {
+    try {
+      val cleanTag = tag?.trim().takeIf { !it.isNullOrEmpty() } ?: "JS"
+      val cleanMsg = message?.trim().orEmpty()
+      if (cleanMsg.isEmpty()) return
+      val logLevel = when (level?.lowercase()) {
+        "error" -> Log.ERROR
+        "warn" -> Log.WARN
+        else -> Log.INFO
+      }
+      CallDiagnosticsLog.record(cleanTag, cleanMsg, logLevel)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun triggerDiagnosticUpload(trigger: String?, reason: String?) {
+    try {
+      val cleanTrigger = trigger?.trim().takeIf { !it.isNullOrEmpty() } ?: "js_error"
+      val cleanReason = reason?.trim().orEmpty()
+      ClientLogUploadWorker.triggerFailureUpload(reactContext, cleanTrigger, cleanReason)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @ReactMethod
+  @DoNotStrip
+  fun addListener(eventName: String) {
+    CallPushBridge.onJsListenerAdded(eventName)
   }
 
   @ReactMethod
@@ -551,6 +603,11 @@ class CallPushModule(private val reactContext: ReactApplicationContext) :
     if (count > 0) {
       CallPushBridge.onJsListenerRemoved(count)
     }
+  }
+
+  override fun invalidate() {
+    CallPushBridge.detachReactContext(reactContext)
+    super.invalidate()
   }
 }
 
@@ -561,5 +618,5 @@ class CallPushPackage : ReactPackage {
 
   override fun createViewManagers(
     reactContext: ReactApplicationContext,
-  ): List<ViewManager<*, *>> = listOf(ChatterTextureVideoViewManager())
+  ): List<ViewManager<*, *>> = emptyList()
 }

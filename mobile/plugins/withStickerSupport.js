@@ -31,6 +31,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 data class StickerIntentPayload(
   val type: String,
@@ -59,8 +60,7 @@ object StickerIntentHandler {
   private val pendingQueue = ConcurrentLinkedQueue<StickerIntentPayload>()
   @Volatile
   private var reactContextRef: ReactApplicationContext? = null
-  @Volatile
-  private var jsListenerReady: Boolean = false
+  private val activeListenerCount = AtomicInteger(0)
   @Volatile
   private var lastIntentIdentity: Int = 0
   @Volatile
@@ -72,12 +72,24 @@ object StickerIntentHandler {
     reactContextRef = context
   }
 
-  fun setListenerReady(ready: Boolean) {
-    jsListenerReady = ready
+  fun detachReactContext(context: ReactApplicationContext) {
+    if (reactContextRef === context) {
+      reactContextRef = null
+      activeListenerCount.set(0)
+    }
+  }
+
+  fun onListenerAdded() {
+    activeListenerCount.incrementAndGet()
+  }
+
+  fun onListenersRemoved(count: Int) {
+    if (count <= 0) return
+    val next = activeListenerCount.addAndGet(-count)
+    if (next < 0) activeListenerCount.set(0)
   }
 
   fun consumePending(): WritableArray {
-    jsListenerReady = true
     val arr = Arguments.createArray()
     while (true) {
       val item = pendingQueue.poll() ?: break
@@ -88,10 +100,10 @@ object StickerIntentHandler {
 
   private fun dispatch(payload: StickerIntentPayload) {
     val ctx = reactContextRef
-    if (jsListenerReady && ctx != null && ctx.hasActiveReactInstance()) {
+    if (activeListenerCount.get() > 0 && ctx != null && ctx.hasActiveReactInstance()) {
       ctx.runOnUiQueueThread {
         try {
-          if (jsListenerReady && ctx.hasActiveReactInstance()) {
+          if (activeListenerCount.get() > 0 && ctx.hasActiveReactInstance()) {
             ctx
               .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
               .emit("onStickerIntent", payload.toWritableMap())
@@ -511,16 +523,19 @@ class StickerIntentModule(reactContext: ReactApplicationContext) :
   @DoNotStrip
   fun addListener(eventName: String) {
     if (eventName == "onStickerIntent") {
-      StickerIntentHandler.setListenerReady(true)
+      StickerIntentHandler.onListenerAdded()
     }
   }
 
   @ReactMethod
   @DoNotStrip
   fun removeListeners(count: Int) {
-    if (count > 0) {
-      StickerIntentHandler.setListenerReady(false)
-    }
+    StickerIntentHandler.onListenersRemoved(count)
+  }
+
+  override fun invalidate() {
+    StickerIntentHandler.detachReactContext(reactApplicationContext)
+    super.invalidate()
   }
 }
 
@@ -658,6 +673,18 @@ function patchMainActivitySource(src) {
       'override fun getMainComponentName(): String = "main"',
       'override fun onNewIntent(intent: Intent) {\n    super.onNewIntent(intent)\n    setIntent(intent)\n    StickerIntentHandler.handleIntent(this, intent)\n  }\n\n  override fun getMainComponentName(): String = "main"'
     );
+  } else if (!/onNewIntent[\s\S]*?StickerIntentHandler\.handleIntent\(this, intent\)/.test(out)) {
+    if (/onNewIntent[\s\S]*?setIntent\(intent\)/.test(out)) {
+      out = out.replace(
+        /(override fun onNewIntent[\s\S]*?setIntent\(intent\))/,
+        '$1\n    StickerIntentHandler.handleIntent(this, intent)'
+      );
+    } else {
+      out = out.replace(
+        /(override fun onNewIntent\([^\)]*\)\s*\{\s*\n\s*super\.onNewIntent\(intent\))/,
+        '$1\n    setIntent(intent)\n    StickerIntentHandler.handleIntent(this, intent)'
+      );
+    }
   }
   return out;
 }

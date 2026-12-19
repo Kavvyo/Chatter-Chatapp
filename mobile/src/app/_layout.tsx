@@ -1,5 +1,4 @@
-import '../lib/initLiveKit';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, BackHandler, View, StyleSheet, Platform, NativeEventEmitter, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -15,7 +14,6 @@ import * as SystemUI from 'expo-system-ui';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
 import { useAuthStore } from '../store/useAuthStore';
 import { useThemeStore } from '../store/useThemeStore';
-import { callEngine } from '../lib/callEngine';
 import { useCallStore } from '../store/useCallStore';
 import { useChatStore } from '../store/useChatStore';
 import { useFriendsStore } from '../store/useFriendsStore';
@@ -33,8 +31,6 @@ import {
   consumePendingAutoClearBefore,
   consumePendingCallActions,
   consumePendingOpenChatPeerId,
-  consumePendingPrewarmCall,
-  isNativeCallEngineAvailable,
   isNativeCallUiAvailable,
   shouldBypassInitialBiometricLock,
   subscribeAutoClearTriggered,
@@ -46,12 +42,11 @@ import {
   subscribeNativeCallHold,
   subscribeNativeCallStateChanged,
   subscribeNativeIncomingCalls,
-  subscribeNativeNetworkChanged,
   subscribeOpenChatFromNotification,
 } from '../lib/callPush';
 import { axiosInstance } from '../lib/axios';
+import { installGlobalErrorLogger } from '../lib/diagnostics';
 import { IncomingCallModal } from '../components/call/IncomingCallModal';
-import { ActiveCallView } from '../components/call/ActiveCallView';
 import { ThemedToast } from '../components/ui/ThemedToast';
 import { ThemedAlertModal } from '../components/ui/ThemedAlertModal';
 import { StickerImportModal } from '../components/ui/StickerImportModal';
@@ -59,9 +54,6 @@ import { BiometricLockOverlay } from '../components/ui/BiometricLockOverlay';
 import { AppUpdateModal } from '../components/ui/AppUpdateModal';
 import { GoogleKeepNotesApp } from '../components/notes/GoogleKeepNotesApp';
 import { useUpdateStore } from '../store/useUpdateStore';
-
-let rootLayoutMounted = false;
-let headlessPrewarmInitialized = false;
 
 function mapNativePayloadToPushCallData(payload: any) {
   return {
@@ -81,29 +73,6 @@ function mapNativePayloadToPushCallData(payload: any) {
         ? payload.callerScreenshotPrivacy
         : true,
   };
-}
-
-// Fallback headless prewarm bootstrap (only used on builds without Pure Native A1 engine;
-// when isNativeCallEngineAvailable is true, Kotlin NativeLiveKitEngine pre-connects at t=0ms with zero JS boot).
-if (Platform.OS === 'android' && !isNativeCallEngineAvailable && !headlessPrewarmInitialized) {
-  headlessPrewarmInitialized = true;
-  subscribeNativeIncomingCalls((payload: any) => {
-    if (rootLayoutMounted || !payload) return;
-    if (payload.action === 'cancel_prewarm' || payload.action === 'call_cancelled') {
-      useCallStore.getState().handleRemoteCallCancelled(payload.callId || null);
-      return;
-    }
-    if (payload.action === 'prewarm' && payload.callerId) {
-      useCallStore.getState().prewarmIncomingCall(mapNativePayloadToPushCallData(payload));
-    }
-  });
-  consumePendingPrewarmCall()
-    .then((payload) => {
-      if (payload?.callerId && !useCallStore.getState().callActive) {
-        useCallStore.getState().prewarmIncomingCall(mapNativePayloadToPushCallData(payload));
-      }
-    })
-    .catch(() => {});
 }
 
 /**
@@ -186,7 +155,8 @@ export default function RootLayout() {
   const callActive = useCallStore((s) => s.callActive);
   const nativeCallActive = useCallStore((s) => s.nativeCallActive);
   const receivingCall = useCallStore((s) => s.receivingCall);
-  const isCallActiveOrRinging = callActive || nativeCallActive || receivingCall;
+  const incomingHandoffVisible = useCallStore((s) => s.incomingHandoffVisible);
+  const isCallActiveOrRinging = callActive || nativeCallActive || receivingCall || incomingHandoffVisible;
   const isNotesModeActive = Platform.OS === 'android' && appPreset === 'notes';
   const showNotesDisguise = Boolean(
     isNotesModeActive && !notesVaultUnlocked && !isCallActiveOrRinging
@@ -207,6 +177,7 @@ export default function RootLayout() {
   // When cold-booting directly into an accepted call, defer heavy non-call startup work
   // (stickers, update checks) so CPU, AsyncStorage, and cellular radio stay 100% focused on call connect.
   useEffect(() => {
+    installGlobalErrorLogger();
     let deferredStartupTimer: ReturnType<typeof setTimeout> | null = null;
     if (Platform.OS === 'android' && getActiveAppPreset() === 'notes') {
       useNotesStore.getState().loadNotes();
@@ -278,6 +249,9 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (Platform.OS !== 'android') return undefined;
+    if (Platform.OS === 'android') {
+      setScreenshotProtection(true);
+    }
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'background') {
         if (!biometricPromptActiveRef.current) {
@@ -286,6 +260,8 @@ export default function RootLayout() {
         return;
       }
       if (nextState === 'active') {
+        setScreenshotProtection(true);
+        useCallStore.getState().hydrateNativeCallState();
         useChatStore.getState().purgeExpiredLocalMessages();
         useChatStore.getState().hydrateBackgroundMessages();
         useChatStore.getState().hydrateBackgroundVoices();
@@ -299,29 +275,13 @@ export default function RootLayout() {
         if (authUser) {
           consumePendingCallActions().then((pending) => {
             pending.forEach((payload) => {
-              if (payload?.callerId && payload.action === 'accept') {
+              if (!payload?.callerId) return;
+              if (payload.action === 'accept') {
                 setIsAppLocked(false);
-                receivePushCall(
-                  {
-                    from: payload.callerId,
-                    name: payload.callerName,
-                    avatar: payload.callerAvatar,
-                    callType:
-                      payload.callType === 'audio' || payload.callType === 'voice'
-                        ? 'voice'
-                        : 'video',
-                    roomName: payload.callId,
-                    token: payload.token || undefined,
-                    url: payload.url || undefined,
-                    signalToken: payload.signalToken || undefined,
-                    sentAt: payload.sentAt || payload.timestampMs,
-                    callerScreenshotPrivacy:
-                      typeof payload.callerScreenshotPrivacy === 'boolean'
-                        ? payload.callerScreenshotPrivacy
-                        : true,
-                  },
-                  true
-                );
+                receivePushCall(mapNativePayloadToPushCallData(payload), true);
+              } else if (payload.action === 'decline') {
+                clearPreConnectCall(payload.callId);
+                rejectCall(payload.callerId, payload.callId || null);
               }
             });
           });
@@ -387,19 +347,6 @@ export default function RootLayout() {
     }
   }, [isScreenObscured, isAppLocked, authUser, biometricsEnabled, isCallActiveOrRinging, setBiometricLocked]);
 
-  // Enforce Android FLAG_SECURE across the ENTIRE app at all times
-  // (blocks screenshots, screen recording, screen sharing, and Recents thumbnails on every screen)
-  useEffect(() => {
-    if (Platform.OS !== 'android') return undefined;
-    setScreenshotProtection(true);
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        setScreenshotProtection(true);
-      }
-    });
-    return () => sub.remove();
-  }, []);
-
   // Import WhatsApp sticker packs opened, shared (EXTRA_STREAM), or pushed via ENABLE_STICKER_PACK
   useEffect(() => {
     const stickerIntentModule = NativeModules.StickerIntentModule;
@@ -457,7 +404,6 @@ export default function RootLayout() {
   // Mount native call & notification listeners IMMEDIATELY at frame 0 (never wait on authUser!)
   // so killed-app cold-start call accepts & background silent pre-connects start with 0ms delay.
   useEffect(() => {
-    rootLayoutMounted = true;
     const toPushCallData = mapNativePayloadToPushCallData;
 
     const handleNativeCallAction = (payload: any) => {
@@ -544,16 +490,15 @@ export default function RootLayout() {
     const unsubHold = subscribeNativeCallHold((onHold) => {
       useCallStore.getState().setLocalCallHold(onHold);
     });
-    const unsubNetwork = subscribeNativeNetworkChanged((event) => {
-      callEngine.handleNetworkChange(event);
-    });
+
+    // Hydrate any ongoing native call immediately on mount (survives process warm-boot / JS reload)
+    useCallStore.getState().hydrateNativeCallState();
 
     consumePendingCallActions().then((pending) => {
       pending.forEach(handleNativeCallAction);
     });
 
     return () => {
-      rootLayoutMounted = false;
       unsubNotif?.();
       unsubNative();
       unsubIncoming();
@@ -561,7 +506,6 @@ export default function RootLayout() {
       unsubNativeEnded();
       unsubControls();
       unsubHold();
-      unsubNetwork();
     };
   }, []);
 
@@ -653,10 +597,18 @@ export default function RootLayout() {
     };
   }, [socket]);
 
-  const handleUnlockFromNotes = () => {
+  const handleUnlockFromNotes = useCallback(() => {
     setIsAppLocked(false);
     unlockNotesToChatter();
-  };
+  }, [unlockNotesToChatter]);
+
+  const handleBiometricUnlock = useCallback(() => {
+    setIsAppLocked(false);
+  }, []);
+
+  const handlePromptStateChange = useCallback((active: boolean) => {
+    biometricPromptActiveRef.current = active;
+  }, []);
 
   const showBiometricOverlay = Boolean(
     Platform.OS === 'android' &&
@@ -691,21 +643,16 @@ export default function RootLayout() {
           <View style={styles.notesDisguiseOverlay}>
             <GoogleKeepNotesApp
               onUnlockToChatter={handleUnlockFromNotes}
-              onPromptStateChange={(active) => {
-                biometricPromptActiveRef.current = active;
-              }}
+              onPromptStateChange={handlePromptStateChange}
             />
           </View>
         )}
-        {receivingCall && <IncomingCallModal />}
-        {callActive && <ActiveCallView />}
+        {(receivingCall || incomingHandoffVisible) && <IncomingCallModal />}
         {showBiometricOverlay && (
           <BiometricLockOverlay
             visible={true}
-            onUnlock={() => setIsAppLocked(false)}
-            onPromptStateChange={(active) => {
-              biometricPromptActiveRef.current = active;
-            }}
+            onUnlock={handleBiometricUnlock}
+            onPromptStateChange={handlePromptStateChange}
           />
         )}
         <ThemedToast />

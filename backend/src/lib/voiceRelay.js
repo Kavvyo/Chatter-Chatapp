@@ -2,40 +2,52 @@ import PendingVoice, { VOICE_CLOUD_TTL_MS } from "../models/pendingVoice.model.j
 import { checkAreFriends } from "./friendshipCache.js";
 import { getBlockedPeerIdsForUser, isBlockedBetween } from "./block.helper.js";
 import { sanitizeReplyTo, recordDeletedTombstone } from "./messageService.js";
+import { BoundedTtlCache } from "./lruCache.js";
 
 const MAX_VOICE_BYTES = 4 * 1024 * 1024; // ~15+ min of 32kbps AAC speech
 const MAX_WAVEFORM_BARS = 64;
 
-// Guards ultra-fast recipient ACK arriving before parallel MongoDB PendingVoice upsert finishes
-const recentVoiceIds = new Map(); // messageId -> expiresAtMs
-const recentlyAckedVoiceIds = new Set();
+// Bounded L1 idempotency & fast-ACK caches
+const recentVoiceIds = new BoundedTtlCache({ maxSize: 2000, ttlMs: 90_000 });
+const recentlyAckedVoiceIds = new BoundedTtlCache({ maxSize: 2000, ttlMs: 15_000 });
+
+export function extractBinaryBuffer(raw) {
+  if (!raw) return null;
+  if (Buffer.isBuffer(raw)) return raw;
+  // Mongoose `.lean()` returns BSON Binary objects whose `.buffer` is a Node Buffer / Uint8Array
+  if (raw._bsontype === "Binary") {
+    const inner = raw.buffer;
+    const length = typeof raw.position === "number" ? raw.position : inner?.byteLength || 0;
+    if (Buffer.isBuffer(inner)) return inner.subarray(0, length);
+    if (inner instanceof Uint8Array) {
+      return Buffer.from(inner.buffer, inner.byteOffset, length);
+    }
+  }
+  if (raw instanceof Uint8Array) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (raw instanceof ArrayBuffer) {
+    return Buffer.from(raw);
+  }
+  return null;
+}
 
 function rememberVoiceId(messageId) {
   if (!messageId) return;
-  if (recentVoiceIds.size > 2000) {
-    const now = Date.now();
-    for (const [k, exp] of recentVoiceIds.entries()) {
-      if (exp <= now) recentVoiceIds.delete(k);
-    }
-  }
-  recentVoiceIds.set(messageId, Date.now() + 90 * 1000);
+  recentVoiceIds.set(messageId.toString(), true);
 }
 
 function isRecentVoiceId(messageId) {
-  const exp = recentVoiceIds.get(messageId);
-  if (!exp) return false;
-  if (exp <= Date.now()) {
-    recentVoiceIds.delete(messageId);
-    return false;
-  }
-  return true;
+  if (!messageId) return false;
+  return Boolean(recentVoiceIds.get(messageId.toString()));
 }
 
 function markVoiceRecentlyAcked(messageId) {
   if (!messageId) return;
-  const id = messageId.toString();
-  recentlyAckedVoiceIds.add(id);
-  setTimeout(() => recentlyAckedVoiceIds.delete(id), 15000);
+  recentlyAckedVoiceIds.set(messageId.toString(), true);
 }
 
 function sanitizeWaveform(raw) {
@@ -317,7 +329,8 @@ export async function relayOrQueueVoice({
     return { status: 403, ok: false, message: "You must be friends to send voice messages." };
   }
 
-  const createdIso = createdAt || new Date().toISOString();
+  // Always use authoritative server time so skewed client clocks cannot break ordering
+  const createdIso = new Date().toISOString();
   const cleanId = messageId.toString();
   const cleanWaveform = sanitizeWaveform(waveform);
   const cleanDuration = Math.max(0, Math.round(Number(durationMs) || 0));
@@ -341,39 +354,46 @@ export async function relayOrQueueVoice({
     createdAt: createdIso,
   };
 
-  // Start durable single-RTT atomic upsert immediately:
+  // Durable-first single-RTT atomic upsert scoped by `from: fromId` so another user cannot overwrite:
   // - Brand new message -> inserts "pending" doc
   // - WS + HTTP race duplicate -> hits E11000 on unique messageId -> deduplicated=true
-  // - Sender retrying a 3-day "expired" stub -> matches status != "pending" and refreshes it
-  const persistPromise = PendingVoice.findOneAndUpdate(
-    { messageId: cleanId, status: { $ne: "pending" } },
-    {
-      $set: {
-        to: toId,
-        from: fromId,
-        messageId: cleanId,
-        durationMs: cleanDuration,
-        waveform: cleanWaveform,
-        mimeType: cleanMime,
-        audioBuffer,
-        sizeBytes: audioBuffer.length,
-        replyTo: cleanReplyTo,
-        status: "pending",
-        expiredNotified: false,
-        expiresAt: expiresDate,
-        cloudExpiresAt,
-        clientCreatedAt: createdIso,
-      },
-    },
-    { upsert: true }
-  );
-
-  // Low-latency WhatsApp relay: emit immediately in RAM (~20-40ms) to online peers IN PARALLEL
-  // with MongoDB PendingVoice persist, while still awaiting DB commit before ACKing the sender!
+  // - Sender retrying their own 3-day "expired" stub -> matches status != "pending" and refreshes it
   const alreadySentRecently = isRecentVoiceId(cleanId);
+  let deduplicated = false;
+  try {
+    await PendingVoice.findOneAndUpdate(
+      { messageId: cleanId, from: fromId, status: { $ne: "pending" } },
+      {
+        $set: {
+          to: toId,
+          from: fromId,
+          messageId: cleanId,
+          durationMs: cleanDuration,
+          waveform: cleanWaveform,
+          mimeType: cleanMime,
+          audioBuffer,
+          sizeBytes: audioBuffer.length,
+          replyTo: cleanReplyTo,
+          status: "pending",
+          expiredNotified: false,
+          expiresAt: expiresDate,
+          cloudExpiresAt,
+          clientCreatedAt: createdIso,
+        },
+      },
+      { upsert: true }
+    );
+  } catch (err) {
+    if (err?.code === 11000) {
+      deduplicated = true;
+    } else {
+      throw err;
+    }
+  }
+
   rememberVoiceId(cleanId);
 
-  if (!alreadySentRecently) {
+  if (!deduplicated && !alreadySentRecently) {
     if (excludeSenderSocket) {
       excludeSenderSocket.to(fromId).emit("newVoiceMessage", wireVoice);
     } else if (io) {
@@ -384,20 +404,15 @@ export async function relayOrQueueVoice({
     }
   }
 
-  let deduplicated = false;
-  try {
-    await persistPromise;
-  } catch (err) {
-    if (err?.code === 11000) {
-      deduplicated = true;
-    } else {
-      throw err;
+  // If ultra-fast recipient already ACKed `voiceDelivered`, clean up AND notify sender so ticks advance
+  if (recentlyAckedVoiceIds.get(cleanId)) {
+    PendingVoice.deleteOne({ messageId: cleanId, to: toId }).catch(() => {});
+    if (io) {
+      io.to(fromId).emit("voiceDelivered", {
+        peerId: toId,
+        messageId: cleanId,
+      });
     }
-  }
-
-  // If ultra-fast recipient already ACKed `voiceDelivered` before the parallel upsert finished, clean up immediately!
-  if (recentlyAckedVoiceIds.has(cleanId)) {
-    PendingVoice.deleteOne({ messageId: cleanId }).catch(() => {});
   }
 
   return {
@@ -409,6 +424,7 @@ export async function relayOrQueueVoice({
     deduplicated: deduplicated || alreadySentRecently,
     offline: !isTargetOnline,
     messageId: cleanId,
+    createdAt: createdIso,
     cloudExpiresAt: cloudExpiresAt.toISOString(),
     ...(expiresIso ? { expiresAt: expiresIso } : {}),
   };
@@ -420,11 +436,9 @@ export async function relayOrQueueVoice({
  * 2) Delivers pending incoming voices to the recipient (kept until recipient ACKs saving locally).
  * 3) Notifies the sender about any voices that expired after 3 days undelivered so they can retry.
  */
-export async function flushPendingVoicesForUser(userId, io, isUserOnlineFn = null) {
+export async function flushPendingVoicesForUser(userId, io, _isUserOnlineFn = null) {
   if (!userId || !io) return;
   const uid = userId.toString();
-
-  await sweepExpiredPendingVoices(io, isUserOnlineFn);
 
   try {
     const nowMs = Date.now();
@@ -442,11 +456,11 @@ export async function flushPendingVoicesForUser(userId, io, isUserOnlineFn = nul
         await PendingVoice.deleteOne({ _id: item._id }).catch(() => {});
         continue;
       }
-      if (!item.audioBuffer) continue;
-
-      const rawBuf = Buffer.isBuffer(item.audioBuffer)
-        ? item.audioBuffer
-        : Buffer.from(item.audioBuffer.buffer || item.audioBuffer);
+      if (item.cloudExpiresAt && new Date(item.cloudExpiresAt).getTime() <= nowMs) {
+        continue;
+      }
+      const rawBuf = extractBinaryBuffer(item.audioBuffer);
+      if (!rawBuf || rawBuf.length === 0) continue;
 
       const expIso = item.expiresAt ? new Date(item.expiresAt).toISOString() : null;
       io.to(uid).emit("newVoiceMessage", {

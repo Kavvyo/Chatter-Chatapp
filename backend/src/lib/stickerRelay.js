@@ -3,41 +3,29 @@ import PendingSticker from "../models/pendingSticker.model.js";
 import { checkAreFriends } from "./friendshipCache.js";
 import { getBlockedPeerIdsForUser, isBlockedBetween } from "./block.helper.js";
 import { sanitizeReplyTo } from "./messageService.js";
+import { BoundedTtlCache } from "./lruCache.js";
 
 // Base64 expansion adds ~33%, so 2.6M chars covers up to ~1.9 MB binary stickers cleanly.
 export const MAX_STICKER_BASE64_CHARS = 2_600_000;
 
-// Fast L1 idempotency cache for concurrent WS + HTTP sticker retries
-const recentStickerIds = new Map(); // messageId -> expiresAtMs
-const recentlyAckedStickerIds = new Set(); // guards fast-LAN ACK beating parallel MongoDB upsert
+// Bounded L1 idempotency cache for concurrent WS + HTTP sticker retries
 const STICKER_IDEMPOTENCY_TTL_MS = 2 * 60 * 1000;
+const recentStickerIds = new BoundedTtlCache({ maxSize: 2500, ttlMs: STICKER_IDEMPOTENCY_TTL_MS });
+const recentlyAckedStickerIds = new BoundedTtlCache({ maxSize: 2500, ttlMs: 15_000 });
 
 function markStickerRecentlyAcked(messageId) {
   if (!messageId) return;
-  const id = messageId.toString();
-  recentlyAckedStickerIds.add(id);
-  setTimeout(() => recentlyAckedStickerIds.delete(id), 15000);
+  recentlyAckedStickerIds.set(messageId.toString(), true);
 }
 
 function rememberStickerId(messageId) {
   if (!messageId) return;
-  if (recentStickerIds.size > 2500) {
-    const now = Date.now();
-    for (const [k, exp] of recentStickerIds.entries()) {
-      if (exp <= now) recentStickerIds.delete(k);
-    }
-  }
-  recentStickerIds.set(messageId, Date.now() + STICKER_IDEMPOTENCY_TTL_MS);
+  recentStickerIds.set(messageId.toString(), true);
 }
 
 function isRecentStickerId(messageId) {
-  const exp = recentStickerIds.get(messageId);
-  if (!exp) return false;
-  if (exp <= Date.now()) {
-    recentStickerIds.delete(messageId);
-    return false;
-  }
-  return true;
+  if (!messageId) return false;
+  return Boolean(recentStickerIds.get(messageId.toString()));
 }
 
 async function destroyCloudinarySticker(publicId) {
@@ -54,18 +42,24 @@ async function destroyCloudinarySticker(publicId) {
 
 /**
  * Deletes one pending sticker record + any legacy Cloudinary asset once delivered or seen.
+ * Scoped to `receiverId` (`to`) when supplied so third parties cannot delete another user's pending sticker.
  */
-export async function acknowledgePendingSticker(messageId) {
-  if (!messageId) return;
+export async function acknowledgePendingSticker(messageId, receiverId = null) {
+  if (!messageId) return null;
   const cleanId = messageId.toString();
+  const filter = receiverId
+    ? { messageId: cleanId, to: receiverId.toString() }
+    : { messageId: cleanId };
   markStickerRecentlyAcked(cleanId);
   try {
-    const doc = await PendingSticker.findOneAndDelete({ messageId: cleanId }).lean();
+    const doc = await PendingSticker.findOneAndDelete(filter).lean();
     if (doc?.cloudinaryPublicId) {
       await destroyCloudinarySticker(doc.cloudinaryPublicId);
     }
+    return doc;
   } catch (err) {
     console.warn("Failed to acknowledge pending sticker:", err?.message || err);
+    return null;
   }
 }
 
@@ -177,7 +171,8 @@ export async function relayOrQueueSticker({
     return { status: 403, ok: false, message: "You must be friends to send stickers." };
   }
 
-  const createdIso = createdAt || new Date().toISOString();
+  // Always use authoritative server time to avoid skewed client clocks breaking ordering
+  const createdIso = new Date().toISOString();
   const expiresDate = expiresAt ? new Date(expiresAt) : null;
   const expiresIso = expiresDate ? expiresDate.toISOString() : null;
   const cleanReplyTo = sanitizeReplyTo(replyTo);
@@ -197,38 +192,51 @@ export async function relayOrQueueSticker({
     createdAt: createdIso,
   };
 
-  // Start durable MongoDB upsert immediately
-  const upsertPromise = PendingSticker.updateOne(
-    { messageId: cleanId },
-    {
-      $setOnInsert: {
-        to: toId,
-        from: fromId,
-        messageId: cleanId,
-        stickerHash: cleanHash,
-        isAnimated: Boolean(isAnimated),
-        width: width || 512,
-        height: height || 512,
-        dataBase64: hasBase64 ? dataBase64 : null,
-        stickerUrl: null,
-        cloudinaryPublicId: null,
-        replyTo: cleanReplyTo,
-        expiresAt: expiresDate,
-        clientCreatedAt: createdIso,
-      },
-    },
-    { upsert: true }
-  );
-
-  // Low-latency WhatsApp relay: push immediately in RAM (~15-25ms) to online peers IN PARALLEL
-  // with durable MongoDB upsert. When recipient is online, ACK sender right away instead of
-  // blocking on a multi-hundred-KB MongoDB commit; when offline, await DB commit before ACK.
+  // Durable-first: await MongoDB upsert BEFORE broadcasting or ACKing so stickers are never silently lost.
   const alreadySentRecently = isRecentStickerId(cleanId);
+  let insertedNow = false;
+  let hydratedMissingBytes = false;
+
+  try {
+    const upsertRes = await PendingSticker.updateOne(
+      { messageId: cleanId },
+      {
+        $setOnInsert: {
+          to: toId,
+          from: fromId,
+          messageId: cleanId,
+          stickerHash: cleanHash,
+          isAnimated: Boolean(isAnimated),
+          width: width || 512,
+          height: height || 512,
+          dataBase64: hasBase64 ? dataBase64 : null,
+          stickerUrl: null,
+          cloudinaryPublicId: null,
+          replyTo: cleanReplyTo,
+          expiresAt: expiresDate,
+          clientCreatedAt: createdIso,
+        },
+      },
+      { upsert: true }
+    );
+    insertedNow = Boolean(upsertRes.upsertedCount > 0);
+    if (!insertedNow && hasBase64) {
+      const hydrateRes = await PendingSticker.updateOne(
+        { messageId: cleanId, from: fromId, dataBase64: null },
+        { $set: { dataBase64 } }
+      );
+      hydratedMissingBytes = Boolean(hydrateRes.modifiedCount > 0);
+    }
+  } catch (err) {
+    if (err?.code !== 11000) {
+      throw err;
+    }
+  }
+
   rememberStickerId(cleanId);
 
-  let emittedOptimistically = false;
-  if (!alreadySentRecently) {
-    emittedOptimistically = true;
+  const isDuplicate = !insertedNow && !hydratedMissingBytes && alreadySentRecently;
+  if (!isDuplicate) {
     if (excludeSenderSocket) {
       excludeSenderSocket.to(fromId).emit("newSticker", wireSticker);
     } else if (io) {
@@ -239,41 +247,8 @@ export async function relayOrQueueSticker({
     }
   }
 
-  // Always finalize DB persist & clean up if recipient already ACKed before upsert completed
-  const finalizeDbPromise = upsertPromise
-    .then(async (upsertRes) => {
-      const insertedNow = Boolean(upsertRes.upsertedCount > 0);
-      let hydratedMissingBytes = false;
-      if (!insertedNow && hasBase64) {
-        const hydrateRes = await PendingSticker.updateOne(
-          { messageId: cleanId, dataBase64: null },
-          { $set: { dataBase64 } }
-        );
-        hydratedMissingBytes = Boolean(hydrateRes.modifiedCount > 0);
-        if (hydratedMissingBytes && !emittedOptimistically && isTargetOnline && io) {
-          io.to(toId).emit("newSticker", wireSticker);
-        }
-      }
-      if (recentlyAckedStickerIds.has(cleanId)) {
-        PendingSticker.deleteOne({ messageId: cleanId }).catch(() => {});
-      }
-      return { insertedNow, hydratedMissingBytes };
-    })
-    .catch(() => ({ insertedNow: false, hydratedMissingBytes: false }));
-
-  if (!isTargetOnline || !io || alreadySentRecently) {
-    const { insertedNow, hydratedMissingBytes } = await finalizeDbPromise;
-    const isDuplicate = !insertedNow && !hydratedMissingBytes && alreadySentRecently;
-    return {
-      status: 200,
-      ok: true,
-      delivered: false,
-      serverQueued: true,
-      deduplicated: isDuplicate,
-      offline: !isTargetOnline,
-      messageId: cleanId,
-      ...(expiresIso ? { expiresAt: expiresIso } : {}),
-    };
+  if (recentlyAckedStickerIds.get(cleanId)) {
+    PendingSticker.deleteOne({ messageId: cleanId, to: toId }).catch(() => {});
   }
 
   return {
@@ -281,9 +256,10 @@ export async function relayOrQueueSticker({
     ok: true,
     delivered: false,
     serverQueued: true,
-    deduplicated: false,
-    offline: false,
+    deduplicated: isDuplicate,
+    offline: !isTargetOnline,
     messageId: cleanId,
+    createdAt: createdIso,
     ...(expiresIso ? { expiresAt: expiresIso } : {}),
   };
 }

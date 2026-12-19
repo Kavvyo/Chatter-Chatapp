@@ -328,7 +328,11 @@ export async function clearSyncedPushToken() {
   lastSyncedExpoToken = null;
   if (Platform.OS === 'web') return;
   try {
-    await axiosInstance.put('/auth/push-token', { expoPushToken: '', fcmToken: '' });
+    await axiosInstance.put(
+      '/auth/push-token',
+      { expoPushToken: '', fcmToken: '' },
+      { timeout: 3500 }
+    );
   } catch {
     // Ignore on logout failure
   }
@@ -411,6 +415,15 @@ export async function dismissIncomingCallNotifications() {
 }
 
 const handledResponseIds = new Set<string>();
+const MAX_HANDLED_RESPONSE_IDS = 120;
+
+function markResponseHandled(notifId: string) {
+  if (handledResponseIds.size >= MAX_HANDLED_RESPONSE_IDS) {
+    const oldest = handledResponseIds.values().next().value;
+    if (oldest) handledResponseIds.delete(oldest);
+  }
+  handledResponseIds.add(notifId);
+}
 
 /**
  * Attaches listeners for incoming call notification taps / Accept / Decline actions,
@@ -431,8 +444,30 @@ export function setupCallNotificationListeners(handlers: {
     if (handledResponseIds.has(notifId)) return;
 
     const data = response.notification.request.content.data as any;
+    if (data?.type === 'notes_disguised_local') {
+      markResponseHandled(notifId);
+      Notifications.dismissNotificationAsync(notifId).catch(() => {});
+      return;
+    }
+
+    if (data?.type === 'notes_call_disguise') {
+      markResponseHandled(notifId);
+      Notifications.dismissNotificationAsync(notifId).catch(() => {});
+      // Never leak Chatter call UI while Notes disguise vault is still locked;
+      // if already unlocked inside Chatter, hand off cleanly to the call flow.
+      try {
+        const { isChatterForegroundVisible } = require('../store/usePrivacyStore');
+        if (isChatterForegroundVisible('active') && data.roomName && data.from) {
+          handlers.onIncomingCallAction(data, false);
+        }
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     if (data?.type === 'new_message' || data?.type === 'missed_call') {
-      handledResponseIds.add(notifId);
+      markResponseHandled(notifId);
       Notifications.dismissNotificationAsync(notifId).catch(() => {});
       const senderId = data.senderId ? String(data.senderId) : data.from ? String(data.from) : '';
       if (senderId) {
@@ -443,7 +478,7 @@ export function setupCallNotificationListeners(handlers: {
 
     if (!data || data.type !== 'incoming_call') return;
 
-    handledResponseIds.add(notifId);
+    markResponseHandled(notifId);
     dismissIncomingCallNotifications();
 
     const actionId = response.actionIdentifier;

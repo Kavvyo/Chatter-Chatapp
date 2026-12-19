@@ -43,6 +43,7 @@ import {
     cleanupPendingVoicesForPair,
     cleanupPendingVoicesForUser,
     deleteVoiceMessageEverywhere,
+    extractBinaryBuffer,
     getLatestPendingVoicesForUser,
     relayOrQueueVoice,
 } from "../lib/voiceRelay.js";
@@ -50,6 +51,7 @@ import PendingVoice from "../models/pendingVoice.model.js";
 import { sendNewMessagePush, sendVoiceMessagePush } from "../lib/pushNotifications.js";
 import { getUserPrivacy, sanitizeUserForPeer } from "../lib/privacy.js";
 import { getBlockedPeerIdsForUser, isBlockedBetween, toObjectIdList } from "../lib/block.helper.js";
+import { BoundedTtlCache } from "../lib/lruCache.js";
 
 export const getUserForSidebar = async (req, res) => {
     try {
@@ -72,7 +74,9 @@ export const getMessages = async (req, res) => {
         const { id: userToChatId } = req.params;
         const { after, afterSeq, updatedAfter, before, limit } = req.query;
         const myId = req.user._id;
+        // Capture snapshot watermark BEFORE running any DB queries so concurrent writes are never skipped
         const now = new Date();
+        const serverNowIso = now.toISOString();
 
         if (!mongoose.Types.ObjectId.isValid(userToChatId)) {
             return res.status(400).json({ message: "Invalid peer id" });
@@ -127,8 +131,13 @@ export const getMessages = async (req, res) => {
         const queryUpdatedMessages = () =>
             hasValidUpdatedAfter
                 ? Message.find({
-                      ...baseFilter,
-                      updatedAt: { $gt: parsedUpdatedAfter },
+                      participantsKey: pairKey,
+                      updatedAt: { $gte: parsedUpdatedAfter },
+                      $or: [
+                          { expiresAt: null },
+                          { expiresAt: { $exists: false } },
+                          { expiresAt: { $gt: now } },
+                      ],
                   })
                       .sort({ updatedAt: 1, _id: 1 })
                       .limit(200)
@@ -190,16 +199,21 @@ export const getMessages = async (req, res) => {
 
             primePairSeq(pairKey, convDoc?.lastSeq);
             const deletedIds = extractDeletedIds(convDoc);
+            const cleanDelta = sanitizeLeanMessages(deltaMessages);
+            const hasMore = cleanDelta.length === 250;
+            const lastDeltaSeq = cleanDelta.length > 0 ? Number(cleanDelta[cleanDelta.length - 1]?.seq) || parsedAfterSeq : parsedAfterSeq;
 
             return res.status(200).json({
-                messages: sanitizeLeanMessages(deltaMessages),
+                messages: cleanDelta,
                 updatedMessages: sanitizeLeanMessages(updatedMessages),
                 deletedIds,
                 lastSeq: Number(convDoc?.lastSeq) || 0,
+                hasMore,
+                nextAfterSeq: lastDeltaSeq,
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                 disappearAfterMs,
                 peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
-                serverNow: new Date().toISOString(),
+                serverNow: serverNowIso,
             });
         }
 
@@ -250,7 +264,7 @@ export const getMessages = async (req, res) => {
                         serverCount,
                         disappearAfterMs,
                         peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
-                        serverNow: new Date().toISOString(),
+                        serverNow: serverNowIso,
                     });
                 }
 
@@ -299,7 +313,7 @@ export const getMessages = async (req, res) => {
                     clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                     disappearAfterMs,
                     peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
-                    serverNow: new Date().toISOString(),
+                    serverNow: serverNowIso,
                 });
             }
 
@@ -329,7 +343,7 @@ export const getMessages = async (req, res) => {
                 clearedAt: clearDoc?.clearedAt ? clearDoc.clearedAt.toISOString() : null,
                 disappearAfterMs,
                 peerScreenshotPrivacy: peerPrivacy.screenshotPrivacy !== false,
-                serverNow: new Date().toISOString(),
+                serverNow: serverNowIso,
             });
         }
 
@@ -494,6 +508,9 @@ export const sendStickerHttp = async (req, res) => {
     try {
         const senderId = req.user._id;
         const { id: targetId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(targetId)) {
+            return res.status(400).json({ ok: false, message: "Invalid recipient" });
+        }
         const {
             messageId,
             stickerHash,
@@ -559,6 +576,9 @@ export const sendVoiceHttp = async (req, res) => {
     try {
         const senderId = req.user._id;
         const { id: targetId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(targetId)) {
+            return res.status(400).json({ ok: false, message: "Invalid recipient" });
+        }
         const {
             messageId,
             durationMs,
@@ -646,9 +666,10 @@ export const downloadPendingVoice = async (req, res) => {
             return res.status(410).json({ message: "Voice message expired" });
         }
 
-        const rawBuf = Buffer.isBuffer(doc.audioBuffer)
-            ? doc.audioBuffer
-            : Buffer.from(doc.audioBuffer.buffer || doc.audioBuffer);
+        const rawBuf = extractBinaryBuffer(doc.audioBuffer);
+        if (!rawBuf || rawBuf.length === 0) {
+            return res.status(404).json({ message: "Voice message payload unavailable" });
+        }
 
         res.setHeader("Content-Type", doc.mimeType || "audio/mp4");
         res.setHeader("Content-Length", String(rawBuf.length));
@@ -722,7 +743,7 @@ export const editMessage = async (req, res) => {
         if (!messageId || !cleanText) {
             return res.status(400).json({ ok: false, message: "Message text cannot be empty" });
         }
-        if (cleanText.length > 2000) {
+        if (cleanText.length > 4000) {
             return res.status(400).json({ ok: false, message: "Message text is too long" });
         }
 
@@ -735,7 +756,12 @@ export const editMessage = async (req, res) => {
         let updatedDoc = null;
         if (mongoose.Types.ObjectId.isValid(messageId)) {
             updatedDoc = await Message.findOneAndUpdate(
-                { _id: messageId, senderId: myId },
+                {
+                    _id: messageId,
+                    senderId: myId,
+                    isDeleted: { $ne: true },
+                    callLog: { $exists: false },
+                },
                 { $set: { text: cleanText, isEdited: true, editedAt } },
                 { new: true }
             ).lean();
@@ -746,6 +772,9 @@ export const editMessage = async (req, res) => {
         }
 
         const receiverId = (updatedDoc?.receiverId || pendingUpdated?.receiverId)?.toString();
+        if (receiverId && (await isBlockedBetween(myId, receiverId))) {
+            return res.status(403).json({ ok: false, blocked: true, message: "This user is unavailable." });
+        }
         const payload = {
             messageId: messageId.toString(),
             text: cleanText,
@@ -793,6 +822,12 @@ export const deleteAllMessages = async (req, res) => {
     try {
         const {id: receiverId} = req.params;
         const myId = req.user._id;
+        if (!mongoose.Types.ObjectId.isValid(receiverId)) {
+            return res.status(400).json({ message: "Invalid peer id" });
+        }
+        if (await isBlockedBetween(myId, receiverId)) {
+            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
+        }
         const clearedAt = new Date();
         const clearedAtIso = clearedAt.toISOString();
         const pairKey = getConversationPairKey(myId, receiverId);
@@ -808,6 +843,10 @@ export const deleteAllMessages = async (req, res) => {
             }),
             cleanupPendingStickersForPair(myId, receiverId),
             cleanupPendingVoicesForPair(myId, receiverId),
+            Conversation.updateOne(
+                { participantsKey: pairKey },
+                { $set: { deletedTombstones: [] } }
+            ).catch(() => {}),
             ConversationClear.findOneAndUpdate(
                 { participantsKey: pairKey },
                 {
@@ -872,8 +911,8 @@ export const deleteAllUserConversations = async (req, res) => {
 
         const inFlightIds = cancelPendingForUser(myId);
 
-        const [msgPeers, friendships, stickerPeers, voicePeers] = await Promise.all([
-            Message.find(msgFilter).select("senderId receiverId").lean(),
+        const [convDocs, friendships, stickerPeers, voicePeers] = await Promise.all([
+            Conversation.find({ participants: myId }).select("participants").lean(),
             Friendship.find({
                 $or: [{ requester: myId }, { recipient: myId }],
                 status: "accepted",
@@ -885,11 +924,11 @@ export const deleteAllUserConversations = async (req, res) => {
         ]);
 
         const peerIdSet = new Set();
-        for (const m of msgPeers) {
-            const s = m.senderId?.toString();
-            const r = m.receiverId?.toString();
-            if (s && s !== myIdStr) peerIdSet.add(s);
-            if (r && r !== myIdStr) peerIdSet.add(r);
+        for (const c of convDocs) {
+            for (const p of c.participants || []) {
+                const pid = p?.toString();
+                if (pid && pid !== myIdStr) peerIdSet.add(pid);
+            }
         }
         for (const f of friendships) {
             const reqId = f.requester?.toString();
@@ -904,24 +943,32 @@ export const deleteAllUserConversations = async (req, res) => {
             if (vp && vp !== myIdStr) peerIdSet.add(vp);
         }
 
-        const peerIds = Array.from(peerIdSet);
+        const peerIds = Array.from(peerIdSet).filter((id) => mongoose.Types.ObjectId.isValid(id));
 
-        await Promise.all([
-            Message.deleteMany(msgFilter),
-            ...peerIds.map((peerId) => {
-                const pairKey = getConversationPairKey(myId, peerId);
-                return ConversationClear.findOneAndUpdate(
-                    { participantsKey: pairKey },
-                    {
+        const clearOps = peerIds.map((peerId) => {
+            const pairKey = getConversationPairKey(myId, peerId);
+            return {
+                updateOne: {
+                    filter: { participantsKey: pairKey },
+                    update: {
                         $set: {
-                            participants: [myId, peerId],
+                            participants: [myId, new mongoose.Types.ObjectId(peerId)],
                             clearedBy: myId,
                         },
                         $max: { clearedAt },
                     },
-                    { upsert: true, new: true }
-                );
-            }),
+                    upsert: true,
+                },
+            };
+        });
+
+        await Promise.all([
+            Message.deleteMany(msgFilter),
+            Conversation.updateMany(
+                { participants: myId },
+                { $set: { deletedTombstones: [] } }
+            ).catch(() => {}),
+            clearOps.length > 0 ? ConversationClear.bulkWrite(clearOps, { ordered: false }) : Promise.resolve(),
         ]);
 
         if (inFlightIds.length > 0) {
@@ -1000,20 +1047,17 @@ function toSummaryMessage(doc) {
     };
 }
 
-const PEER_SUMMARY_CACHE_TTL_MS = 60 * 1000;
-const PEER_SUMMARY_CACHE_MAX = 5000;
-const peerSummaryCache = new Map(); // peerId -> { profile, expiresAtMs }
+const peerSummaryCache = new BoundedTtlCache({ maxSize: 5000, ttlMs: 60 * 1000 });
 
 async function loadSanitizedPeersCached(validPeerIds) {
     const peers = {};
     if (!validPeerIds || validPeerIds.length === 0) return peers;
 
-    const nowMs = Date.now();
     const missingIds = [];
     for (const id of validPeerIds) {
         const cached = peerSummaryCache.get(id);
-        if (cached && cached.expiresAtMs > nowMs) {
-            peers[id] = cached.profile;
+        if (cached) {
+            peers[id] = cached;
         } else {
             missingIds.push(id);
         }
@@ -1026,14 +1070,7 @@ async function loadSanitizedPeersCached(validPeerIds) {
             if (sanitized?._id) {
                 const pid = sanitized._id.toString();
                 peers[pid] = sanitized;
-                if (peerSummaryCache.size >= PEER_SUMMARY_CACHE_MAX && !peerSummaryCache.has(pid)) {
-                    const oldest = peerSummaryCache.keys().next().value;
-                    if (oldest) peerSummaryCache.delete(oldest);
-                }
-                peerSummaryCache.set(pid, {
-                    profile: sanitized,
-                    expiresAtMs: nowMs + PEER_SUMMARY_CACHE_TTL_MS,
-                });
+                peerSummaryCache.set(pid, sanitized);
             }
         }
     }
@@ -1147,9 +1184,9 @@ async function buildConversationSummaries(
 export const getConversations = async (req, res) => {
     const userId = new mongoose.Types.ObjectId(req.user.id);
     const now = new Date();
+    const serverNowIso = now.toISOString();
 
     try {
-        markMessagesDelivered(req.user._id, io);
         purgeExpiredMessagesNow();
 
         const [clearDocs, blockedSet, latestDbPerPeer, pendingStickers, pendingVoices] = await Promise.all([
@@ -1173,7 +1210,7 @@ export const getConversations = async (req, res) => {
             lastMessages,
             peers,
             blockedPeerIds: Array.from(blockedSet),
-            serverNow: new Date().toISOString(),
+            serverNow: serverNowIso,
         });
     } catch (error) {
         console.log("Error in getConversations:", error.message);
@@ -1185,9 +1222,9 @@ export const unreadCounts = async (req, res) => {
 
     const userId = new mongoose.Types.ObjectId(req.user.id);
     const now = new Date();
+    const serverNowIso = now.toISOString();
 
     try {
-        markMessagesDelivered(req.user._id, io);
         purgeExpiredMessagesNow();
 
         const baseUnreadFilter = {
@@ -1273,7 +1310,7 @@ export const unreadCounts = async (req, res) => {
                 disappears,
                 blockedPeerIds: Array.from(blockedSet),
                 ...summaryPayload,
-                serverNow: new Date().toISOString(),
+                serverNow: serverNowIso,
             });
         }
 
@@ -1299,6 +1336,12 @@ export const getDisappearingSetting = async (req, res) => {
     try {
         const myId = req.user._id;
         const { id: peerId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(peerId)) {
+            return res.status(400).json({ message: "Invalid peer id" });
+        }
+        if (await isBlockedBetween(myId, peerId)) {
+            return res.status(403).json({ message: "This user is unavailable.", blocked: true });
+        }
         const disappearAfterMs = await getDisappearDurationMs(myId, peerId);
         res.status(200).json({ disappearAfterMs });
     } catch (error) {
@@ -1311,6 +1354,9 @@ export const setDisappearingSetting = async (req, res) => {
     try {
         const myId = req.user._id;
         const { id: peerId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(peerId)) {
+            return res.status(400).json({ message: "Invalid peer id" });
+        }
         const { durationMs, durationHours } = req.body || {};
 
         const resolvedMs =
@@ -1373,6 +1419,9 @@ export const markMessagesAsRead = async (req, res) => {
     try {
         const receiverId = req.user._id;
         const senderId = req.params.id;
+        if (!mongoose.Types.ObjectId.isValid(senderId)) {
+            return res.status(400).json({ message: "Invalid peer id" });
+        }
 
         if (await isBlockedBetween(receiverId, senderId)) {
             return res.status(403).json({ message: "This user is unavailable.", blocked: true });

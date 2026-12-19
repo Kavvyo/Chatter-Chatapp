@@ -50,6 +50,27 @@ class ChatterConnectionService : ConnectionService() {
     private val activeConnections = ConcurrentHashMap<String, ChatterConnection>()
     private val desiredSpeakerByRoom = ConcurrentHashMap<String, Boolean>()
     private val forceSpeakerByRoom = ConcurrentHashMap<String, Boolean>()
+    // Tracks rooms already ended before Telecom finishes async onCreate*Connection binding
+    private val recentlyEndedRooms = ConcurrentHashMap<String, Long>()
+
+    private fun markRoomEnded(roomName: String) {
+      val now = System.currentTimeMillis()
+      recentlyEndedRooms[roomName] = now
+      if (recentlyEndedRooms.size > 32) {
+        for ((k, ts) in recentlyEndedRooms.entries) {
+          if (now - ts > 60_000L) recentlyEndedRooms.remove(k)
+        }
+      }
+    }
+
+    private fun isRoomRecentlyEnded(roomName: String): Boolean {
+      val ts = recentlyEndedRooms[roomName] ?: return false
+      if (System.currentTimeMillis() - ts > 60_000L) {
+        recentlyEndedRooms.remove(roomName)
+        return false
+      }
+      return true
+    }
 
     @Volatile
     private var accountRegistered = false
@@ -90,6 +111,7 @@ class ChatterConnectionService : ConnectionService() {
       isVideo: Boolean,
     ) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || roomName.isBlank()) return
+      recentlyEndedRooms.remove(roomName)
       desiredSpeakerByRoom.putIfAbsent(roomName, isVideo)
       forceSpeakerByRoom.putIfAbsent(roomName, false)
       if (activeConnections.containsKey(roomName)) return
@@ -124,6 +146,7 @@ class ChatterConnectionService : ConnectionService() {
       isVideo: Boolean,
     ) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || roomName.isBlank()) return
+      recentlyEndedRooms.remove(roomName)
       desiredSpeakerByRoom.putIfAbsent(roomName, isVideo)
       forceSpeakerByRoom.putIfAbsent(roomName, false)
       if (activeConnections.containsKey(roomName)) return
@@ -231,6 +254,7 @@ class ChatterConnectionService : ConnectionService() {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
       try {
         if (!roomName.isNullOrBlank()) {
+          markRoomEnded(roomName)
           desiredSpeakerByRoom.remove(roomName)
           forceSpeakerByRoom.remove(roomName)
           val conn = activeConnections.remove(roomName)
@@ -238,9 +262,10 @@ class ChatterConnectionService : ConnectionService() {
         } else {
           desiredSpeakerByRoom.clear()
           forceSpeakerByRoom.clear()
-          val all = ArrayList(activeConnections.values)
+          val all = ArrayList(activeConnections.entries)
           activeConnections.clear()
-          for (conn in all) {
+          for ((rm, conn) in all) {
+            markRoomEnded(rm)
             conn.finishConnection(causeCode)
           }
         }
@@ -273,8 +298,8 @@ class ChatterConnectionService : ConnectionService() {
 
     val conn = buildConnection(roomName, peerName, isVideo, incoming = true)
     CallPushBridge.markSelfTelecomActivation()
-    // If call was already accepted or cancelled before Telecom callback ran, sync state immediately
-    if (CallPushBridge.isCallCancelled(roomName)) {
+    // If call was already accepted, ended, or cancelled before Telecom callback ran, sync state immediately
+    if (CallPushBridge.isCallCancelled(roomName) || isRoomRecentlyEnded(roomName)) {
       conn.finishConnection(DisconnectCause.CANCELED)
       return conn
     }
@@ -287,6 +312,7 @@ class ChatterConnectionService : ConnectionService() {
     val wantSpeaker = desiredSpeakerByRoom[roomName] ?: isVideo
     val wantForce = forceSpeakerByRoom[roomName] ?: false
     conn.applyDesiredAudioRoute(wantSpeaker, wantForce)
+    CallDiagnosticsLog.record("Telecom", "onCreateIncomingConnection room=$roomName state=${conn.state}")
     return conn
   }
 
@@ -311,13 +337,21 @@ class ChatterConnectionService : ConnectionService() {
 
     val conn = buildConnection(roomName, peerName, isVideo, incoming = false)
     CallPushBridge.markSelfTelecomActivation()
-    if (NativeLiveKitEngine.isCallActiveForRoom(roomName)) {
+    if (isRoomRecentlyEnded(roomName) || !NativeLiveKitEngine.isCallActiveForRoom(roomName)) {
+      conn.finishConnection(DisconnectCause.CANCELED)
+      return conn
+    }
+    val snap = NativeLiveKitEngine.getSnapshot()
+    if (snap.status == "connected" || snap.callAccepted) {
+      conn.setActive()
+    } else {
       conn.setDialing()
     }
     activeConnections[roomName] = conn
     val wantSpeaker = desiredSpeakerByRoom[roomName] ?: isVideo
     val wantForce = forceSpeakerByRoom[roomName] ?: false
     conn.applyDesiredAudioRoute(wantSpeaker, wantForce)
+    CallDiagnosticsLog.record("Telecom", "onCreateOutgoingConnection room=$roomName state=${conn.state}")
     return conn
   }
 
@@ -391,6 +425,7 @@ class ChatterConnectionService : ConnectionService() {
               endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_BLUETOOTH }
                 ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_WIRED_HEADSET }
                 ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_EARPIECE }
+                ?: endpoints.firstOrNull { it.endpointType == CallEndpoint.TYPE_SPEAKER }
             }
             if (target != null) {
               if (lastCurrentEndpointType == target.endpointType) {
@@ -440,7 +475,8 @@ class ChatterConnectionService : ConnectionService() {
           when {
             (supported and CallAudioState.ROUTE_BLUETOOTH) != 0 -> CallAudioState.ROUTE_BLUETOOTH
             (supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0 -> CallAudioState.ROUTE_WIRED_HEADSET
-            else -> CallAudioState.ROUTE_EARPIECE
+            (supported and CallAudioState.ROUTE_EARPIECE) != 0 -> CallAudioState.ROUTE_EARPIECE
+            else -> CallAudioState.ROUTE_SPEAKER
           }
         }
         setAudioRoute(targetRoute)

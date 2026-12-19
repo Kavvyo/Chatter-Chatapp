@@ -18,6 +18,21 @@ import {
 
 const PRIVACY_KEY = 'chatter_privacy_settings_v2';
 const HIDDEN_CHATS_KEY = 'chatter_hidden_chats_v1';
+const PENDING_PRIVACY_SYNC_KEY = 'chatter_pending_privacy_sync_v1';
+
+let activePrivacyUserId: string | null = null;
+
+function privacyKeyForUser(userId?: string | null): string {
+  return userId ? `${PRIVACY_KEY}_${userId}` : PRIVACY_KEY;
+}
+
+function hiddenChatsKeyForUser(userId?: string | null): string {
+  return userId ? `${HIDDEN_CHATS_KEY}_${userId}` : HIDDEN_CHATS_KEY;
+}
+
+function pendingSyncKeyForUser(userId?: string | null): string {
+  return userId ? `${PENDING_PRIVACY_SYNC_KEY}_${userId}` : PENDING_PRIVACY_SYNC_KEY;
+}
 
 export interface ServerPrivacyPayload {
   screenshotPrivacy?: boolean;
@@ -60,10 +75,13 @@ interface PrivacyState {
   hiddenChats: Record<string, string>;
   isLoaded: boolean;
   isSyncingServer: boolean;
+  pendingServerPrivacyPatch: ServerPrivacyPayload;
 
-  loadPrivacy: () => Promise<void>;
+  loadPrivacy: (userId?: string | null) => Promise<void>;
   syncFromAuthUser: (user?: ServerPrivacyPayload | null) => void;
   updateServerPrivacy: (patch: ServerPrivacyPayload) => Promise<boolean>;
+  flushPendingPrivacySync: () => Promise<void>;
+  resetForLogout: () => void;
   setProtectScreenshots: (enabled: boolean) => Promise<void>;
   setBiometricsEnabled: (enabled: boolean) => Promise<void>;
   setFullScreenCalls: (enabled: boolean) => void;
@@ -87,7 +105,7 @@ interface PrivacyState {
 
 async function persistHiddenChats(map: Record<string, string>) {
   try {
-    await AsyncStorage.setItem(HIDDEN_CHATS_KEY, JSON.stringify(map));
+    await AsyncStorage.setItem(hiddenChatsKeyForUser(activePrivacyUserId), JSON.stringify(map));
   } catch {
     // Ignore storage write error
   }
@@ -95,7 +113,20 @@ async function persistHiddenChats(map: Record<string, string>) {
 
 async function persistLocal(state: PersistedPrivacy) {
   try {
-    await AsyncStorage.setItem(PRIVACY_KEY, JSON.stringify(state));
+    await AsyncStorage.setItem(privacyKeyForUser(activePrivacyUserId), JSON.stringify(state));
+  } catch {
+    // Ignore storage write error
+  }
+}
+
+async function persistPendingServerPatch(patch: ServerPrivacyPayload) {
+  const key = pendingSyncKeyForUser(activePrivacyUserId);
+  try {
+    if (Object.keys(patch).length === 0) {
+      await AsyncStorage.removeItem(key);
+    } else {
+      await AsyncStorage.setItem(key, JSON.stringify(patch));
+    }
   } catch {
     // Ignore storage write error
   }
@@ -135,18 +166,29 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   hiddenChats: {},
   isLoaded: false,
   isSyncingServer: false,
+  pendingServerPrivacyPatch: {},
 
-  loadPrivacy: async () => {
-    if (get().isLoaded) return;
+  loadPrivacy: async (userId?: string | null) => {
+    const resolvedUserId = userId ?? activePrivacyUserId;
+    if (get().isLoaded && resolvedUserId === activePrivacyUserId) return;
+    activePrivacyUserId = resolvedUserId || null;
     const nativeFullScreen = getFullScreenCallsEnabled();
     const nativePreset = getActiveAppPreset();
     let loadedHiddenChats: Record<string, string> = {};
+    let loadedPendingPatch: ServerPrivacyPayload = {};
     try {
-      const [rawV2, rawV1, rawHidden] = await Promise.all([
-        AsyncStorage.getItem(PRIVACY_KEY),
+      const scopedPrivKey = privacyKeyForUser(activePrivacyUserId);
+      const scopedHiddenKey = hiddenChatsKeyForUser(activePrivacyUserId);
+      const scopedPendingKey = pendingSyncKeyForUser(activePrivacyUserId);
+      const [rawScoped, rawV2, rawV1, rawScopedHidden, rawLegacyHidden, rawPending] = await Promise.all([
+        AsyncStorage.getItem(scopedPrivKey),
+        scopedPrivKey !== PRIVACY_KEY ? AsyncStorage.getItem(PRIVACY_KEY) : Promise.resolve(null),
         AsyncStorage.getItem('chatter_privacy_settings_v1'),
-        AsyncStorage.getItem(HIDDEN_CHATS_KEY),
+        AsyncStorage.getItem(scopedHiddenKey),
+        scopedHiddenKey !== HIDDEN_CHATS_KEY ? AsyncStorage.getItem(HIDDEN_CHATS_KEY) : Promise.resolve(null),
+        AsyncStorage.getItem(scopedPendingKey),
       ]);
+      const rawHidden = rawScopedHidden || rawLegacyHidden;
       if (rawHidden) {
         try {
           const parsedHidden = JSON.parse(rawHidden);
@@ -163,7 +205,17 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
           loadedHiddenChats = {};
         }
       }
-      const raw = rawV2 || rawV1;
+      if (rawPending) {
+        try {
+          const parsedPending = JSON.parse(rawPending);
+          if (parsedPending && typeof parsedPending === 'object' && !Array.isArray(parsedPending)) {
+            loadedPendingPatch = parsedPending as ServerPrivacyPayload;
+          }
+        } catch {
+          loadedPendingPatch = {};
+        }
+      }
+      const raw = rawScoped || rawV2 || rawV1;
       if (raw) {
         const parsed = JSON.parse(raw) as PersistedPrivacy;
         const muteVal =
@@ -196,6 +248,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
           fullScreenCallsEnabled: nativeFullScreen,
           appPreset: nativePreset,
           hiddenChats: loadedHiddenChats,
+          pendingServerPrivacyPatch: loadedPendingPatch,
           isLoaded: true,
         });
         setLocalNotificationsMuted(muteVal);
@@ -221,6 +274,7 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
       fullScreenCallsEnabled: nativeFullScreen,
       appPreset: nativePreset,
       hiddenChats: loadedHiddenChats,
+      pendingServerPrivacyPatch: loadedPendingPatch,
       isLoaded: true,
     });
     setLocalNotificationsMuted(false);
@@ -241,23 +295,24 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
 
   syncFromAuthUser: (user) => {
     if (!user) return;
+    const pending = get().pendingServerPrivacyPatch;
     const next: Partial<PrivacyState> = {};
-    if (typeof user.screenshotPrivacy === 'boolean') {
+    if (typeof user.screenshotPrivacy === 'boolean' && pending.screenshotPrivacy === undefined) {
       next.protectScreenshots = user.screenshotPrivacy;
     }
-    if (typeof user.hideActiveStatus === 'boolean') {
+    if (typeof user.hideActiveStatus === 'boolean' && pending.hideActiveStatus === undefined) {
       next.hideActiveStatus = user.hideActiveStatus;
     }
-    if (typeof user.hideLastSeen === 'boolean') {
+    if (typeof user.hideLastSeen === 'boolean' && pending.hideLastSeen === undefined) {
       next.hideLastSeen = user.hideLastSeen;
     }
-    if (typeof user.isPublic === 'boolean') {
+    if (typeof user.isPublic === 'boolean' && pending.isPublic === undefined) {
       next.isPublic = user.isPublic;
     }
-    if (typeof user.hideEmail === 'boolean') {
+    if (typeof user.hideEmail === 'boolean' && pending.hideEmail === undefined) {
       next.hideEmail = user.hideEmail;
     }
-    if (typeof user.muteAllNotifications === 'boolean') {
+    if (typeof user.muteAllNotifications === 'boolean' && pending.muteAllNotifications === undefined) {
       next.muteAllNotifications = user.muteAllNotifications;
       setLocalNotificationsMuted(user.muteAllNotifications);
       syncNativeSessionConfig({ muteAllNotifications: user.muteAllNotifications });
@@ -269,9 +324,26 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
   },
 
   updateServerPrivacy: async (patch) => {
-    set({ isSyncingServer: true });
+    const mergedPatch: ServerPrivacyPayload = {
+      ...get().pendingServerPrivacyPatch,
+      ...patch,
+    };
+    set({ isSyncingServer: true, pendingServerPrivacyPatch: mergedPatch });
+    await persistPendingServerPatch(mergedPatch);
     try {
-      const res = await axiosInstance.put('/auth/privacy', patch);
+      const res = await axiosInstance.put('/auth/privacy', mergedPatch);
+      // Clear only keys whose values didn't change while this request was in flight
+      const latestPending = { ...get().pendingServerPrivacyPatch };
+      for (const [k, v] of Object.entries(mergedPatch) as Array<
+        [keyof ServerPrivacyPayload, boolean | undefined]
+      >) {
+        if (latestPending[k] === v) {
+          delete latestPending[k];
+        }
+      }
+      set({ pendingServerPrivacyPatch: latestPending });
+      await persistPendingServerPatch(latestPending);
+
       const updatedUser = res?.data?.updatedUser || res?.data;
       if (updatedUser && typeof updatedUser === 'object') {
         get().syncFromAuthUser(updatedUser);
@@ -294,6 +366,36 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     } finally {
       set({ isSyncingServer: false });
     }
+  },
+
+  flushPendingPrivacySync: async () => {
+    const pending = get().pendingServerPrivacyPatch;
+    if (!pending || Object.keys(pending).length === 0 || get().isSyncingServer) return;
+    await get().updateServerPrivacy(pending);
+  },
+
+  resetForLogout: () => {
+    activePrivacyUserId = null;
+    setLocalNotificationsMuted(false);
+    set({
+      protectScreenshots: true,
+      biometricsEnabled: false,
+      hideActiveStatus: false,
+      hideLastSeen: false,
+      isPublic: true,
+      hideEmail: false,
+      autoClearChatsOnClose: false,
+      muteAllNotifications: false,
+      disguiseNotificationsAsNotes: true,
+      disguiseCallsAsNotes: false,
+      notesVaultUnlocked: false,
+      isBiometricLocked: false,
+      peerScreenshotPrivacy: {},
+      hiddenChats: {},
+      pendingServerPrivacyPatch: {},
+      isLoaded: false,
+      isSyncingServer: false,
+    });
   },
 
   setProtectScreenshots: async (enabled: boolean) => {

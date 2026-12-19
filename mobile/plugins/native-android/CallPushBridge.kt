@@ -134,6 +134,7 @@ object CallPushBridge {
   const val NOTES_UPDATES_CHANNEL_ID = "notes_updates"
   const val MISSED_CALLS_CHANNEL_ID = "missed_calls"
   const val NOTES_CALL_NOTIFICATION_ID = 9904
+  const val NOTES_MISSED_CALL_NOTIFICATION_ID = 9905
   const val EXTRA_OPEN_CHAT_PEER_ID = "chatter_open_chat_peer_id"
 
   const val EXTRA_CALL_ACTION = "chatter_call_action"
@@ -157,8 +158,9 @@ object CallPushBridge {
   private val pendingActions = ConcurrentLinkedQueue<NativeCallActionPayload>()
   private val recentlyCancelledCallIds = ConcurrentHashMap<String, Long>()
   private val resolvedRegionalUrls = ConcurrentHashMap<String, CachedRegionalEntry>()
-  private val activeListeners = AtomicInteger(0)
-  private val networkExecutor = Executors.newCachedThreadPool()
+  private val eventListenerCounts = ConcurrentHashMap<String, AtomicInteger>()
+  private val totalListeners = AtomicInteger(0)
+  private val networkExecutor = Executors.newFixedThreadPool(3)
 
   private const val REGIONAL_URL_CACHE_TTL_MS = 6L * 60L * 60L * 1000L
 
@@ -481,12 +483,18 @@ object CallPushBridge {
     }
   }
 
-  fun handleAppCloseCleanup(context: Context) {
+  fun handleAppCloseCleanup(context: Context, onComplete: (() -> Unit)? = null) {
     val p = prefs(context)
-    if (!p.getBoolean(KEY_AUTO_CLEAR_ON_CLOSE, false)) return
+    if (!p.getBoolean(KEY_AUTO_CLEAR_ON_CLOSE, false)) {
+      onComplete?.invoke()
+      return
+    }
 
     val now = System.currentTimeMillis()
-    if (now - autoCloseHandledAtMs < 1500L) return
+    if (now - autoCloseHandledAtMs < 1500L) {
+      onComplete?.invoke()
+      return
+    }
     autoCloseHandledAtMs = now
 
     val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
@@ -497,12 +505,10 @@ object CallPushBridge {
     p.edit()
       .putString(KEY_PENDING_CLEAR_BEFORE_ISO, cutoffIso)
       .putLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
-      .apply()
+      .commit()
 
     wipeLocalAsyncStorageChats(context)
 
-    // If JS is still alive (e.g. exiting via hardware Back button instead of swiping from Recents),
-    // immediately clear in-memory Zustand chat state too so reopening never flashes cleared chats.
     val ctx = reactContextRef
     if (ctx != null && ctx.hasActiveReactInstance()) {
       try {
@@ -514,15 +520,19 @@ object CallPushBridge {
       }
     }
 
-    if (authCookie.isBlank()) return
+    if (authCookie.isBlank()) {
+      onComplete?.invoke()
+      return
+    }
 
     networkExecutor.execute {
+      var conn: HttpURLConnection? = null
       try {
         val endpoint = "$apiUrl/messages/clear-all"
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
           requestMethod = "POST"
-          connectTimeout = 6000
-          readTimeout = 6000
+          connectTimeout = 5000
+          readTimeout = 5000
           doOutput = true
           setRequestProperty("Content-Type", "application/json")
           setRequestProperty("Cookie", authCookie)
@@ -531,13 +541,11 @@ object CallPushBridge {
         OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
           writer.write(body)
         }
-        val code = conn.responseCode
-        conn.disconnect()
-        if (code in 200..299) {
-          // Keep pending_clear_before_iso so JS also wipes any in-memory/file state cleanly if alive,
-          // JS will clear pending_clear_before_iso once consumed
-        }
+        conn.responseCode
       } catch (_: Throwable) {
+      } finally {
+        try { conn?.disconnect() } catch (_: Throwable) {}
+        onComplete?.invoke()
       }
     }
   }
@@ -545,16 +553,18 @@ object CallPushBridge {
   private fun wipeLocalAsyncStorageChats(context: Context) {
     try {
       val dbFile = context.applicationContext.getDatabasePath("RKStorage")
-      if (!dbFile.exists()) return
-      val db = SQLiteDatabase.openDatabase(
-        dbFile.absolutePath,
-        null,
-        SQLiteDatabase.OPEN_READWRITE
-      )
-      db.use {
-        it.execSQL(
-          "DELETE FROM catalystLocalStorage WHERE key LIKE 'chatter_cache_%_chat_%' OR key LIKE 'chatter_cache_%_unread' OR key LIKE 'chatter_cache_%_sticker_outbox' OR key LIKE 'chatter_cache_%_voice_outbox'"
+      if (dbFile.exists()) {
+        val db = SQLiteDatabase.openDatabase(
+          dbFile.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READWRITE
         )
+        db.use {
+          it.rawQuery("PRAGMA busy_timeout = 3000", null)?.close()
+          it.execSQL(
+            "DELETE FROM catalystLocalStorage WHERE key LIKE 'chatter_cache_%_chat_%' OR key LIKE 'chatter_cache_%_unread' OR key LIKE 'chatter_cache_%_last_messages' OR key LIKE 'chatter_cache_%_conversation_peers' OR key LIKE 'chatter_cache_%_message_outbox' OR key LIKE 'chatter_cache_%_sticker_outbox' OR key LIKE 'chatter_cache_%_voice_outbox'"
+          )
+        }
       }
     } catch (_: Throwable) {
     }
@@ -568,7 +578,7 @@ object CallPushBridge {
           edit.remove(k)
         }
       }
-      edit.apply()
+      edit.commit()
       val voiceDir = File(context.applicationContext.filesDir, "chatter_voice")
       voiceDir.listFiles()?.forEach { child ->
         try {
@@ -723,7 +733,7 @@ object CallPushBridge {
 
       if (disguiseMissedAsNotes) {
         ensureNotesUpdatesChannel(nm)
-        val pendingOpen = PendingIntent.getActivity(appCtx, NOTES_CALL_NOTIFICATION_ID, openIntent, flags)
+        val pendingOpen = PendingIntent.getActivity(appCtx, NOTES_MISSED_CALL_NOTIFICATION_ID, openIntent, flags)
         val body = nextNotesBody(appCtx, KEY_NOTES_MISSED_INDEX, NOTES_MISSED_CALL_BODIES, 2)
         val notif = NotificationCompat.Builder(appCtx, NOTES_UPDATES_CHANNEL_ID)
           .setSmallIcon(android.R.drawable.ic_menu_edit)
@@ -738,7 +748,7 @@ object CallPushBridge {
           .setDefaults(NotificationCompat.DEFAULT_ALL)
           .setContentIntent(pendingOpen)
           .build()
-        nm.notify(NOTES_CALL_NOTIFICATION_ID, notif)
+        nm.notify(NOTES_MISSED_CALL_NOTIFICATION_ID, notif)
         return
       }
 
@@ -783,6 +793,14 @@ object CallPushBridge {
 
   fun attachReactContext(context: ReactApplicationContext) {
     reactContextRef = context
+  }
+
+  fun detachReactContext(context: ReactApplicationContext) {
+    if (reactContextRef === context) {
+      reactContextRef = null
+      eventListenerCounts.clear()
+      totalListeners.set(0)
+    }
   }
 
   fun attachMainActivity(activity: MainActivity?) {
@@ -1060,6 +1078,8 @@ object CallPushBridge {
 
             override fun onLost(network: Network) {
               if (network.networkHandle == lastActiveNetworkHandle) {
+                lastActiveNetworkHandle = -1L
+                lastNetworkTransport = "unknown"
                 NativeLiveKitEngine.onNetworkChanged(available = false, transport = "none", switched = false)
                 emitNetworkChangedToJs(available = false, transport = "none", switched = false)
               }
@@ -1573,15 +1593,23 @@ object CallPushBridge {
     return builder.build()
   }
 
-  fun onJsListenerAdded() {
-    activeListeners.incrementAndGet()
+  fun onJsListenerAdded(eventName: String = "onNativeCallAction") {
+    totalListeners.incrementAndGet()
+    eventListenerCounts.computeIfAbsent(eventName) { AtomicInteger(0) }.incrementAndGet()
   }
 
   fun onJsListenerRemoved(count: Int) {
-    activeListeners.updateAndGet { cur -> (cur - count).coerceAtLeast(0) }
+    val nextTotal = totalListeners.updateAndGet { cur -> (cur - count).coerceAtLeast(0) }
+    if (nextTotal == 0) {
+      eventListenerCounts.clear()
+    }
   }
 
-  private fun isJsListenerReady(): Boolean = activeListeners.get() > 0
+  private fun isJsListenerReady(eventName: String = "onNativeCallAction"): Boolean {
+    if (totalListeners.get() <= 0) return false
+    val specific = eventListenerCounts[eventName]?.get() ?: 0
+    return specific > 0 || totalListeners.get() > 0
+  }
 
   fun markAcceptInitiated(callId: String? = null) {
     lastAcceptActionAtMs = System.currentTimeMillis()
@@ -1775,12 +1803,17 @@ object CallPushBridge {
     callerId: String,
     callId: String,
     signalToken: String = "",
+    onComplete: (() -> Unit)? = null,
   ) {
-    if (callerId.isBlank()) return
+    if (callerId.isBlank()) {
+      onComplete?.invoke()
+      return
+    }
     val sig = "$action:$callerId:$callId"
     val now = System.currentTimeMillis()
     val dedupeWindowMs = if (action == "hold" || action == "unhold") 400L else 4000L
     if (sig == lastSignalSignature && now - lastSignalAtMs < dedupeWindowMs) {
+      onComplete?.invoke()
       return
     }
     lastSignalSignature = sig
@@ -1789,12 +1822,16 @@ object CallPushBridge {
     val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
       ?: DEFAULT_API_URL
     val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
-    if (signalToken.isBlank() && authCookie.isBlank()) return
+    if (signalToken.isBlank() && authCookie.isBlank()) {
+      onComplete?.invoke()
+      return
+    }
 
     val appCtx = context.applicationContext
     networkExecutor.execute {
+      var conn: HttpURLConnection? = null
       try {
-        val conn = (URL("$apiUrl/livekit/signal").openConnection() as HttpURLConnection).apply {
+        conn = (URL("$apiUrl/livekit/signal").openConnection() as HttpURLConnection).apply {
           requestMethod = "POST"
           connectTimeout = 5000
           readTimeout = 5000
@@ -1842,8 +1879,10 @@ object CallPushBridge {
             }
           }
         }
-        conn.disconnect()
       } catch (_: Throwable) {
+      } finally {
+        try { conn?.disconnect() } catch (_: Throwable) {}
+        onComplete?.invoke()
       }
     }
   }
@@ -2461,6 +2500,8 @@ object CallPushBridge {
             putBoolean("isSpeakerOn", snapshot.isSpeakerOn)
             putBoolean("localOnHold", snapshot.isOnExternalHold)
             putBoolean("remoteOnHold", snapshot.remoteOnHold)
+            putString("lastEndReason", snapshot.lastEndReason)
+            putString("lastEndedRoomName", snapshot.lastEndedRoomName)
           }
           ctx
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
@@ -2654,12 +2695,18 @@ object CallPushBridge {
     return String.format(Locale.US, "%d:%02d", mins, secs)
   }
 
-  /**
-   * Downloads an offline voice message in the background upon receiving an FCM data push,
-   * saves the .m4a directly to local app files, ACKs the backend so MongoDB deletes it immediately,
-   * queues metadata for JS hydration, and shows a local notification if backgrounded.
-   */
   fun downloadVoiceInBackground(context: Context, payload: Map<String, String>) {
+    networkExecutor.execute {
+      downloadVoiceInBackgroundSync(context, payload)
+    }
+  }
+
+  /**
+   * Synchronous bounded voice download intended to run inside FCM's worker thread while the
+   * PARTIAL_WAKE_LOCK is held: writes atomically to `.tmp` then renames to `.m4a` BEFORE
+   * ACKing the backend so MongoDB never deletes audio before the local file is durable.
+   */
+  fun downloadVoiceInBackgroundSync(context: Context, payload: Map<String, String>) {
     val appCtx = context.applicationContext
     val messageId = payload["messageId"].orEmpty().trim()
     val senderId = payload["senderId"].orEmpty().trim()
@@ -2672,85 +2719,93 @@ object CallPushBridge {
     val createdAt = payload["createdAt"].orEmpty().ifBlank { toIsoUtc(System.currentTimeMillis()) }
     val expiresAt = payload["expiresAt"].orEmpty()
 
-    networkExecutor.execute {
-      try {
-        val p = prefs(appCtx)
-        val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
-          ?: DEFAULT_API_URL
-        val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
-        if (authCookie.isBlank()) return@execute
+    var conn: HttpURLConnection? = null
+    var ackConn: HttpURLConnection? = null
+    try {
+      val p = prefs(appCtx)
+      val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
+        ?: DEFAULT_API_URL
+      val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
+      if (authCookie.isBlank()) return
 
-        val downloadUrl = "$apiUrl/messages/voice/${Uri.encode(messageId)}"
-        val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-          requestMethod = "GET"
-          connectTimeout = 10_000
-          readTimeout = 20_000
+      val downloadUrl = "$apiUrl/messages/voice/${Uri.encode(messageId)}"
+      conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 6_000
+        readTimeout = 10_000
+        setRequestProperty("Cookie", authCookie)
+      }
+
+      val code = conn.responseCode
+      if (code !in 200..299) return
+
+      val audioBytes = conn.inputStream.use { it.readBytes() }
+      if (audioBytes.isEmpty()) return
+
+      val voiceDir = File(appCtx.filesDir, "chatter_voice")
+      if (!voiceDir.exists()) voiceDir.mkdirs()
+      val safeId = sanitizeVoiceFileId(messageId)
+      val destFile = File(voiceDir, "$safeId.m4a")
+      val tmpFile = File(voiceDir, "$safeId.m4a.tmp")
+      FileOutputStream(tmpFile).use { out ->
+        out.write(audioBytes)
+        out.flush()
+      }
+      if (!tmpFile.renameTo(destFile)) {
+        tmpFile.copyTo(destFile, overwrite = true)
+        tmpFile.delete()
+      }
+      val localUri = Uri.fromFile(destFile).toString()
+
+      val entry = JSONObject().apply {
+        put("messageId", messageId)
+        put("senderId", senderId)
+        put("senderName", senderName)
+        put("senderAvatar", senderAvatar)
+        put("durationMs", durationMs)
+        put("waveform", waveformRaw)
+        put("localUri", localUri)
+        put("createdAt", createdAt)
+        if (expiresAt.isNotEmpty()) put("expiresAt", expiresAt)
+      }
+      appendPendingBackgroundVoice(appCtx, entry)
+
+      // ACK backend only AFTER atomic file + metadata commit
+      try {
+        val ackUrl = "$apiUrl/messages/voice/${Uri.encode(messageId)}/ack"
+        ackConn = (URL(ackUrl).openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          connectTimeout = 5_000
+          readTimeout = 5_000
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
           setRequestProperty("Cookie", authCookie)
         }
+        OutputStreamWriter(ackConn.outputStream, Charsets.UTF_8).use { it.write("{}") }
+        ackConn.responseCode
+      } catch (_: Throwable) {
+      }
 
-        val code = conn.responseCode
-        if (code !in 200..299) {
-          conn.disconnect()
-          return@execute
-        }
-
-        val audioBytes = conn.inputStream.use { it.readBytes() }
-        conn.disconnect()
-        if (audioBytes.isEmpty()) return@execute
-
-        val voiceDir = File(appCtx.filesDir, "chatter_voice")
-        if (!voiceDir.exists()) voiceDir.mkdirs()
-        val destFile = File(voiceDir, "${sanitizeVoiceFileId(messageId)}.m4a")
-        FileOutputStream(destFile).use { it.write(audioBytes) }
-        val localUri = Uri.fromFile(destFile).toString()
-
-        // Queue metadata in SharedPreferences so JS imports it cleanly (even if later opened offline)
-        val entry = JSONObject().apply {
-          put("messageId", messageId)
-          put("senderId", senderId)
-          put("senderName", senderName)
-          put("senderAvatar", senderAvatar)
-          put("durationMs", durationMs)
-          put("waveform", waveformRaw)
-          put("localUri", localUri)
-          put("createdAt", createdAt)
-          if (expiresAt.isNotEmpty()) put("expiresAt", expiresAt)
-        }
-        appendPendingBackgroundVoice(appCtx, entry)
-
-        // Immediately ACK to backend so MongoDB deletes the cloud PendingVoice copy right away
-        try {
-          val ackUrl = "$apiUrl/messages/voice/${Uri.encode(messageId)}/ack"
-          val ackConn = (URL(ackUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Cookie", authCookie)
-          }
-          OutputStreamWriter(ackConn.outputStream, Charsets.UTF_8).use { it.write("{}") }
-          ackConn.responseCode
-          ackConn.disconnect()
-        } catch (_: Throwable) {
-        }
-
-        // Notify JS immediately if React context is alive
-        val ctx = reactContextRef
-        if (ctx != null && ctx.hasActiveReactInstance()) {
+      val ctx = reactContextRef
+      if (ctx != null && ctx.hasActiveReactInstance()) {
+        ctx.runOnUiQueueThread {
           try {
-            ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-              .emit("onBackgroundVoiceDownloaded", jsonToVoiceWritableMap(entry))
+            if (ctx.hasActiveReactInstance()) {
+              ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("onBackgroundVoiceDownloaded", jsonToVoiceWritableMap(entry))
+            }
           } catch (_: Throwable) {
           }
         }
-
-        // Show local notification when app is not foregrounded and not muted
-        if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx)) {
-          showVoiceMessageNotification(appCtx, messageId, senderId, senderName, durationMs)
-        }
-      } catch (_: Throwable) {
       }
+
+      if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx)) {
+        showVoiceMessageNotification(appCtx, messageId, senderId, senderName, durationMs)
+      }
+    } catch (_: Throwable) {
+    } finally {
+      try { conn?.disconnect() } catch (_: Throwable) {}
+      try { ackConn?.disconnect() } catch (_: Throwable) {}
     }
   }
 
@@ -2855,27 +2910,21 @@ object CallPushBridge {
         return
       }
 
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        if (nm.getNotificationChannel(VOICE_CHANNEL_ID) == null) {
-          val ch = NotificationChannel(
-            VOICE_CHANNEL_ID,
-            "Messages",
-            NotificationManager.IMPORTANCE_HIGH
-          )
-          nm.createNotificationChannel(ch)
-        }
-      }
+      ensureChatMessagesChannel(nm)
 
+      val notifId = chatNotificationIdForPeer(senderId)
       val openIntent = Intent(context, MainActivity::class.java).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        putExtra(EXTRA_OPEN_CHAT_PEER_ID, senderId)
         putExtra("senderId", senderId)
         putExtra("messageId", messageId)
       }
-      val pendingOpen = PendingIntent.getActivity(context, messageId.hashCode(), openIntent, flags)
+      val pendingOpen = PendingIntent.getActivity(context, notifId, openIntent, flags)
 
-      val smallIcon = context.applicationInfo.icon
+      val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }
+        ?: android.R.drawable.stat_notify_chat
       val durLabel = formatVoiceDurationLabel(durationMs)
-      val notif = NotificationCompat.Builder(context, VOICE_CHANNEL_ID)
+      val notif = NotificationCompat.Builder(context, CHAT_MESSAGES_CHANNEL_ID)
         .setSmallIcon(smallIcon)
         .setContentTitle(senderName)
         .setContentText("Voice message ($durLabel)")
@@ -2885,7 +2934,7 @@ object CallPushBridge {
         .setContentIntent(pendingOpen)
         .build()
 
-      nm.notify(messageId.hashCode(), notif)
+      nm.notify(notifId, notif)
     } catch (_: Throwable) {
     }
   }
@@ -2950,14 +2999,19 @@ object CallPushBridge {
     return value
   }
 
-  /**
-   * WhatsApp-style background message delivery:
-   * 1. Persists the message synchronously onto device storage (SharedPreferences) before FCM ends.
-   * 2. Emits live to React Native if JS runtime is active.
-   * 3. ACKs delivery over native HTTP so sender immediately receives double grey ticks (✓✓).
-   * 4. Posts a grouped Android MessagingStyle notification when app is backgrounded/killed.
-   */
   fun handleBackgroundMessage(context: Context, payload: Map<String, String>) {
+    handleBackgroundMessageInternal(context, payload, runNetworkSync = false)
+  }
+
+  fun handleBackgroundMessageSync(context: Context, payload: Map<String, String>) {
+    handleBackgroundMessageInternal(context, payload, runNetworkSync = true)
+  }
+
+  private fun handleBackgroundMessageInternal(
+    context: Context,
+    payload: Map<String, String>,
+    runNetworkSync: Boolean,
+  ) {
     val appCtx = context.applicationContext
     val messageId = payload["messageId"].orEmpty().trim()
     val senderId = payload["senderId"].orEmpty().trim()
@@ -2999,12 +3053,10 @@ object CallPushBridge {
       if (replyTo.isNotEmpty()) put("replyTo", replyTo)
     }
 
-    // 1. Persist synchronously inside FCM wake window so killed-app launches have it at 0ms
     if (!isSticker) {
       appendPendingBackgroundMessage(appCtx, entry)
     }
 
-    // 2. If React context is alive, hydrate JS store immediately
     val ctx = reactContextRef
     if (!isSticker && ctx != null && ctx.hasActiveReactInstance()) {
       ctx.runOnUiQueueThread {
@@ -3018,7 +3070,6 @@ object CallPushBridge {
       }
     }
 
-    // 3. Post native notification (or Notes disguise update) if not actively looking at app
     if (!isMainActivityInForeground() && !isNotificationsMuted(appCtx)) {
       showChatMessageNotification(
         context = appCtx,
@@ -3029,22 +3080,22 @@ object CallPushBridge {
       )
     }
 
-    // 4. Fire native HTTP delivery ACK (and fetch full message if truncated > 1200 chars) in background
-    // so sender gets double ticks immediately AND full text is already ready on device before app open.
     if (!isSticker) {
-      networkExecutor.execute {
+      val networkWork = Runnable {
+        var conn: HttpURLConnection? = null
+        var msgConn: HttpURLConnection? = null
         try {
           val p = prefs(appCtx)
           val apiUrl = p.getString(KEY_SERVER_API_URL, DEFAULT_API_URL)?.ifBlank { DEFAULT_API_URL }
             ?: DEFAULT_API_URL
           val authCookie = p.getString(KEY_AUTH_COOKIE, "").orEmpty()
-          if (authCookie.isBlank()) return@execute
+          if (authCookie.isBlank()) return@Runnable
 
           val ackUrl = "$apiUrl/messages/ack-delivered"
-          val conn = (URL(ackUrl).openConnection() as HttpURLConnection).apply {
+          conn = (URL(ackUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 8_000
-            readTimeout = 8_000
+            connectTimeout = 5_000
+            readTimeout = 5_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Cookie", authCookie)
@@ -3055,56 +3106,57 @@ object CallPushBridge {
           }.toString()
           OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
           conn.responseCode
-          conn.disconnect()
 
           if (truncated) {
-            try {
-              val msgUrl = "$apiUrl/messages/${Uri.encode(senderId)}?limit=8&syncMeta=1"
-              val msgConn = (URL(msgUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("Cookie", authCookie)
-              }
-              if (msgConn.responseCode in 200..299) {
-                val respText = msgConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                msgConn.disconnect()
-                val respJson = JSONObject(respText)
-                val msgs = respJson.optJSONArray("messages")
-                if (msgs != null) {
-                  for (i in 0 until msgs.length()) {
-                    val item = msgs.optJSONObject(i) ?: continue
-                    if (item.optString("_id") == messageId) {
-                      val fullText = item.optString("text", "")
-                      if (fullText.isNotEmpty()) {
-                        entry.put("text", fullText)
-                        entry.put("truncated", false)
-                        appendPendingBackgroundMessage(appCtx, entry)
-                        val liveCtx = reactContextRef
-                        if (liveCtx != null && liveCtx.hasActiveReactInstance()) {
-                          liveCtx.runOnUiQueueThread {
-                            try {
-                              if (liveCtx.hasActiveReactInstance()) {
-                                liveCtx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-                                  .emit("onBackgroundMessageReceived", jsonToMessageWritableMap(entry))
-                              }
-                            } catch (_: Throwable) {
+            val msgUrl = "$apiUrl/messages/${Uri.encode(senderId)}?limit=8&syncMeta=1"
+            msgConn = (URL(msgUrl).openConnection() as HttpURLConnection).apply {
+              requestMethod = "GET"
+              connectTimeout = 5_000
+              readTimeout = 6_000
+              setRequestProperty("Cookie", authCookie)
+            }
+            if (msgConn.responseCode in 200..299) {
+              val respText = msgConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+              val respJson = JSONObject(respText)
+              val msgs = respJson.optJSONArray("messages")
+              if (msgs != null) {
+                for (i in 0 until msgs.length()) {
+                  val item = msgs.optJSONObject(i) ?: continue
+                  if (item.optString("_id") == messageId) {
+                    val fullText = item.optString("text", "")
+                    if (fullText.isNotEmpty()) {
+                      entry.put("text", fullText)
+                      entry.put("truncated", false)
+                      appendPendingBackgroundMessage(appCtx, entry)
+                      val liveCtx = reactContextRef
+                      if (liveCtx != null && liveCtx.hasActiveReactInstance()) {
+                        liveCtx.runOnUiQueueThread {
+                          try {
+                            if (liveCtx.hasActiveReactInstance()) {
+                              liveCtx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                                .emit("onBackgroundMessageReceived", jsonToMessageWritableMap(entry))
                             }
+                          } catch (_: Throwable) {
                           }
                         }
                       }
-                      break
                     }
+                    break
                   }
                 }
-              } else {
-                msgConn.disconnect()
               }
-            } catch (_: Throwable) {
             }
           }
         } catch (_: Throwable) {
+        } finally {
+          try { conn?.disconnect() } catch (_: Throwable) {}
+          try { msgConn?.disconnect() } catch (_: Throwable) {}
         }
+      }
+      if (runNetworkSync) {
+        networkWork.run()
+      } else {
+        networkExecutor.execute(networkWork)
       }
     }
   }

@@ -5,6 +5,7 @@ import ConversationSetting from "../models/conversationSetting.model.js";
 import PendingSticker from "../models/pendingSticker.model.js";
 import PendingVoice from "../models/pendingVoice.model.js";
 import { getConversationPairKey } from "../models/conversationClear.model.js";
+import { isBlockedBetween } from "./block.helper.js";
 
 // Legacy write-behind map kept empty for durable writes (retained for API compatibility)
 const pendingDocs = new Map();
@@ -445,32 +446,13 @@ export async function createDurableMessage({
     expiresAt,
   });
 
-  // Start durable primary message write immediately; update Conversation.$max.lastSeq
-  // asynchronously in parallel so single-tick sender ACK never blocks on secondary metadata write.
-  const messageWritePromise = Message.create(doc);
-  Conversation.updateOne(
-    { participantsKey },
-    {
-      $max: { lastSeq: seq },
-      $set: { lastMessageAt: now },
-      $setOnInsert: { participants },
-    },
-    { upsert: true }
-  ).catch(() => {});
-
-  // Low-latency WhatsApp relay: push live to online receiver IN PARALLEL with DB write (~15-35ms),
-  // while still awaiting durable `Message.create` BEFORE returning single-tick ACK to sender!
-  if (typeof onReadyToBroadcast === "function") {
-    try {
-      onReadyToBroadcast(wire);
-    } catch {
-      // non-fatal broadcast error
-    }
-  }
-
+  // Durable commit-before-broadcast:
+  // Await MongoDB `Message.create` BEFORE emitting `newMessage` to either peer so:
+  //  - Recipients never receive ghost messages if DB write fails or rolls back
+  //  - L2 E11000 dedupe never broadcasts a duplicate phantom `_id`
+  //  - Delivery/read ACKs can never race ahead of the MongoDB commit
   try {
-    await messageWritePromise;
-    return { doc, wire, deduplicated: false, broadcasted: typeof onReadyToBroadcast === "function" };
+    await Message.create(doc);
   } catch (err) {
     // Durable L2 idempotency hit on (senderId, localId) after server restart / multi-instance race
     if (err?.code === 11000 && doc.localId) {
@@ -484,6 +466,27 @@ export async function createDurableMessage({
     }
     throw err;
   }
+
+  // Update Conversation metadata in the background once the primary message doc is durable
+  Conversation.updateOne(
+    { participantsKey },
+    {
+      $max: { lastSeq: seq },
+      $set: { lastMessageAt: now },
+      $setOnInsert: { participants },
+    },
+    { upsert: true }
+  ).catch(() => {});
+
+  if (typeof onReadyToBroadcast === "function") {
+    try {
+      onReadyToBroadcast(wire);
+    } catch {
+      // non-fatal broadcast error
+    }
+  }
+
+  return { doc, wire, deduplicated: false, broadcasted: typeof onReadyToBroadcast === "function" };
 }
 
 /**
@@ -612,6 +615,14 @@ export async function deleteSingleMessageBySender({ messageId, actorId, peerId =
       .select("senderId receiverId isDeleted")
       .lean();
 
+    if (!existing && !cancelledDoc) {
+      return {
+        ok: false,
+        status: 404,
+        message: "Message not found",
+      };
+    }
+
     if (existing) {
       if (existing.senderId?.toString() !== actorStr) {
         return {
@@ -634,9 +645,8 @@ export async function deleteSingleMessageBySender({ messageId, actorId, peerId =
               image: null,
               isEdited: false,
               editedAt: null,
-              replyTo: null,
             },
-            $unset: { callLog: 1 },
+            $unset: { callLog: 1, replyTo: 1 },
           }
         );
       }
@@ -670,8 +680,10 @@ export async function deleteSingleMessageBySender({ messageId, actorId, peerId =
       resolvedPeerId = pendingDoc.to.toString();
     }
 
-    if (resolvedPeerId) {
+    if (resolvedPeerId && mongoose.Types.ObjectId.isValid(resolvedPeerId)) {
       await recordDeletedTombstone(actorStr, resolvedPeerId, cleanId, now);
+    } else {
+      resolvedPeerId = null;
     }
   }
 
@@ -775,9 +787,9 @@ function emitDeliveredReceipt(ioInstance, senderId, receiverId, ids, deliveredAt
 }
 
 /**
- * Explicit recipient delivery ACK (WhatsApp/Telegram style):
- * When `senderIdHint` (`to`) is provided by the recipient, emits double grey ticks to the sender
- * at 0ms (ZERO DB RTT wait!) and persists `delivered: true` in a single MongoDB write in parallel.
+ * Explicit recipient delivery ACK (durable-first):
+ * Verifies the messages belong to `receiverId`, persists `delivered: true`, and only then
+ * emits `messageDelivered` to verified senders (blocking spoofed IDs and blocked peers).
  */
 export async function acknowledgeMessagesDelivered(
   receiverId,
@@ -788,12 +800,10 @@ export async function acknowledgeMessagesDelivered(
   if (!receiverId || !Array.isArray(messageIds) || messageIds.length === 0) return [];
   const rId = receiverId.toString();
   const validObjectIds = [];
-  const validStrIds = [];
   for (const raw of messageIds.slice(0, 100)) {
     const s = raw?.toString();
     if (s && mongoose.Types.ObjectId.isValid(s)) {
       validObjectIds.push(new mongoose.Types.ObjectId(s));
-      validStrIds.push(s);
     }
   }
   if (validObjectIds.length === 0) return [];
@@ -801,27 +811,37 @@ export async function acknowledgeMessagesDelivered(
   const now = new Date();
   const nowIso = now.toISOString();
 
-  // Ultra-fast 0ms delivery receipt path when recipient includes senderId (`to`)
   if (senderIdHint && mongoose.Types.ObjectId.isValid(senderIdHint.toString())) {
     const sId = senderIdHint.toString();
-    emitDeliveredReceipt(ioInstance, sId, rId, validStrIds, nowIso);
+    if (await isBlockedBetween(rId, sId)) return [];
     try {
+      const undelivered = await Message.find({
+        _id: { $in: validObjectIds },
+        senderId: sId,
+        receiverId: rId,
+        delivered: { $ne: true },
+      })
+        .select("_id")
+        .lean();
+
+      if (!undelivered || undelivered.length === 0) return [];
+      const dbIds = undelivered.map((m) => m._id);
+      const strIds = dbIds.map((id) => id.toString());
+
       await Message.updateMany(
-        {
-          _id: { $in: validObjectIds },
-          senderId: sId,
-          receiverId: rId,
-          delivered: { $ne: true },
-        },
+        { _id: { $in: dbIds } },
         { $set: { delivered: true, deliveredAt: now } }
       );
+
+      emitDeliveredReceipt(ioInstance, sId, rId, strIds, nowIso);
+      return strIds;
     } catch (err) {
-      console.warn("Failed persisting fast delivery ACK:", err?.message || err);
+      console.warn("Failed persisting delivery ACK:", err?.message || err);
+      return [];
     }
-    return validStrIds;
   }
 
-  // Backward-compatible fallback for older clients that omit `to`
+  // Fallback for clients that omit `senderIdHint`
   try {
     const undelivered = await Message.find({
       _id: { $in: validObjectIds },
@@ -833,25 +853,34 @@ export async function acknowledgeMessagesDelivered(
 
     if (!undelivered || undelivered.length === 0) return [];
 
-    const dbIds = undelivered.map((m) => m._id);
     const bySender = new Map();
+    const allowedDbIds = [];
+    const blockChecks = new Map();
+
     for (const msg of undelivered) {
       const sid = msg.senderId?.toString();
       if (!sid) continue;
+      if (!blockChecks.has(sid)) {
+        blockChecks.set(sid, await isBlockedBetween(rId, sid));
+      }
+      if (blockChecks.get(sid)) continue;
+      allowedDbIds.push(msg._id);
       if (!bySender.has(sid)) bySender.set(sid, []);
       bySender.get(sid).push(msg._id.toString());
     }
+
+    if (allowedDbIds.length === 0) return [];
+
+    await Message.updateMany(
+      { _id: { $in: allowedDbIds } },
+      { $set: { delivered: true, deliveredAt: now } }
+    );
 
     for (const [sid, ids] of bySender.entries()) {
       emitDeliveredReceipt(ioInstance, sid, rId, ids, nowIso);
     }
 
-    await Message.updateMany(
-      { _id: { $in: dbIds } },
-      { $set: { delivered: true, deliveredAt: now } }
-    );
-
-    return dbIds.map((id) => id.toString());
+    return allowedDbIds.map((id) => id.toString());
   } catch (err) {
     console.warn("Failed acknowledging message delivery:", err?.message || err);
     return [];
@@ -909,26 +938,16 @@ export async function purgeExpiredMessagesNow() {
   }
 }
 
-export async function markConversationReadFast(senderId, receiverId, ioInstance, knownMessageIds = []) {
+export async function markConversationReadFast(senderId, receiverId, ioInstance, _knownMessageIds = []) {
   if (!senderId || !receiverId) return [];
   const sId = senderId.toString();
   const rId = receiverId.toString();
+  if (!mongoose.Types.ObjectId.isValid(sId) || !mongoose.Types.ObjectId.isValid(rId)) return [];
+  if (await isBlockedBetween(sId, rId)) return [];
+
   const now = new Date();
 
-  // Instant 0ms blue-tick emit when recipient sends validated live message IDs
-  const instantIds = Array.isArray(knownMessageIds)
-    ? knownMessageIds
-        .map((id) => id?.toString())
-        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
-        .slice(0, 100)
-    : [];
-  const instantSet = new Set(instantIds);
-  if (instantIds.length > 0) {
-    emitReadReceipt(ioInstance, sId, rId, instantIds);
-  }
-
   try {
-    // Fast single-update path when marking specific live message IDs
     const unreadDocs = await Message.find({
       senderId: sId,
       receiverId: rId,
@@ -938,7 +957,7 @@ export async function markConversationReadFast(senderId, receiverId, ioInstance,
       .lean();
 
     if (!unreadDocs || unreadDocs.length === 0) {
-      return instantIds.map((_id) => ({ _id }));
+      return [];
     }
 
     const ids = unreadDocs.map((m) => m._id.toString());
@@ -947,13 +966,7 @@ export async function markConversationReadFast(senderId, receiverId, ioInstance,
       .filter((m) => !m.deliveredAt)
       .map((m) => m._id);
 
-    // Emit any additional older unread IDs that weren't already emitted in the 0ms fast path
-    const extraIds = ids.filter((id) => !instantSet.has(id));
-    if (extraIds.length > 0) {
-      emitReadReceipt(ioInstance, sId, rId, extraIds);
-    }
-
-    // Persist durably without overwriting existing deliveredAt timestamps
+    // Persist durably BEFORE broadcasting blue ticks so client UI and DB never diverge
     const ops = [
       Message.updateMany(
         { _id: { $in: dbObjectIds } },
@@ -970,9 +983,10 @@ export async function markConversationReadFast(senderId, receiverId, ioInstance,
     }
 
     await Promise.all(ops);
-    return unreadDocs.map((m) => ({ _id: m._id.toString() }));
+    emitReadReceipt(ioInstance, sId, rId, ids);
+    return ids.map((_id) => ({ _id }));
   } catch (err) {
     console.warn("Mark-read sync failed:", err?.message || err);
-    return instantIds.map((_id) => ({ _id }));
+    return [];
   }
 }

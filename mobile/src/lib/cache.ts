@@ -98,6 +98,18 @@ export function cancelPendingWritesForPrefix(prefix: string): void {
   }
 }
 
+async function drainKeyChainsForPrefix(prefix: string): Promise<void> {
+  const inflight: Promise<void>[] = [];
+  for (const [key, chain] of keyWriteChains.entries()) {
+    if (key.startsWith(prefix)) {
+      inflight.push(chain);
+    }
+  }
+  if (inflight.length > 0) {
+    await Promise.allSettled(inflight);
+  }
+}
+
 function userPrefix(userId: string): string {
   return `chatter_cache_${userId}_`;
 }
@@ -112,11 +124,14 @@ export async function setCachedAuthUser(user: unknown): Promise<void> {
 
 export async function clearCachedAuthUser(): Promise<void> {
   if (isSSR) return;
-  try {
-    await AsyncStorage.removeItem(AUTH_USER_CACHE_KEY);
-  } catch {
-    // ignore
-  }
+  cancelPendingWritesForPrefix(AUTH_USER_CACHE_KEY);
+  await enqueueSerializedOp(AUTH_USER_CACHE_KEY, async () => {
+    try {
+      await AsyncStorage.removeItem(AUTH_USER_CACHE_KEY);
+    } catch {
+      // ignore
+    }
+  });
 }
 
 export async function getCachedFriends<T>(userId: string): Promise<T[] | null> {
@@ -310,6 +325,37 @@ export async function removePendingMessageOutboxItem(
   });
 }
 
+export async function removePendingOutboxItemsForPeer(
+  userId: string,
+  peerId: string
+): Promise<void> {
+  if (isSSR || !userId || !peerId) return;
+  const pid = String(peerId);
+  const outboxKeys = [
+    `${userPrefix(userId)}message_outbox`,
+    `${userPrefix(userId)}sticker_outbox`,
+    `${userPrefix(userId)}voice_outbox`,
+  ];
+  await Promise.all(
+    outboxKeys.map((key) =>
+      enqueueSerializedOp(key, async () => {
+        try {
+          const raw = await AsyncStorage.getItem(key);
+          if (!raw) return;
+          const list = JSON.parse(raw);
+          if (!Array.isArray(list)) return;
+          const next = list.filter((item: any) => String(item?.peerId || '') !== pid);
+          if (next.length !== list.length) {
+            await AsyncStorage.setItem(key, JSON.stringify(next));
+          }
+        } catch {
+          // ignore
+        }
+      })
+    )
+  );
+}
+
 export interface PendingStickerOutboxItem {
   messageId: string;
   peerId: string;
@@ -477,6 +523,7 @@ export async function clearUserDataCaches(userId: string): Promise<void> {
   if (isSSR) return;
   const prefix = userPrefix(userId);
   cancelPendingWritesForPrefix(prefix);
+  await drainKeyChainsForPrefix(prefix);
   try {
     const keys = await AsyncStorage.getAllKeys();
     const matching = keys.filter((k) => k.startsWith(prefix));
@@ -495,6 +542,7 @@ export async function clearAllChatDataCaches(
   if (isSSR || !userId) return;
   const prefix = userPrefix(userId);
   cancelPendingWritesForPrefix(prefix);
+  await drainKeyChainsForPrefix(prefix);
   try {
     const keys = await AsyncStorage.getAllKeys();
     const chatPrefix = `${prefix}chat_`;

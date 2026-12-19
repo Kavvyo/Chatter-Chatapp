@@ -25,14 +25,18 @@ export function setAuthUserCache(userDoc) {
     });
 }
 
+export function extractJwtFromRequest(req) {
+    const authHeader = req?.headers?.authorization;
+    const bearerToken =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+            ? authHeader.slice(7).trim()
+            : null;
+    return req?.cookies?.jwt || bearerToken || null;
+}
+
 export const protectRoute = async (req, res, next) => {
     try {
-        const authHeader = req.headers.authorization;
-        const bearerToken =
-            typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-                ? authHeader.slice(7).trim()
-                : null;
-        const token = req.cookies?.jwt || bearerToken;
+        const token = extractJwtFromRequest(req);
         if (!token) {
             return res.status(401).json({ message: "Unauthorized access - No token provided" });
         }
@@ -58,7 +62,7 @@ export const protectRoute = async (req, res, next) => {
         const user = await User.findById(uid).select('-password').lean();
         if (!user) {
             authUserCache.delete(uid);
-            return res.status(404).json({ message: "User not found" });
+            return res.status(401).json({ message: "Unauthorized access - User not found" });
         }
 
         // Preserve Mongoose virtual `.id` for controllers reading `req.user.id`

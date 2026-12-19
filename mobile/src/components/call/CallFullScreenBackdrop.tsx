@@ -3,8 +3,9 @@ import { View, Text, StyleSheet, Animated, Easing } from 'react-native';
 import { Image } from 'expo-image';
 import Svg, { Defs, LinearGradient, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SignalBars, type ConnectionQualityLevel } from './SignalBars';
 import { getCachedCallPalette } from '../../lib/callPush';
+
+export type ConnectionQualityLevel = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
 
 const FALLBACK_PALETTES: string[][] = [
   ['#111322', '#5865A8', '#B57B65', '#C7B8B4'],
@@ -51,7 +52,6 @@ export const CallFullScreenBackdrop: React.FC<CallFullScreenBackdropProps> = Rea
   mutedBadge = false,
   onHoldBadge = false,
   headerOpacity,
-  connectionQuality = 'unknown',
 }) => {
   const insets = useSafeAreaInsets();
   const [palette, setPalette] = useState<string[]>(() => fallbackPalette(peerId || name));
@@ -191,7 +191,6 @@ export const CallFullScreenBackdrop: React.FC<CallFullScreenBackdropProps> = Rea
         pointerEvents="none"
       >
         <View style={styles.statusGlassPill}>
-          <SignalBars quality={connectionQuality} size="sm" />
           <Text style={styles.subtitle} numberOfLines={1}>
             {subtitle}
           </Text>

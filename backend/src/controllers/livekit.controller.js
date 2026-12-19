@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import { AccessToken } from "livekit-server-sdk";
+import { extractJwtFromRequest } from "../middleware/auth.middleware.js";
 import {
   canUserAccessCallRoom,
   generateRegionPrewarmToken,
@@ -97,47 +98,52 @@ export const handleNativeCallSignal = async (req, res) => {
 
     const secret = process.env.JWT_SECRET;
     let resolvedCallerId = callerId ? callerId.toString() : "";
-    let resolvedCalleeId = "";
-    let resolvedRoomName = roomName ? roomName.toString() : "";
+    let resolvedActorId = "";
+    let resolvedRoomName = roomName ? roomName.toString().trim() : "";
 
     if (typeof signalToken === "string" && signalToken.trim() && secret) {
       try {
         const decoded = jwt.verify(signalToken.trim(), secret);
         if (decoded && decoded.type === "call_signal" && decoded.callerId && decoded.calleeId) {
           resolvedCallerId = String(decoded.callerId);
-          resolvedCalleeId = String(decoded.calleeId);
-          resolvedRoomName = resolvedRoomName || String(decoded.roomName || "");
+          resolvedActorId = String(decoded.calleeId);
+          // Signed JWT roomName is authoritative — never let untrusted body override it!
+          if (decoded.roomName) {
+            resolvedRoomName = String(decoded.roomName);
+          }
         }
       } catch {
-        // Fall through to cookie auth check below if signalToken expired/invalid
+        // Fall through to cookie / Bearer auth check below if signalToken expired/invalid
       }
     }
 
-    if (!resolvedCalleeId) {
-      const authCookie = req.cookies?.jwt;
-      if (!authCookie || !secret) {
+    if (!resolvedActorId) {
+      const authJwt = extractJwtFromRequest(req);
+      if (!authJwt || !secret) {
         return res.status(401).json({ ok: false, message: "Unauthorized call signal" });
       }
       try {
-        const decodedAuth = jwt.verify(authCookie, secret);
+        const decodedAuth = jwt.verify(authJwt, secret);
         if (!decodedAuth?.userId) {
           return res.status(401).json({ ok: false, message: "Invalid auth token" });
         }
-        resolvedCalleeId = String(decodedAuth.userId);
+        resolvedActorId = String(decodedAuth.userId);
       } catch {
         return res.status(401).json({ ok: false, message: "Invalid auth token" });
       }
     }
 
-    if (!resolvedCallerId || !resolvedCalleeId) {
-      return res.status(400).json({ ok: false, message: "Missing caller or callee id" });
+    if (!resolvedActorId || (!resolvedRoomName && !resolvedCallerId)) {
+      return res.status(400).json({ ok: false, message: "Missing actor or room/caller id" });
     }
 
     const result = handleCallSignalAction({
       callerId: resolvedCallerId,
-      calleeId: resolvedCalleeId,
+      calleeId: resolvedActorId,
+      actorId: resolvedActorId,
       roomName: resolvedRoomName,
       action,
+      fromHttpSignal: true,
     });
 
     return res.status(200).json({
