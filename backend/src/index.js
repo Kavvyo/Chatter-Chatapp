@@ -36,6 +36,9 @@ app.use(cors({
   credentials: true,
 }));
 
+app.use(morgan(":method :url :status :response-time ms"));
+
+
 app.get('/health', (_req, res) => {
   const dbReady = mongoose.connection.readyState === 1;
   res.status(dbReady ? 200 : 503).json({
@@ -51,8 +54,6 @@ app.use('/api/friends', friendsRoute);
 app.use('/api/livekit', livekitRoutes);
 app.use('/api/app', appRoutes);
 app.use('/api/diagnostics', diagnosticsRoutes);
-
-app.use(morgan(":method :url :status :response-time ms"));
 
 // Return JSON 404 for unknown /api/* routes instead of serving SPA index.html
 app.use('/api', (_req, res) => {
