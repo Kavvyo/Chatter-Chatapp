@@ -3,6 +3,7 @@ import 'dotenv/config';
 import express from 'express';
 import cookieparser from 'cookie-parser';
 import cors from 'cors';
+import morgan from "morgan";
 
 import path from 'path';
 
@@ -50,6 +51,8 @@ app.use('/api/friends', friendsRoute);
 app.use('/api/livekit', livekitRoutes);
 app.use('/api/app', appRoutes);
 app.use('/api/diagnostics', diagnosticsRoutes);
+
+app.use(morgan(":method :url :status :response-time ms"));
 
 // Return JSON 404 for unknown /api/* routes instead of serving SPA index.html
 app.use('/api', (_req, res) => {
